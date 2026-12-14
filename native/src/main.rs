@@ -12,21 +12,21 @@ mod install;
 mod lang;
 mod ui;
 use serde_json::{Value, json};
-fn command(args: &[&str]) -> R<Value> {
+fn command(args: &[&str], notify: &dyn Fn(controller::Stage)) -> R<Value> {
     match args {
         [] | ["ui"] | ["preview"] => ui::run(args == ["preview"])?,
         ["preflight"] => return install::check_install(false),
         ["install"] => return install::check_install(true),
         ["recover"] => install::recover()?,
         ["uninstall"] => install::uninstall()?,
-        ["enable"] => controller::sync(true)?,
+        ["enable"] => controller::sync(true, notify)?,
         ["pause"] => controller::pause()?,
-        ["sync", "--scheduled"] => controller::sync(false)?,
+        ["sync", "--scheduled"] => controller::sync(false, notify)?,
         ["status"] | ["status", "--json"] => return controller::status(),
         ["doctor"] => return controller::doctor(),
         ["check"] => {
             if model::load()?["enabled"] == true {
-                controller::sync(false)?
+                controller::sync(false, notify)?
             } else {
                 return controller::doctor();
             }
@@ -40,7 +40,7 @@ fn command(args: &[&str]) -> R<Value> {
 fn main() {
     let argv: Vec<_> = std::env::args().skip(1).collect();
     let args: Vec<_> = argv.iter().map(String::as_str).collect();
-    let r = command(&args);
+    let r = command(&args, &|_| {});
     if let ["sync", "--scheduled"] | ["enable"] | ["pause"] | ["install"] | ["uninstall"] =
         args.as_slice()
     {

@@ -98,7 +98,7 @@ fn connect(verified: trust::Verified) -> R<Server> {
     server.verified = Some(verified);
     Ok(server)
 }
-pub fn probe(expected: Option<&str>, policy: &Value) -> R<(Value, String, Vec<Credit>)> {
+pub fn probe(expected: Option<&str>, policy: &Value) -> R<(Server, String, Vec<Credit>)> {
     let home = if std::env::var_os("CODEX_HOME").is_some() {
         env("CODEX_HOME")?
     } else {
@@ -106,8 +106,7 @@ pub fn probe(expected: Option<&str>, policy: &Value) -> R<(Value, String, Vec<Cr
     };
     let mut server = connect(trust::verify(&home, policy)?)?;
     let (account, rows) = server.list(expected)?;
-    let pin = server.verified.take().ok_or("CLI")?.finish()?;
-    Ok((pin, account, rows))
+    Ok((server, account, rows))
 }
 #[derive(PartialEq, Debug)]
 pub enum Outcome {
@@ -116,6 +115,19 @@ pub enum Outcome {
     Denied,
 }
 impl Server {
+    pub fn checked_pin(&self) -> R<&Value> {
+        self.verified.as_ref().ok_or("CLI")?.checked_pin()
+    }
+
+    // A session lasts one controller operation. Never reuse the first
+    // account or limits response when deciding whether to arm a new job.
+    pub fn confirm(&mut self, account: &str, target: &Value) -> R<()> {
+        let (_, rows) = self.list(Some(account))?;
+        check(
+            earliest(&rows)?.is_some_and(|v| v.target == *target),
+            "TARGET",
+        )
+    }
     fn start(cmd: &mut Command, home: &Path) -> R<Self> {
         let mut child = cmd
             .env("CODEX_HOME", home)
@@ -284,6 +296,25 @@ mod tests {
         }
         let mut s = fake(&[("FAKE_EOF_ON_CONSUME", "1")]);
         assert_eq!(s.consume(c, &c.target, k, 300), Err("LOST"))
+    }
+    #[test]
+    fn enrollment_rereads_both_endpoints() {
+        let mut session = fake(&[]);
+        let (account, rows) = session.list(None).unwrap();
+        let target = &rows[0].target;
+        let start = session.id;
+        session.confirm(&account, target).unwrap();
+        assert_eq!(session.id, start + 2);
+        assert_eq!(session.confirm("different", target), Err("ACCOUNT"));
+        assert_eq!(session.id, start + 3);
+        let replies = r#"[{"rateLimitResetCredits":{"availableCount":1,"credits":[{"id":"fake","status":"available","resetType":"codexRateLimits","grantedAt":1,"expiresAt":99}]}},{"rateLimitResetCredits":{"availableCount":0,"credits":[]}}]"#;
+        let mut session = fake(&[("FAKE_RATE_LIMITS_RESPONSES", replies)]);
+        let (account, rows) = session.list(None).unwrap();
+        assert_eq!(session.confirm(&account, &rows[0].target), Err("TARGET"));
+        let mut session = fake(&[]);
+        drop(session.child.stdin.take());
+        session.child.wait().unwrap();
+        assert_eq!(session.confirm(&account, target), Err("LOST"));
     }
     #[test]
     fn lists() {

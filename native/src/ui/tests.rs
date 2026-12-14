@@ -8,6 +8,13 @@ use windows_sys::{
 
 unsafe fn snapshot(h: HWND, name: &str) {
     let dir = std::env::current_dir().unwrap().join("../target/ui-review");
+    assert_eq!(IsIconic(h), 0);
+    RedrawWindow(
+        h,
+        null(),
+        null_mut(),
+        RDW_UPDATENOW | RDW_ALLCHILDREN | RDW_INVALIDATE,
+    );
     std::fs::create_dir_all(&dir).unwrap();
     let mut r = std::mem::zeroed();
     assert_ne!(GetClientRect(h, &mut r), 0);
@@ -17,9 +24,25 @@ unsafe fn snapshot(h: HWND, name: &str) {
     let prev = SelectObject(dc, bmp);
     assert_ne!(PrintWindow(h, dc, 2), 0);
     let edge = GetPixel(dc, 0, r.bottom / 2);
-    assert_ne!(edge, GetPixel(dc, 6, r.bottom / 2));
+    assert_ne!(edge, GetPixel(dc, 6, r.bottom / 2), "{name} frame");
     assert_eq!(edge, GetPixel(dc, r.right - 1, r.bottom / 2));
     assert_eq!(edge, GetPixel(dc, r.right / 2, r.bottom - 1));
+    if name == "paused" {
+        // Both bars must have straight sides, not elliptical silhouettes.
+        let color = GetPixel(dc, 220, 88);
+        for y in 82..95 {
+            for x in 216..236 {
+                assert_eq!(
+                    GetPixel(dc, x, y) == color,
+                    (217..223).contains(&x) || (229..235).contains(&x)
+                );
+            }
+        }
+    }
+    if matches!(name, "starting" | "refreshing") {
+        assert_ne!(GetPixel(dc, 18, 233), GetPixel(dc, 18, 230));
+        assert_ne!(GetPixel(dc, 433, 233), GetPixel(dc, 433, 230));
+    }
     SelectObject(dc, prev);
     let mut input: gdip::GdiplusStartupInput = std::mem::zeroed();
     input.GdiplusVersion = 1;
@@ -215,6 +238,46 @@ pub(super) unsafe fn exercise(h: HWND) {
     });
     layout(h);
     snapshot(h, "korean");
+    let original = view().data;
+    edit(|v| v.data = json!({"enabled":false}));
+    layout(h);
+    snapshot(h, "paused");
+    edit(|v| {
+        v.busy = true;
+        v.starting = true;
+        v.progress = Some(Instant::now());
+        v.stage = "verifying";
+    });
+    animate_progress(h, true);
+    layout(h);
+    snapshot(h, "starting");
+    for (stage, key) in [
+        (controller::Stage::Verifying, "verifying"),
+        (controller::Stage::Registering, "registering"),
+        (controller::Stage::Confirming, "confirming"),
+    ] {
+        SendMessageW(h, STAGE, stage as usize, 0);
+        assert_eq!(view().effective(), key);
+    }
+    edit(|v| {
+        v.data = original;
+        v.starting = false;
+        v.stage = "checking";
+    });
+    layout(h);
+    snapshot(h, "refreshing");
+    ShowWindow(h, SW_MINIMIZE);
+    assert!(!view().moving);
+    show(h);
+    assert_eq!(view().moving, animations_enabled());
+    animate_progress(h, false);
+    assert!(!view().moving);
+    edit(|v| {
+        v.progress = None;
+        v.busy = false;
+    });
+    SendMessageW(h, STAGE, controller::Stage::Confirming as usize, 0);
+    assert_eq!(view().effective(), "ready");
     assert!(set_style(h, false));
     layout(h);
     assert_ne!(GetWindowLongW(h, GWL_STYLE) as u32 & WS_CAPTION, 0);
@@ -257,6 +320,15 @@ fn windows_preview() {
     run(true).unwrap()
 }
 #[test]
+fn segment_bounds() {
+    assert_eq!(segment(0), 0);
+    assert_eq!(segment(1000), 312);
+    for t in 0..2000 {
+        assert!((0..=312).contains(&segment(t)));
+        assert_eq!(segment(t), segment(2000 - t));
+    }
+}
+#[test]
 fn check_state() {
     let mut s = View {
         data: json!({"enabled":true,"schedule":{"processAtUtc":"2030-01-01T00:55:00Z"}}),
@@ -265,7 +337,8 @@ fn check_state() {
     let due = s.due();
     assert_eq!(s.effective(), "ready");
     s.busy = true;
-    s.refreshing = true;
+    s.progress = Some(Instant::now());
+    s.stage = "checking";
     assert_eq!(s.effective(), "checking");
     assert_eq!(s.due(), due);
     s.busy = false;

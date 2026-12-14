@@ -5,6 +5,11 @@ The window is optional. There is no UI startup task, permanent Codex process,
 WebView or idle animation loop. **Refresh schedule** reads local state, then
 verifies the account, reset list, CLI and clock in a worker. It never redeems a
 reset. Only the schema check is reused for an identical approved CLI and manager.
+When creating a reservation, the worker uses one verified app-server session
+for two fresh account and reset reads, before and after registration. It closes
+the session when the check ends. The activity bar shows work, not a percentage,
+and stops animating while minimized or hidden. Pausing clears the scheduled
+times; it does not delete an available reset from the account.
 The header doubles as a drag handle; high contrast uses the system title bar.
 System language, theme and animation settings are respected.
 The display language can be overridden (English, Korean, Japanese, simplified or traditional Chinese).

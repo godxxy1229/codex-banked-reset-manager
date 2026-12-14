@@ -18,7 +18,7 @@ ChatGPT calls these **Usage limit resets**. Older posts may call them **Codex re
 
 No Python, PowerShell 7 or administrator rights required. Reopen **Codex Usage Limit Reset Manager** from Start. Change language under **Details → Display language**.
 
-**Refresh schedule** shows the saved schedule first, then checks it in the background. It never uses a reset. Closing the window hides it in the tray.
+**Refresh schedule** checks the saved schedule without using a reset. The activity bar shows when a check is running. Pausing cancels the reservation, not the reset. Closing the window hides it in the tray.
 
 Updating? Choose **Exit UI** in the tray before opening the new EXE. An active reservation must match the same account, target and schedule with at least 10 minutes before the trigger. See [recovery notes](native/README.md) if interrupted. Don't run the old Python `setup.cmd` after migration.
 

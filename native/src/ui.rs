@@ -39,6 +39,8 @@ const ICON: u32 = WM_APP + 1;
 const RESTORE: u32 = WM_APP + 2;
 const DONE: u32 = WM_APP + 3;
 const UPDATE: u32 = WM_APP + 4;
+const STAGE: u32 = WM_APP + 5;
+const PROGRESS_TIMER: usize = 713;
 const STYLE: u32 = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
 // A caption style can cause USER32 to repaint a classic frame over the
 // client area during a resize, even if WM_NCCALCSIZE returned zero.
@@ -59,7 +61,10 @@ struct View {
     setup: bool,
     preview: bool,
     busy: bool,
-    refreshing: bool,
+    progress: Option<Instant>,
+    starting: bool,
+    stage: &'static str,
+    moving: bool,
     custom: bool,
     hovered: i32,
     icon: bool,
@@ -134,7 +139,11 @@ impl View {
     }
     fn effective(&self) -> &str {
         if self.busy {
-            if self.refreshing { "checking" } else { "busy" }
+            if self.progress.is_some() {
+                self.stage
+            } else {
+                "busy"
+            }
         } else if !self.msg.is_empty() {
             self.msg
         } else if let Some(s) = self.data["blocked"].as_str() {
@@ -345,10 +354,51 @@ unsafe fn dot(dc: HDC, s: &View, x: i32, y: i32, fg: u32, bg: u32) {
         }
     }
 }
+fn strip(s: &View) -> RECT {
+    s.rect(18, 232, 416, 3)
+}
+// A moving segment signals activity, never a fabricated percentage.
+fn segment(ms: u128) -> i32 {
+    let t = (ms % 2000) as f64 / 1000.0;
+    (156.0 * (1.0 - (std::f64::consts::PI * t).cos())).round() as i32
+}
+unsafe fn progress_strip(dst: HDC, s: &View, c: &Colors) {
+    let Some(start) = s.progress else { return };
+    let area = strip(s);
+    let width = area.right - area.left;
+    let height = area.bottom - area.top;
+    let dc = CreateCompatibleDC(dst);
+    let bmp = CreateCompatibleBitmap(dst, width, height);
+    let old = SelectObject(dc, bmp);
+    let offset = if s.moving {
+        segment(start.elapsed().as_millis())
+    } else {
+        156
+    };
+    for (x, w, color) in [(0, 416, c.line), (offset, 104, c.accent)] {
+        let brush = CreateSolidBrush(color);
+        FillRect(dc, &s.rect(x, 0, w, 3), brush);
+        DeleteObject(brush);
+    }
+    BitBlt(dst, area.left, area.top, width, height, dc, 0, 0, SRCCOPY);
+    SelectObject(dc, old);
+    DeleteObject(bmp);
+    DeleteDC(dc);
+}
 unsafe fn paint(hwnd: HWND, s: &View) {
     let mut ps = std::mem::zeroed();
     let dst = BeginPaint(hwnd, &mut ps);
     let c = colors();
+    if s.progress.is_some()
+        && ps.rcPaint.top >= strip(s).top
+        && ps.rcPaint.bottom <= strip(s).bottom
+        && ps.rcPaint.left >= strip(s).left
+        && ps.rcPaint.right <= strip(s).right
+    {
+        progress_strip(dst, s, &c);
+        EndPaint(hwnd, &ps);
+        return;
+    }
     let mut r: RECT = std::mem::zeroed();
     GetClientRect(hwnd, &mut r);
     let dc = CreateCompatibleDC(dst);
@@ -363,7 +413,7 @@ unsafe fn paint(hwnd: HWND, s: &View) {
     let block = |x, y, w, h, col| shape(dc, s.rect(x, y, w, h), col, col, s.px(h));
     let key = s.effective();
     let ok = matches!(key, "ok" | "ready");
-    let warn = !ok && !matches!(key, "waiting" | "busy" | "checking" | "off" | "setup");
+    let warn = !s.busy && !ok && !matches!(key, "waiting" | "off" | "setup");
     let tone = if warn {
         c.warn
     } else if ok {
@@ -417,49 +467,77 @@ unsafe fn paint(hwnd: HWND, s: &View) {
             0,
             if s.custom { 125 } else { 176 },
             HEADER,
-            s.t(if s.on() { "on" } else { "off" }),
+            if s.starting {
+                ""
+            } else {
+                s.t(if s.on() { "on" } else { "off" })
+            },
             13,
             true,
             if s.on() { c.good } else { c.sub },
             DT_RIGHT,
         );
-        let (start, day) = s.due();
-        let (end, expires) = date(val(&s.data["schedule"], "expiresAtUtc"));
-        txt(26, 77, 157, 22, s.t("next"), 14, false, c.sub, 0);
-        txt(268, 77, 158, 22, s.t("expires"), 14, false, c.sub, DT_RIGHT);
-        txt(
-            24,
-            98,
-            161,
-            53,
-            &start,
-            41,
-            true,
-            if start == "—" { c.sub } else { c.accent },
-            0,
-        );
-        txt(268, 98, 159, 53, &end, 41, true, c.fg, DT_RIGHT);
-        txt(27, 156, 159, 21, &day, 14, false, c.sub, 0);
-        txt(267, 156, 159, 21, &expires, 14, false, c.sub, DT_RIGHT);
-        if start != "—" {
-            block(189, 137, 74, 2, c.line);
-            dot(dc, s, 179, 134, c.accent, c.bg);
-            dot(dc, s, 265, 134, c.sub, c.bg);
+        let paused = s.data["enabled"] == false && !s.data["schedule"].is_object();
+        if paused {
+            let active = s.starting;
+            if !active {
+                for x in [217, 229] {
+                    shape(dc, s.rect(x, 79, 6, 19), c.accent, c.accent, s.px(3));
+                }
+            }
+            let title = if active { "starting" } else { "pausedTitle" };
+            let hint = if active { "startHint" } else { "pausedHint" };
+            let y = if active { 96 } else { 106 };
+            txt(16, y, 420, 34, s.t(title), 23, true, c.fg, DT_CENTER);
+            txt(12, y + 37, 428, 24, s.t(hint), 14, false, c.sub, DT_CENTER);
+        } else {
+            let (start, day) = s.due();
+            let (end, expires) = date(val(&s.data["schedule"], "expiresAtUtc"));
+            txt(26, 77, 157, 22, s.t("next"), 14, false, c.sub, 0);
+            txt(268, 77, 158, 22, s.t("expires"), 14, false, c.sub, DT_RIGHT);
             txt(
-                158,
-                105,
-                135,
-                23,
-                s.t("minutes"),
-                13,
+                24,
+                98,
+                161,
+                53,
+                &start,
+                41,
                 true,
-                c.sub,
-                DT_CENTER,
+                if start == "—" { c.sub } else { c.accent },
+                0,
             );
+            txt(268, 98, 159, 53, &end, 41, true, c.fg, DT_RIGHT);
+            txt(27, 156, 159, 21, &day, 14, false, c.sub, 0);
+            txt(267, 156, 159, 21, &expires, 14, false, c.sub, DT_RIGHT);
+            if start != "—" {
+                block(189, 137, 74, 2, c.line);
+                dot(dc, s, 179, 134, c.accent, c.bg);
+                dot(dc, s, 265, 134, c.sub, c.bg);
+                txt(
+                    158,
+                    105,
+                    135,
+                    23,
+                    s.t("minutes"),
+                    13,
+                    true,
+                    c.sub,
+                    DT_CENTER,
+                );
+            }
         }
-        dot(dc, s, 24, 210, tone, c.bg);
+        dot(
+            dc,
+            s,
+            24,
+            210,
+            if s.progress.is_some() { c.accent } else { tone },
+            c.bg,
+        );
         let phrase = if warn {
             format!("{} · {}", s.t(key), key)
+        } else if paused && key == "off" {
+            s.t("waiting").into()
         } else if key == "waiting" {
             format!("{} · {}", s.t(key), s.t("auto"))
         } else {
@@ -496,6 +574,7 @@ unsafe fn paint(hwnd: HWND, s: &View) {
         }
     }
     let dirty = ps.rcPaint;
+    progress_strip(dc, s, &c);
     if s.custom {
         let outline = CreateSolidBrush(if c.dark { rgb(0x617087) } else { rgb(0x99a9be) });
         FrameRect(dc, &r, outline);
@@ -967,6 +1046,16 @@ unsafe fn refresh_tip(h: HWND) {
     }
     TIPS.with_borrow_mut(|v| *v = (tip, value));
 }
+unsafe fn animate_progress(h: HWND, visible: bool) {
+    let running = visible
+        && UI.with_borrow(|s| s.progress.is_some())
+        && animations_enabled()
+        && SetTimer(h, PROGRESS_TIMER, 33, None) != 0;
+    if !running {
+        KillTimer(h, PROGRESS_TIMER);
+    }
+    edit(|s| s.moving = running);
+}
 unsafe fn worker(h: HWND, op: &'static str) {
     let s = view();
     if s.busy || s.preview {
@@ -974,14 +1063,19 @@ unsafe fn worker(h: HWND, op: &'static str) {
     }
     edit(|v| {
         v.busy = true;
-        v.refreshing = op == "check";
+        v.progress = matches!(op, "check" | "enable").then(Instant::now);
+        v.starting = op == "enable";
+        v.stage = if v.starting { "verifying" } else { "checking" };
         v.msg = ""
     });
+    animate_progress(h, IsWindowVisible(h) != 0 && IsIconic(h) == 0);
     layout(h);
     UpdateWindow(h);
     let hwnd = h as usize;
     std::thread::spawn(move || {
-        let r = crate::command(&[op]);
+        let r = crate::command(&[op], &|stage| {
+            PostMessageW(hwnd as _, STAGE, stage as usize, 0);
+        });
         *RESULT.lock().unwrap() = Some((op, r));
         PostMessageW(hwnd as _, DONE, 0, 0);
     });
@@ -1032,15 +1126,18 @@ fn interpolate(from: i32, to: i32, ms: u128) -> i32 {
     let left = 1.0 - ms.min(SLIDE_MS) as f64 / SLIDE_MS as f64;
     to + ((from - to) as f64 * left.powi(2)).round() as i32
 }
-unsafe fn toggle(h: HWND) {
+unsafe fn animations_enabled() -> bool {
     let mut allow = 0i32;
-    let animate = SystemParametersInfoW(
+    SystemParametersInfoW(
         SPI_GETCLIENTAREAANIMATION,
         0,
         (&mut allow as *mut i32).cast(),
         0,
     ) != 0
-        && allow != 0;
+        && allow != 0
+}
+unsafe fn toggle(h: HWND) {
+    let animate = animations_enabled();
     stop_timer();
     let mut bounds: RECT = std::mem::zeroed();
     GetClientRect(h, &mut bounds);
@@ -1236,12 +1333,39 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
             return hit;
         }
         WM_PAINT => paint(h, &view()),
+        WM_SHOWWINDOW | WM_SIZE => {
+            if UI.with_borrow(|s| s.progress.is_some()) {
+                let visible = if msg == WM_SHOWWINDOW {
+                    w != 0 && IsIconic(h) == 0
+                } else {
+                    w != SIZE_MINIMIZED as usize && IsWindowVisible(h) != 0
+                };
+                animate_progress(h, visible);
+            }
+            return DefWindowProcW(h, msg, w, l);
+        }
+        WM_TIMER if w == PROGRESS_TIMER => {
+            if UI.with_borrow(|v| v.moving) {
+                InvalidateRect(h, &strip(&view()), 0);
+            }
+        }
+        STAGE if UI.with_borrow(|v| v.progress.is_some()) => {
+            let key = match w {
+                n if n == controller::Stage::Verifying as usize => "verifying",
+                n if n == controller::Stage::Registering as usize => "registering",
+                n if n == controller::Stage::Confirming as usize => "confirming",
+                _ => return 0,
+            };
+            edit(|v| v.stage = key);
+            InvalidateRect(h, &view().rect(20, 198, 301, 31), 0);
+        }
         WM_ERASEBKGND => return 1,
         WM_DRAWITEM if l != 0 => {
             button(&*(l as *const DRAWITEMSTRUCT), &view());
             return 1;
         }
         WM_THEMECHANGED | WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_DWMCOMPOSITIONCHANGED => {
+            animate_progress(h, IsWindowVisible(h) != 0 && IsIconic(h) == 0);
             edit(|v| v.l = language(v.pref));
             configure_frame(h);
             refresh_tip(h);
@@ -1281,6 +1405,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
             }
         }
         WM_DESTROY => {
+            animate_progress(h, false);
             stop_timer();
             tray(h, true, None);
             PostQuitMessage(0);
@@ -1295,9 +1420,11 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
         DONE => {
             let result = RESULT.lock().unwrap().take();
             if let Some((op, r)) = result {
+                animate_progress(h, false);
                 edit(|v| {
                     v.busy = false;
-                    v.refreshing = false;
+                    v.progress = None;
+                    v.starting = false;
                     v.msg =
                         r.as_ref()
                             .err()

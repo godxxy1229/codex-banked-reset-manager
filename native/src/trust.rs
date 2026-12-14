@@ -203,14 +203,14 @@ impl Verified {
     pub fn unchanged(&self) -> R<()> {
         same(&self.path, &self.file)
     }
-    pub fn finish(self) -> R<Value> {
+    pub fn checked_pin(&self) -> R<&Value> {
         let (path, version) = cli()?;
         check(
             path == self.path && self.pin["codexVersion"] == version,
             "CLI_CHANGED",
         )?;
         self.unchanged()?;
-        Ok(self.pin)
+        Ok(&self.pin)
     }
 }
 fn verify_file(path: PathBuf, ver: &str, home: &Path, expected: Option<&Value>) -> R<Verified> {

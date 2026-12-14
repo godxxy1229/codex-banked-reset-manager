@@ -50,17 +50,27 @@ pub fn barrier(p: &mut Value, rows: &[Credit], at: i64) -> R<bool> {
     }
     Ok(wait)
 }
-pub fn inspect(p: &Value) -> R<(Value, String, Vec<Credit>, Clock)> {
+pub enum Stage {
+    Verifying,
+    Registering,
+    Confirming,
+}
+type Inspection = (Value, String, Vec<Credit>, Clock);
+pub fn inspect(p: &Value) -> R<Inspection> {
+    inspect_session(p).map(|(_, inspection)| inspection)
+}
+fn inspect_session(p: &Value) -> R<(server::Server, Inspection)> {
     let a = if p["accountEmailSha256"].is_null() {
         None
     } else {
         Some(text(p, "accountEmailSha256")?)
     };
-    let ((pin, account, rows), mut clock) = std::thread::scope(|scope| -> R<_> {
+    let ((session, account, rows), mut clock) = std::thread::scope(|scope| -> R<_> {
         let sample = scope.spawn(Clock::sample);
         let result = server::probe(a, p)?;
         Ok((result, sample.join().map_err(|_| "TIME")??))
     })?;
+    let pin = session.checked_pin()?.clone();
     if let Some(home) = p["approvedCli"]["codexHome"].as_str() {
         check(pin["codexHome"] == home, "PLATFORM")?
     }
@@ -68,7 +78,7 @@ pub fn inspect(p: &Value) -> R<(Value, String, Vec<Credit>, Clock)> {
         clock = Clock::sample()?
     }
     earliest(&rows)?;
-    Ok((pin, account, rows, clock))
+    Ok((session, (pin, account, rows, clock)))
 }
 pub fn doctor() -> R<Value> {
     let mut p = load()?;
@@ -204,11 +214,19 @@ fn reconcile(
     store(p)?;
     Ok(false)
 }
-fn enroll(p: &mut Value, tasks: &Tasks, c: &Clock, candidate: &Credit) -> R<()> {
+fn enroll(
+    p: &mut Value,
+    tasks: &Tasks,
+    c: &Clock,
+    candidate: &Credit,
+    session: &mut server::Server,
+    notify: &dyn Fn(Stage),
+) -> R<()> {
     let mut j = Job::new(p, &candidate.target)?;
     if !available(j.t, c.current()?, now()) {
         return quarantine(p, &candidate.target, "INSUFFICIENT_LEAD_TIME");
     }
+    notify(Stage::Registering);
     let _m = lock(&j.path.with_extension("json.lock"))?;
     check(
         !j.path.exists() && !tasks.list()?.iter().any(|x| x.name == j.name),
@@ -223,13 +241,10 @@ fn enroll(p: &mut Value, tasks: &Tasks, c: &Clock, candidate: &Credit) -> R<()> 
     let result = (|| {
         tasks.register(&j.name, &xml(&bin, Some((&j.path, j.t)))?)?;
         j.verify(tasks, &bin)?;
-        let (_, current) =
-            server::open(&p["approvedCli"])?.list(Some(text(p, "accountEmailSha256")?))?;
-        check(
-            earliest(&current)?.is_some_and(|v| v.target == candidate.target)
-                && available(j.t, c.current()?, now()),
-            "TARGET",
-        )?;
+        notify(Stage::Confirming);
+        session.confirm(text(p, "accountEmailSha256")?, &candidate.target)?;
+        check(session.checked_pin()? == &p["approvedCli"], "CLI_CHANGED")?;
+        check(available(j.t, c.current()?, now()), "TARGET")?;
         check(
             load()? == *p && !j.cancelled() && read(&j.path)? == j.data,
             "POLICY",
@@ -245,7 +260,7 @@ fn enroll(p: &mut Value, tasks: &Tasks, c: &Clock, candidate: &Credit) -> R<()> 
     }
     result
 }
-fn update(p: &mut Value, enable: bool) -> R<()> {
+fn update(p: &mut Value, enable: bool, notify: &dyn Fn(Stage)) -> R<()> {
     let tasks = Tasks::open(false)?;
     tasks.get(SYNC)?.verify(&exe()?, None, None)?;
     let mut current = Job::from(p)?;
@@ -254,7 +269,8 @@ fn update(p: &mut Value, enable: bool) -> R<()> {
         .as_ref()
         .map(|j| lock(&j.path.with_extension("json.lock")))
         .transpose()?;
-    let (pin, account, rows, c) = inspect(p)?;
+    notify(Stage::Verifying);
+    let (mut session, (pin, account, rows, c)) = inspect_session(p)?;
     if enable {
         p["enabled"] = json!(true)
     }
@@ -270,18 +286,18 @@ fn update(p: &mut Value, enable: bool) -> R<()> {
     if !barrier(p, &rows, c.current()?)?
         && let Some(next) = earliest(&rows)?
     {
-        enroll(p, &tasks, &c, next)?
+        enroll(p, &tasks, &c, next, &mut session, notify)?
     }
     Ok(())
 }
-pub fn sync(enable: bool) -> R<()> {
+pub fn sync(enable: bool, notify: &dyn Fn(Stage)) -> R<()> {
     let _controller = lock(&state("controller.lock")?)?;
     let _dispatch = lock(&state("dispatch.lock")?)?;
     let mut p = load()?;
     if !enable && p["enabled"] == false {
         return Ok(());
     }
-    let res = update(&mut p, enable);
+    let res = update(&mut p, enable, notify);
     if let Err(code) = res {
         if code == "BUSY" {
             return res;
