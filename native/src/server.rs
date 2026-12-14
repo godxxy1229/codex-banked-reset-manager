@@ -11,6 +11,7 @@ use uuid::Uuid;
 
 pub struct Server {
     child: Child,
+    verified: Option<trust::Verified>,
     rx: Receiver<R<Value>>,
     id: u64,
 }
@@ -85,21 +86,27 @@ pub fn earliest(rows: &[Credit]) -> R<Option<&Credit>> {
     Ok(Some(first))
 }
 pub fn open(pin: &Value) -> R<Server> {
-    trust::pinned(pin)?;
-    Server::start(
+    connect(trust::pinned(pin)?)
+}
+fn connect(verified: trust::Verified) -> R<Server> {
+    let pin = &verified.pin;
+    let mut server = Server::start(
         hidden(Path::new(text(pin, "codexExe")?)).args(["app-server", "--stdio"]),
         Path::new(text(pin, "codexHome")?),
-    )
+    )?;
+    verified.unchanged()?;
+    server.verified = Some(verified);
+    Ok(server)
 }
-pub fn probe(expected: Option<&str>) -> R<(Value, String, Vec<Credit>)> {
+pub fn probe(expected: Option<&str>, policy: &Value) -> R<(Value, String, Vec<Credit>)> {
     let home = if std::env::var_os("CODEX_HOME").is_some() {
         env("CODEX_HOME")?
     } else {
         env("USERPROFILE")?.join(".codex")
     };
-    let pin = trust::verify(&home)?;
-    let (account, rows) = open(&pin)?.list(expected)?;
-    trust::pinned(&pin)?;
+    let mut server = connect(trust::verify(&home, policy)?)?;
+    let (account, rows) = server.list(expected)?;
+    let pin = server.verified.take().ok_or("CLI")?.finish()?;
     Ok((pin, account, rows))
 }
 #[derive(PartialEq, Debug)]
@@ -138,7 +145,12 @@ impl Server {
                 }
             }
         });
-        let mut s = Self { child, rx, id: 0 };
+        let mut s = Self {
+            child,
+            rx,
+            id: 0,
+            verified: None,
+        };
         let r=s.rpc("initialize",json!({"clientInfo":{"name":"codex-reset-credit-guard","title":"Codex Usage Limit Reset Guard","version":env!("CARGO_PKG_VERSION")}}),15000)?;
         check(
             r["platformFamily"] == "windows"
@@ -200,10 +212,16 @@ impl Server {
         let account = digest(email.as_bytes());
         check(expected.is_none_or(|x| x == account), "ACCOUNT")?;
         let l = self.rpc("account/rateLimits/read", Value::Null, 15000)?;
+        if let Some(verified) = &self.verified {
+            verified.unchanged()?;
+        }
         Ok((account, parse(&l["rateLimitResetCredits"])?))
     }
     // No public method accepts an arbitrary ID, nor can callers omit it.
     pub fn consume(&mut self, c: &Credit, expected: &Value, key: Uuid, timeout: u64) -> R<Outcome> {
+        if let Some(verified) = &self.verified {
+            verified.unchanged()?;
+        }
         check(
             c.target == *expected
                 && !c.id.trim().is_empty()

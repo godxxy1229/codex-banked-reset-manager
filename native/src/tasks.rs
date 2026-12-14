@@ -110,10 +110,20 @@ impl Tasks {
         }
     }
     pub fn get(&self, name: &str) -> R<Task> {
-        self.list()?
-            .into_iter()
-            .find(|x| x.name == name)
-            .ok_or("MISSING_TASK")
+        unsafe {
+            let t = self
+                .0
+                .GetTask(&BSTR::from(name))
+                .map_err(|_| "MISSING_TASK")?;
+            check(com(t.Name())? == name, "TASK_ACTION")?;
+            let st = com(t.State())?;
+            Ok(Task {
+                name: name.into(),
+                xml: com(t.Xml())?.to_string(),
+                enabled: com(t.Enabled())?.0 != 0,
+                running: st == TASK_STATE_RUNNING || st == TASK_STATE_QUEUED,
+            })
+        }
     }
     pub fn register(&self, name: &str, xml: &str) -> R<()> {
         let v = VARIANT::default();

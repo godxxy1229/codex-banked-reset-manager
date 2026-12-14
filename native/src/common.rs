@@ -57,8 +57,10 @@ pub fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 pub fn hash(p: &Path) -> R<String> {
+    hash_reader(File::open(p).map_err(|_| "BINARY")?)
+}
+pub fn hash_reader(mut f: impl Read) -> R<String> {
     let mut h = Sha256::new();
-    let mut f = File::open(p).map_err(|_| "BINARY")?;
     std::io::copy(&mut f, &mut h).map_err(|_| "BINARY")?;
     Ok(format!("{:x}", h.finalize()))
 }

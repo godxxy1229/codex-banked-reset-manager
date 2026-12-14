@@ -56,11 +56,17 @@ pub fn inspect(p: &Value) -> R<(Value, String, Vec<Credit>, Clock)> {
     } else {
         Some(text(p, "accountEmailSha256")?)
     };
-    let (pin, account, rows) = server::probe(a)?;
+    let ((pin, account, rows), mut clock) = std::thread::scope(|scope| -> R<_> {
+        let sample = scope.spawn(Clock::sample);
+        let result = server::probe(a, p)?;
+        Ok((result, sample.join().map_err(|_| "TIME")??))
+    })?;
     if let Some(home) = p["approvedCli"]["codexHome"].as_str() {
         check(pin["codexHome"] == home, "PLATFORM")?
     }
-    let clock = Clock::sample()?;
+    if clock.current().is_err() {
+        clock = Clock::sample()?
+    }
     earliest(&rows)?;
     Ok((pin, account, rows, clock))
 }
@@ -156,7 +162,7 @@ fn reconcile(
     if let Some(ref x) = task {
         check(!x.running, "BUSY")?;
         if x.enabled {
-            j.verify(tasks, &exe()?)?
+            x.verify(&exe()?, Some((&j.path, j.t)), None)?
         }
     }
     let state = text(&j.data, "state")?.to_owned();
@@ -285,7 +291,9 @@ pub fn sync(enable: bool) -> R<()> {
             p["time"] = json!("unknown")
         }
     }
-    p["lastSyncAtUtc"] = json!(utc(now()));
+    if res.is_ok() {
+        p["lastSyncAtUtc"] = json!(utc(now()));
+    }
     store(&mut p)?;
     res
 }

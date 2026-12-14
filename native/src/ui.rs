@@ -1,5 +1,7 @@
 //! Native, event-driven Windows front end. No network work on the UI thread.
 #![allow(unsafe_op_in_unsafe_fn)]
+#[cfg(test)]
+mod tests;
 use crate::{
     common::*,
     controller,
@@ -20,7 +22,11 @@ use windows_sys::Win32::{
     System::{LibraryLoader::*, Registry::*, Threading::*},
     UI::{
         Accessibility::*,
-        Controls::{DRAWITEMSTRUCT, ODS_DISABLED, ODS_FOCUS, ODS_SELECTED},
+        Controls::{
+            DRAWITEMSTRUCT, ICC_WIN95_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx,
+            ODS_DISABLED, ODS_FOCUS, ODS_SELECTED, TOOLTIPS_CLASSW, TTF_IDISHWND, TTF_SUBCLASS,
+            TTM_ADDTOOLW, TTM_SETMAXTIPWIDTH, TTS_ALWAYSTIP, TTTOOLINFOW, WM_MOUSELEAVE,
+        },
         HiDpi::*,
         Input::KeyboardAndMouse::*,
         Shell::*,
@@ -34,7 +40,16 @@ const RESTORE: u32 = WM_APP + 2;
 const DONE: u32 = WM_APP + 3;
 const UPDATE: u32 = WM_APP + 4;
 const STYLE: u32 = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
+// A caption style can cause USER32 to repaint a classic frame over the
+// client area during a resize, even if WM_NCCALCSIZE returned zero.
+const FRAMELESS: u32 = WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
 const W: i32 = 452;
+const HEADER: i32 = 54;
+const SLIDE_MS: u128 = 100;
+const MINIMIZE: i32 = 8;
+const CLOSE: i32 = 9;
+const COMPACT: i32 = 308;
+const EXPANDED: i32 = 538;
 #[derive(Clone, Default)]
 struct View {
     data: Value,
@@ -44,11 +59,15 @@ struct View {
     setup: bool,
     preview: bool,
     busy: bool,
+    refreshing: bool,
+    custom: bool,
+    hovered: i32,
     icon: bool,
     msg: &'static str,
     taskbar: u32,
     scale: i32,
     slide: Option<(Instant, i32)>,
+    timer: HANDLE,
 }
 
 #[test]
@@ -74,11 +93,11 @@ fn indicators() {
 }
 #[test]
 fn animation() {
-    for (a, b) in [(518, 326), (326, 518)] {
+    for (a, b) in [(EXPANDED, COMPACT), (COMPACT, EXPANDED)] {
         assert_eq!(interpolate(a, b, 0), a);
-        assert_eq!(interpolate(a, b, 150), b);
+        assert_eq!(interpolate(a, b, SLIDE_MS), b);
         assert_eq!(interpolate(a, b, 500), b);
-        for t in 0..150 {
+        for t in 0..SLIDE_MS {
             assert!((interpolate(a, b, t + 1) - b).abs() <= (interpolate(a, b, t) - b).abs())
         }
     }
@@ -115,7 +134,7 @@ impl View {
     }
     fn effective(&self) -> &str {
         if self.busy {
-            "busy"
+            if self.refreshing { "checking" } else { "busy" }
         } else if !self.msg.is_empty() {
             self.msg
         } else if let Some(s) = self.data["blocked"].as_str() {
@@ -153,9 +172,9 @@ impl View {
         if self.setup {
             254
         } else if self.details {
-            518
+            EXPANDED
         } else {
-            326
+            COMPACT
         }
     }
     fn height(&self) -> i32 {
@@ -194,16 +213,19 @@ struct Colors {
 fn rgb(c: u32) -> u32 {
     c.swap_bytes() >> 8
 }
-unsafe fn colors() -> Colors {
+unsafe fn high_contrast() -> bool {
     let mut hc: HIGHCONTRASTW = std::mem::zeroed();
     hc.cbSize = size_of_val(&hc) as _;
-    SystemParametersInfoW(
+    let ok = SystemParametersInfoW(
         SPI_GETHIGHCONTRAST,
         hc.cbSize,
         (&mut hc as *mut HIGHCONTRASTW).cast(),
         0,
     );
-    if hc.dwFlags & HCF_HIGHCONTRASTON != 0 {
+    ok == 0 || hc.dwFlags & HCF_HIGHCONTRASTON != 0
+}
+unsafe fn colors() -> Colors {
+    if high_contrast() {
         let fg = GetSysColor(COLOR_WINDOWTEXT);
         return Colors {
             bg: GetSysColor(COLOR_WINDOW),
@@ -327,7 +349,8 @@ unsafe fn paint(hwnd: HWND, s: &View) {
     let mut ps = std::mem::zeroed();
     let dst = BeginPaint(hwnd, &mut ps);
     let c = colors();
-    let r = s.rect(0, 0, W, s.height());
+    let mut r: RECT = std::mem::zeroed();
+    GetClientRect(hwnd, &mut r);
     let dc = CreateCompatibleDC(dst);
     let bmp = CreateCompatibleBitmap(dst, r.right, r.bottom);
     let prev = SelectObject(dc, bmp);
@@ -340,7 +363,7 @@ unsafe fn paint(hwnd: HWND, s: &View) {
     let block = |x, y, w, h, col| shape(dc, s.rect(x, y, w, h), col, col, s.px(h));
     let key = s.effective();
     let ok = matches!(key, "ok" | "ready");
-    let warn = !ok && !matches!(key, "waiting" | "busy" | "off" | "setup");
+    let warn = !ok && !matches!(key, "waiting" | "busy" | "checking" | "off" | "setup");
     let tone = if warn {
         c.warn
     } else if ok {
@@ -348,8 +371,37 @@ unsafe fn paint(hwnd: HWND, s: &View) {
     } else {
         c.sub
     };
+    if s.custom {
+        DrawIconEx(
+            dc,
+            s.px(15),
+            s.px(13),
+            GetClassLongPtrW(hwnd, GCLP_HICON) as HICON,
+            s.px(28),
+            s.px(28),
+            0,
+            null_mut(),
+            DI_NORMAL,
+        );
+        txt(
+            54,
+            0,
+            if s.setup { 298 } else { 174 },
+            HEADER,
+            s.t(if s.setup { "installer" } else { "title" }),
+            17,
+            true,
+            c.fg,
+            0,
+        );
+        block(0, HEADER - 1, W, 1, c.line);
+    } else if s.setup {
+        txt(26, 8, 400, 35, s.t("installer"), 21, true, c.fg, 0);
+    } else {
+        txt(26, 8, 226, 35, s.t("title"), 19, true, c.fg, 0);
+        block(26, HEADER - 1, 400, 1, c.line);
+    }
     if s.setup {
-        txt(26, 19, 400, 35, s.t("installer"), 23, true, c.fg, 0);
         txt(26, 71, 402, 25, s.t(key), 17, true, tone, 0);
         let hint = if warn {
             key
@@ -360,26 +412,24 @@ unsafe fn paint(hwnd: HWND, s: &View) {
         };
         txt(26, 100, 402, 22, hint, 14, false, c.sub, 0);
     } else {
-        txt(26, 18, 226, 35, s.t("title"), 21, true, c.fg, 0);
         txt(
-            248,
-            21,
-            177,
-            30,
+            if s.custom { 228 } else { 250 },
+            0,
+            if s.custom { 125 } else { 176 },
+            HEADER,
             s.t(if s.on() { "on" } else { "off" }),
-            14,
+            13,
             true,
             if s.on() { c.good } else { c.sub },
             DT_RIGHT,
         );
-        block(26, 69, 400, 1, c.line);
         let (start, day) = s.due();
         let (end, expires) = date(val(&s.data["schedule"], "expiresAtUtc"));
-        txt(26, 89, 157, 22, s.t("next"), 14, false, c.sub, 0);
-        txt(268, 89, 158, 22, s.t("expires"), 14, false, c.sub, DT_RIGHT);
+        txt(26, 77, 157, 22, s.t("next"), 14, false, c.sub, 0);
+        txt(268, 77, 158, 22, s.t("expires"), 14, false, c.sub, DT_RIGHT);
         txt(
             24,
-            111,
+            98,
             161,
             53,
             &start,
@@ -388,16 +438,16 @@ unsafe fn paint(hwnd: HWND, s: &View) {
             if start == "—" { c.sub } else { c.accent },
             0,
         );
-        txt(268, 111, 159, 53, &end, 36, true, c.fg, DT_RIGHT);
-        txt(27, 166, 159, 21, &day, 14, false, c.sub, 0);
-        txt(267, 166, 159, 21, &expires, 14, false, c.sub, DT_RIGHT);
+        txt(268, 98, 159, 53, &end, 41, true, c.fg, DT_RIGHT);
+        txt(27, 156, 159, 21, &day, 14, false, c.sub, 0);
+        txt(267, 156, 159, 21, &expires, 14, false, c.sub, DT_RIGHT);
         if start != "—" {
-            block(168, 140, 116, 2, c.line);
-            dot(dc, s, 157, 137, c.accent, c.bg);
-            dot(dc, s, 287, 137, c.sub, c.bg);
+            block(189, 137, 74, 2, c.line);
+            dot(dc, s, 179, 134, c.accent, c.bg);
+            dot(dc, s, 265, 134, c.sub, c.bg);
             txt(
                 158,
-                110,
+                105,
                 135,
                 23,
                 s.t("minutes"),
@@ -407,7 +457,7 @@ unsafe fn paint(hwnd: HWND, s: &View) {
                 DT_CENTER,
             );
         }
-        dot(dc, s, 27, 219, tone, c.bg);
+        dot(dc, s, 24, 210, tone, c.bg);
         let phrase = if warn {
             format!("{} · {}", s.t(key), key)
         } else if key == "waiting" {
@@ -415,9 +465,9 @@ unsafe fn paint(hwnd: HWND, s: &View) {
         } else {
             s.t(key).into()
         };
-        txt(44, 209, 297, 27, &phrase, 14, true, tone, 0);
+        txt(41, 200, 280, 27, &phrase, 14, true, tone, 0);
         if s.details || s.slide.is_some() {
-            block(26, 314, 400, 1, c.line);
+            block(22, 304, 408, 1, c.line);
             let d = &s.data;
             let (a, b) = date(val(d, "lastSync"));
             let last = if d["lastResult"].is_string() {
@@ -439,13 +489,29 @@ unsafe fn paint(hwnd: HWND, s: &View) {
             .iter()
             .enumerate()
             {
-                let y = 329 + idx as i32 * 28;
+                let y = 318 + idx as i32 * 28;
                 txt(26, y, 142, 25, k, 14, false, c.sub, 0);
                 txt(172, y, 254, 25, v, 14, true, c.fg, DT_RIGHT);
             }
         }
     }
-    BitBlt(dst, 0, 0, r.right, r.bottom, dc, 0, 0, SRCCOPY);
+    let dirty = ps.rcPaint;
+    if s.custom {
+        let outline = CreateSolidBrush(if c.dark { rgb(0x617087) } else { rgb(0x99a9be) });
+        FrameRect(dc, &r, outline);
+        DeleteObject(outline);
+    }
+    BitBlt(
+        dst,
+        dirty.left,
+        dirty.top,
+        dirty.right - dirty.left,
+        dirty.bottom - dirty.top,
+        dc,
+        dirty.left,
+        dirty.top,
+        SRCCOPY,
+    );
     SelectObject(dc, prev);
     DeleteObject(bmp);
     DeleteDC(dc);
@@ -454,12 +520,21 @@ unsafe fn paint(hwnd: HWND, s: &View) {
 unsafe fn button(d: &DRAWITEMSTRUCT, s: &View) {
     let c = colors();
     let id = d.CtlID;
-    let dc = d.hDC;
+    let dc = CreateCompatibleDC(d.hDC);
+    let bitmap = CreateCompatibleBitmap(d.hDC, d.rcItem.right, d.rcItem.bottom);
+    let previous = SelectObject(dc, bitmap);
     let off = d.itemState & ODS_DISABLED != 0;
     let primary = id == 2 && !off;
     let down = d.itemState & ODS_SELECTED != 0;
-    let fill = if down || off {
+    let hot = s.hovered == id as i32;
+    let caption = id == MINIMIZE as u32 || id == CLOSE as u32;
+    let danger = caption && id == CLOSE as u32 && (hot || down);
+    let fill = if danger {
+        if down { rgb(0xb71e2b) } else { rgb(0xc42b1c) }
+    } else if down || off {
         c.line
+    } else if caption && hot {
+        mix(c.bg, c.fg, 26)
     } else if primary {
         c.accent
     } else {
@@ -473,7 +548,13 @@ unsafe fn button(d: &DRAWITEMSTRUCT, s: &View) {
     let b = CreateSolidBrush(c.bg);
     FillRect(dc, &d.rcItem, b);
     DeleteObject(b);
-    shape(dc, d.rcItem, fill, border, s.px(14));
+    if caption {
+        let bg = CreateSolidBrush(fill);
+        FillRect(dc, &d.rcItem, bg);
+        DeleteObject(bg);
+    } else {
+        shape(dc, d.rcItem, fill, border, s.px(14));
+    }
     let col = if off {
         c.sub
     } else if primary && !down {
@@ -485,15 +566,75 @@ unsafe fn button(d: &DRAWITEMSTRUCT, s: &View) {
     };
     let mut buf = [0; 100];
     let n = GetWindowTextW(d.hwndItem, buf.as_mut_ptr(), 100);
-    label(
-        dc,
-        d.rcItem,
-        &String::from_utf16_lossy(&buf[..n as usize]),
-        s.px(14),
-        id < 3,
-        col,
-        DT_CENTER,
-    );
+    if caption {
+        let color = if danger { rgb(0xffffff) } else { c.fg };
+        let cx = d.rcItem.right / 2;
+        let cy = d.rcItem.bottom / 2;
+        let close = id == CLOSE as u32;
+        let rad = s.px(6);
+        for x in -rad..=rad {
+            for y in -rad..=rad {
+                let dist = if close {
+                    (x.abs() - y.abs()).abs() as f64 / 2f64.sqrt()
+                } else {
+                    y.abs() as f64
+                };
+                let alpha = ((s.scale as f64 / 144. + 0.5 - dist).clamp(0., 1.) * 255.) as u32;
+                if alpha > 0 {
+                    SetPixelV(dc, cx + x, cy + y, mix(fill, color, alpha));
+                }
+            }
+        }
+    } else {
+        let mut area = d.rcItem;
+        if id == 3 && !s.setup {
+            area.right -= s.px(16);
+            let cx = area.right + s.px(2);
+            let cy = area.bottom / 2;
+            let pen = CreatePen(PS_SOLID, s.px(2), col);
+            let prev = SelectObject(dc, pen);
+            let dy = if s.details { -s.px(2) } else { s.px(2) };
+            MoveToEx(dc, cx - s.px(5), cy - dy, null_mut());
+            LineTo(dc, cx, cy + dy);
+            LineTo(dc, cx + s.px(5), cy - dy);
+            SelectObject(dc, prev);
+            DeleteObject(pen);
+        }
+        if id == 1 && !s.setup {
+            let mut bounds = area;
+            DrawTextW(
+                dc,
+                buf.as_ptr(),
+                n,
+                &mut bounds,
+                DT_SINGLELINE | DT_CALCRECT,
+            );
+            let x = ((area.right - bounds.right) / 2 - s.px(13)).max(s.px(15));
+            label(
+                dc,
+                RECT {
+                    left: x - s.px(11),
+                    right: x + s.px(11),
+                    ..area
+                },
+                "⟳",
+                s.px(19),
+                true,
+                col,
+                DT_CENTER,
+            );
+            area.left += s.px(24);
+        }
+        label(
+            dc,
+            area,
+            &String::from_utf16_lossy(&buf[..n as usize]),
+            s.px(14),
+            id < 3,
+            col,
+            DT_CENTER,
+        );
+    }
     if d.itemState & ODS_FOCUS != 0
         && SendMessageW(d.hwndItem, WM_QUERYUISTATE, 0, 0) as u32 & UISF_HIDEFOCUS == 0
     {
@@ -501,48 +642,105 @@ unsafe fn button(d: &DRAWITEMSTRUCT, s: &View) {
         InflateRect(&mut focus, -4, -4);
         DrawFocusRect(dc, &focus);
     }
-}
-unsafe fn layout(h: HWND) {
-    let s = view();
-    let mut r = s.rect(0, 0, W, s.height());
-    AdjustWindowRectExForDpi(&mut r, STYLE, 0, 0, s.scale as _);
-    SetWindowPos(
-        h,
-        null_mut(),
+    BitBlt(
+        d.hDC,
         0,
         0,
-        r.right - r.left,
-        r.bottom - r.top,
-        SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+        d.rcItem.right,
+        d.rcItem.bottom,
+        dc,
+        0,
+        0,
+        SRCCOPY,
     );
+    SelectObject(dc, previous);
+    DeleteObject(bitmap);
+    DeleteDC(dc);
+}
+unsafe fn resize(h: HWND, s: &View, frame_change: bool) -> bool {
+    if IsIconic(h) != 0 {
+        return true;
+    }
+    let mut r = s.rect(0, 0, W, s.height());
+    if !s.custom {
+        AdjustWindowRectExForDpi(&mut r, STYLE, 0, 0, s.scale as _);
+    }
+    let mut bounds: RECT = std::mem::zeroed();
+    GetWindowRect(h, &mut bounds);
+    let width = r.right - r.left;
+    let height = r.bottom - r.top;
+    if !frame_change && bounds.right - bounds.left == width && bounds.bottom - bounds.top == height
+    {
+        return true;
+    }
+    let mut info: MONITORINFO = std::mem::zeroed();
+    info.cbSize = size_of_val(&info) as _;
+    let mut y = bounds.top;
+    if GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut info) != 0 {
+        y = y.min(info.rcWork.bottom - height).max(info.rcWork.top);
+    }
+    let mut flags = SWP_NOZORDER | SWP_NOACTIVATE | if frame_change { SWP_FRAMECHANGED } else { 0 };
+    if y == bounds.top {
+        flags |= SWP_NOMOVE;
+    }
+    let ok = SetWindowPos(h, null_mut(), bounds.left, y, width, height, flags) != 0;
+    if ok && s.custom {
+        // Include the previous bottom outline when the window grows.
+        let new_band = RECT {
+            left: 0,
+            top: ((bounds.bottom - bounds.top).min(height) - 1).max(0),
+            right: width,
+            bottom: height,
+        };
+        RedrawWindow(
+            h,
+            &new_band,
+            null_mut(),
+            RDW_INVALIDATE | RDW_NOERASE | RDW_UPDATENOW | RDW_NOCHILDREN,
+        );
+    }
+    ok
+}
+unsafe fn set_style(h: HWND, custom: bool) -> bool {
+    let current = GetWindowLongW(h, GWL_STYLE) as u32;
+    let style = (current & !(STYLE | WS_POPUP)) | if custom { FRAMELESS } else { STYLE };
+    if current != style && SetWindowLongW(h, GWL_STYLE, style as i32) == 0 {
+        return false;
+    }
+    edit(|v| v.custom = custom);
+    resize(h, &view(), true)
+}
+unsafe fn configure_frame(h: HWND) {
+    let mut enabled = 0;
+    let custom = !high_contrast()
+        && DwmIsCompositionEnabled(&mut enabled) >= 0
+        && enabled != 0
+        && !GetDlgItem(h, MINIMIZE).is_null()
+        && !GetDlgItem(h, CLOSE).is_null();
+    if !set_style(h, custom) && custom {
+        set_style(h, false);
+    }
     let palette = colors();
     let dark = palette.dark as i32;
     DwmSetWindowAttribute(h, 20, (&dark as *const i32).cast(), 4);
-    // Unsupported attributes fall back to the system caption on older Windows.
-    let caption = if palette.bg == palette.white && palette.line != palette.fg {
-        rgb(0xe9f0ff)
-    } else if palette.dark {
-        rgb(0x202c42)
-    } else {
-        palette.bg
-    };
-    for (attr, col) in [
-        (DWMWA_CAPTION_COLOR as u32, caption),
-        (DWMWA_TEXT_COLOR as u32, palette.fg),
-    ] {
-        DwmSetWindowAttribute(h, attr, (&col as *const u32).cast(), 4);
-    }
-    let y = if s.setup { 187 } else { 256 };
+}
+unsafe fn layout(h: HWND) {
+    layout_controls(h, false)
+}
+unsafe fn layout_controls(h: HWND, details_only: bool) {
+    let s = view();
+    resize(h, &s, false);
+    let y = if s.setup { 187 } else { 245 };
     let mut buttons = vec![
         (
             1,
-            26,
+            18,
             y,
-            176,
+            203,
             43,
             s.t(if s.setup { "cancel" } else { "check" }),
         ),
-        (2, 215, y, 211, 43, s.primary()),
+        (2, 231, y, 203, 43, s.primary()),
     ];
     if s.setup {
         buttons.push((3, 26, 137, 150, 31, s.t("help")));
@@ -550,33 +748,79 @@ unsafe fn layout(h: HWND) {
     } else {
         buttons.push((
             3,
-            340,
-            205,
-            91,
+            321,
+            196,
+            112,
             34,
             s.t(if s.details { "hide" } else { "details" }),
         ));
         if s.details || s.slide.is_some() {
             buttons.extend([
-                (4, 14, 456, 122, 37, s.t("doctor")),
-                (5, 137, 456, 72, 37, s.t("logs")),
-                (6, 209, 456, 124, 37, s.t("lang")),
-                (7, 333, 456, 102, 37, s.t("remove")),
+                (4, 18, 438, 203, 39, s.t("doctor")),
+                (5, 231, 438, 203, 39, s.t("logs")),
+                (6, 18, 480, 203, 39, s.t("lang")),
+                (7, 231, 480, 203, 39, s.t("remove")),
             ]);
         }
     }
-    for i in 1..=7 {
+    if s.custom {
+        buttons.extend([
+            (MINIMIZE, W - 89, 1, 44, HEADER - 2, s.t("minimize")),
+            (
+                CLOSE,
+                W - 45,
+                1,
+                44,
+                HEADER - 2,
+                s.t(if s.setup || s.preview {
+                    "close"
+                } else {
+                    "tray"
+                }),
+            ),
+        ]);
+    }
+    for i in 1..=CLOSE {
+        if details_only && !(3..=7).contains(&i) {
+            continue;
+        }
         let ctl = GetDlgItem(h, i);
+        if ctl.is_null() {
+            continue;
+        }
         if let Some(&(_, x, y, w, ht, t)) = buttons.iter().find(|v| v.0 == i) {
-            SetWindowTextW(ctl, wide(t).as_ptr());
-            MoveWindow(ctl, s.px(x), s.px(y), s.px(w), s.px(ht), 1);
-            EnableWindow(ctl, (!s.busy || i == 3 || i == 5 || i == 6) as i32);
+            let mut buf = [0; 128];
+            let n = GetWindowTextW(ctl, buf.as_mut_ptr(), 128);
+            if !buf[..n as usize].iter().copied().eq(t.encode_utf16()) {
+                SetWindowTextW(ctl, wide(t).as_ptr());
+            }
+            MoveWindow(ctl, s.px(x), s.px(y), s.px(w), s.px(ht), 0);
+            let available =
+                !s.busy || matches!(i, 3 | 5 | 6 | MINIMIZE) || (i == CLOSE && !s.setup);
+            EnableWindow(ctl, available as _);
             ShowWindow(ctl, SW_SHOWNA);
         } else {
             ShowWindow(ctl, SW_HIDE);
         }
     }
-    RedrawWindow(h, null(), null_mut(), RDW_INVALIDATE | RDW_ALLCHILDREN);
+    if details_only {
+        InvalidateRect(GetDlgItem(h, 3), null(), 0);
+        // Keep the header, times and primary actions intact across a slide.
+        let details = s.rect(0, COMPACT - 5, W, EXPANDED - COMPACT + 5);
+        RedrawWindow(
+            h,
+            &details,
+            null_mut(),
+            RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_NOERASE | RDW_UPDATENOW,
+        );
+    } else {
+        RedrawWindow(
+            h,
+            null(),
+            null_mut(),
+            RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_NOERASE,
+        );
+    }
 }
 fn copy_wide(dst: &mut [u16], s: &str) {
     let n = dst.len() - 1;
@@ -654,6 +898,75 @@ unsafe fn popup(h: HWND, langs: bool) {
     DestroyMenu(m);
     PostMessageW(h, WM_NULL, 0, 0);
 }
+unsafe extern "system" fn caption_button(
+    h: HWND,
+    m: u32,
+    w: WPARAM,
+    l: LPARAM,
+    id: usize,
+    _: usize,
+) -> LRESULT {
+    if m == WM_MOUSEMOVE && UI.with_borrow(|v| v.hovered != id as i32) {
+        let mut t = TRACKMOUSEEVENT {
+            cbSize: size_of::<TRACKMOUSEEVENT>() as _,
+            dwFlags: TME_LEAVE,
+            hwndTrack: h,
+            dwHoverTime: 0,
+        };
+        if TrackMouseEvent(&mut t) != 0 {
+            edit(|v| v.hovered = id as i32);
+            InvalidateRect(h, null(), 0);
+        }
+    } else if m == WM_MOUSELEAVE {
+        edit(|v| {
+            if v.hovered == id as i32 {
+                v.hovered = 0
+            }
+        });
+        InvalidateRect(h, null(), 0);
+    }
+    DefSubclassProc(h, m, w, l)
+}
+thread_local! {static TIPS:RefCell<(HWND,Vec<u16>)>=const{RefCell::new((null_mut(),Vec::new()))};}
+unsafe fn refresh_tip(h: HWND) {
+    if view().setup {
+        return;
+    }
+    let mut tip = CreateWindowExW(
+        WS_EX_TOPMOST,
+        TOOLTIPS_CLASSW,
+        null(),
+        WS_POPUP | TTS_ALWAYSTIP,
+        CW_USEDEFAULT,
+        CW_USEDEFAULT,
+        CW_USEDEFAULT,
+        CW_USEDEFAULT,
+        h,
+        null_mut(),
+        GetModuleHandleW(null()),
+        null(),
+    );
+    if tip.is_null() {
+        return;
+    }
+    let mut value = wide(view().t("checkTip"));
+    let mut info: TTTOOLINFOW = std::mem::zeroed();
+    info.cbSize = size_of_val(&info) as _;
+    info.hwnd = h;
+    info.uId = GetDlgItem(h, 1) as _;
+    info.uFlags = TTF_IDISHWND | TTF_SUBCLASS;
+    info.lpszText = value.as_mut_ptr();
+    SendMessageW(tip, TTM_SETMAXTIPWIDTH, 0, view().px(320) as _);
+    let old = TIPS.with_borrow_mut(|v| std::mem::replace(v, (null_mut(), Vec::new())));
+    if !old.0.is_null() {
+        DestroyWindow(old.0);
+    }
+    if SendMessageW(tip, TTM_ADDTOOLW, 0, (&info as *const TTTOOLINFOW) as _) == 0 {
+        DestroyWindow(tip);
+        tip = null_mut();
+    }
+    TIPS.with_borrow_mut(|v| *v = (tip, value));
+}
 unsafe fn worker(h: HWND, op: &'static str) {
     let s = view();
     if s.busy || s.preview {
@@ -661,9 +974,11 @@ unsafe fn worker(h: HWND, op: &'static str) {
     }
     edit(|v| {
         v.busy = true;
+        v.refreshing = op == "check";
         v.msg = ""
     });
     layout(h);
+    UpdateWindow(h);
     let hwnd = h as usize;
     std::thread::spawn(move || {
         let r = crate::command(&[op]);
@@ -714,8 +1029,8 @@ unsafe fn link(h: HWND, path: &str) {
     );
 }
 fn interpolate(from: i32, to: i32, ms: u128) -> i32 {
-    let left = 1.0 - ms.min(150) as f64 / 150.0;
-    to + ((from - to) as f64 * left.powi(3)).round() as i32
+    let left = 1.0 - ms.min(SLIDE_MS) as f64 / SLIDE_MS as f64;
+    to + ((from - to) as f64 * left.powi(2)).round() as i32
 }
 unsafe fn toggle(h: HWND) {
     let mut allow = 0i32;
@@ -726,17 +1041,68 @@ unsafe fn toggle(h: HWND) {
         0,
     ) != 0
         && allow != 0;
-    KillTimer(h, 1);
-    let start = view().height();
-    let smooth = animate && SetTimer(h, 1, 16, None) != 0;
+    stop_timer();
+    let mut bounds: RECT = std::mem::zeroed();
+    GetClientRect(h, &mut bounds);
+    let start = (bounds.bottom * 96 + view().scale / 2) / view().scale;
+    let smooth = animate && start_timer();
     edit(|v| {
         v.details = !v.details;
         v.slide = smooth.then(|| (Instant::now(), start))
     });
-    layout(h)
+    layout_controls(h, true)
+}
+// Per-window timer only while sliding. Never change the system timer period.
+unsafe fn start_timer() -> bool {
+    let timer = CreateWaitableTimerExW(
+        null(),
+        null(),
+        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+        TIMER_ALL_ACCESS,
+    );
+    if !timer.is_null() {
+        if SetWaitableTimer(timer, &-160000, 16, None, null(), 0) != 0 {
+            edit(|s| s.timer = timer);
+            return true;
+        }
+        CloseHandle(timer);
+    }
+    false
+}
+unsafe fn stop_timer() {
+    let timer = UI.with_borrow_mut(|s| std::mem::replace(&mut s.timer, null_mut()));
+    if !timer.is_null() {
+        CancelWaitableTimer(timer);
+        CloseHandle(timer);
+    }
+}
+unsafe fn tick(h: HWND) {
+    let s = view();
+    if s.slide
+        .is_none_or(|(t, _)| t.elapsed().as_millis() >= SLIDE_MS)
+        || IsWindowVisible(h) == 0
+        || IsIconic(h) != 0
+    {
+        stop_timer();
+        edit(|s| s.slide = None);
+        layout_controls(h, true)
+    } else {
+        resize(h, &s, false);
+    }
 }
 unsafe fn action(h: HWND, i: usize) {
+    if i == MINIMIZE as usize {
+        ShowWindow(h, SW_MINIMIZE);
+        return;
+    }
+    if i == CLOSE as usize {
+        PostMessageW(h, WM_CLOSE, 0, 0);
+        return;
+    }
     let s = view();
+    if s.slide.is_some() && (4..=7).contains(&i) {
+        return;
+    }
     if s.preview {
         if i == 3 {
             toggle(h)
@@ -747,7 +1113,13 @@ unsafe fn action(h: HWND, i: usize) {
         1 if s.setup => {
             DestroyWindow(h);
         }
-        1 => worker(h, "check"),
+        1 => {
+            if !s.busy {
+                let latest = read_view();
+                edit(|v| v.data = latest);
+                worker(h, "check")
+            }
+        }
         2 if s.setup => worker(
             h,
             if s.data["ready"] == true {
@@ -791,23 +1163,58 @@ unsafe fn action(h: HWND, i: usize) {
             if let Ok(path) = state("language.json") {
                 let _ = save(&path, &json!(i - 20));
             }
+            refresh_tip(h);
             layout(h);
             tray(h, false, None);
         }
         _ => {}
     }
 }
+unsafe fn window_menu(h: HWND, pt: POINT) {
+    let menu = GetSystemMenu(h, 0);
+    if menu.is_null() {
+        return;
+    }
+    for id in [SC_MAXIMIZE, SC_SIZE, SC_RESTORE] {
+        EnableMenuItem(menu, id, MF_BYCOMMAND | MF_GRAYED);
+    }
+    let id = TrackPopupMenu(
+        menu,
+        TPM_RETURNCMD | TPM_RIGHTBUTTON,
+        pt.x,
+        pt.y,
+        0,
+        h,
+        null(),
+    );
+    if id != 0 {
+        PostMessageW(h, WM_SYSCOMMAND, id as usize, 0);
+    }
+}
 unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match msg {
-        WM_TIMER if w == 1 => {
-            if view()
-                .slide
-                .is_none_or(|(t, _)| t.elapsed().as_millis() >= 150)
-            {
-                KillTimer(h, 1);
-                edit(|s| s.slide = None)
-            }
-            layout(h)
+        WM_NCCALCSIZE if UI.with_borrow(|v| v.custom) => return 0,
+        WM_NCPAINT if UI.with_borrow(|v| v.custom) => return 0,
+        WM_NCACTIVATE if UI.with_borrow(|v| v.custom) => return DefWindowProcW(h, msg, w, -1),
+        WM_NCRBUTTONUP if w == HTCAPTION as usize && view().custom => window_menu(
+            h,
+            POINT {
+                x: l as i16 as i32,
+                y: (l >> 16) as i16 as i32,
+            },
+        ),
+        WM_SYSCOMMAND
+            if w & 0xfff0 == SC_KEYMENU as usize && l == VK_SPACE as isize && view().custom =>
+        {
+            let mut pt = POINT {
+                x: 0,
+                y: view().px(HEADER),
+            };
+            ClientToScreen(h, &mut pt);
+            window_menu(h, pt)
+        }
+        WM_SYSCOMMAND if matches!((w & 0xfff0) as u32, SC_MAXIMIZE | SC_SIZE) && view().custom => {
+            return 0;
         }
         WM_NCHITTEST => {
             let hit = DefWindowProcW(h, msg, w, l);
@@ -816,7 +1223,13 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
                     x: l as i16 as i32,
                     y: (l >> 16) as i16 as i32,
                 };
-                if ScreenToClient(h, &mut pt) != 0 && pt.y >= 0 && pt.y < view().px(64) {
+                let s = view();
+                if ScreenToClient(h, &mut pt) != 0
+                    && s.custom
+                    && pt.y >= 0
+                    && pt.y < s.px(HEADER)
+                    && pt.x < s.px(W - 89)
+                {
                     return HTCAPTION as isize;
                 }
             }
@@ -828,11 +1241,13 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
             button(&*(l as *const DRAWITEMSTRUCT), &view());
             return 1;
         }
-        WM_THEMECHANGED | WM_SETTINGCHANGE | WM_SYSCOLORCHANGE => {
+        WM_THEMECHANGED | WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_DWMCOMPOSITIONCHANGED => {
             edit(|v| v.l = language(v.pref));
+            configure_frame(h);
+            refresh_tip(h);
             layout(h)
         }
-        WM_DPICHANGED => {
+        WM_DPICHANGED if l != 0 => {
             let r = &*(l as *const RECT);
             edit(|v| v.scale = (w & 65535) as _);
             SetWindowPos(
@@ -844,7 +1259,13 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
                 0,
                 SWP_NOSIZE | SWP_NOZORDER,
             );
+            refresh_tip(h);
             layout(h)
+        }
+        WM_SYSCOMMAND if w & 0xfff0 == SC_RESTORE as usize => {
+            let result = DefWindowProcW(h, msg, w, l);
+            layout(h);
+            return result;
         }
         WM_COMMAND => action(h, w & 65535),
         WM_CLOSE => {
@@ -860,6 +1281,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
             }
         }
         WM_DESTROY => {
+            stop_timer();
             tray(h, true, None);
             PostQuitMessage(0);
         }
@@ -875,6 +1297,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
             if let Some((op, r)) = result {
                 edit(|v| {
                     v.busy = false;
+                    v.refreshing = false;
                     v.msg =
                         r.as_ref()
                             .err()
@@ -1060,7 +1483,12 @@ pub fn run(preview: bool) -> R<()> {
         );
         check(!h.is_null(), "WINDOW")?;
         edit(|v| v.scale = GetDpiForWindow(h) as _);
-        for i in 1..=7 {
+        let ic = INITCOMMONCONTROLSEX {
+            dwSize: size_of::<INITCOMMONCONTROLSEX>() as _,
+            dwICC: ICC_WIN95_CLASSES,
+        };
+        InitCommonControlsEx(&ic);
+        for i in 1..=CLOSE {
             let ctl = CreateWindowExW(
                 0,
                 wide("BUTTON").as_ptr(),
@@ -1075,11 +1503,28 @@ pub fn run(preview: bool) -> R<()> {
                 instance,
                 null(),
             );
-            check(!ctl.is_null(), "WINDOW")?;
+            if i >= MINIMIZE {
+                if ctl.is_null() {
+                    break;
+                }
+                if SetWindowSubclass(ctl, Some(caption_button), i as _, 0) == 0 {
+                    DestroyWindow(ctl);
+                    break;
+                }
+            } else {
+                check(!ctl.is_null(), "WINDOW")?;
+            }
         }
+        configure_frame(h);
+        refresh_tip(h);
         focus_cue(h, false);
         layout(h);
         ShowWindow(h, SW_SHOWNORMAL);
+        #[cfg(test)]
+        if preview {
+            tests::exercise(h);
+            DestroyWindow(h);
+        }
         tray(h, false, None);
         if setup {
             worker(h, "preflight")
@@ -1087,7 +1532,39 @@ pub fn run(preview: bool) -> R<()> {
             watch(h)?
         }
         let mut msg = std::mem::zeroed();
-        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+        loop {
+            let timer = UI.with_borrow(|v| v.timer);
+            if timer.is_null() {
+                if GetMessageW(&mut msg, null_mut(), 0, 0) <= 0 {
+                    break;
+                }
+            } else {
+                match MsgWaitForMultipleObjectsEx(
+                    1,
+                    &timer,
+                    INFINITE,
+                    QS_ALLINPUT,
+                    MWMO_INPUTAVAILABLE,
+                ) {
+                    WAIT_OBJECT_0 => {
+                        tick(h);
+                        continue;
+                    }
+                    WAIT_FAILED => {
+                        stop_timer();
+                        edit(|s| s.slide = None);
+                        layout(h);
+                        continue;
+                    }
+                    _ => {}
+                }
+                if PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) == 0 {
+                    continue;
+                }
+                if msg.message == WM_QUIT {
+                    break;
+                }
+            }
             if matches!(msg.message, WM_LBUTTONDOWN | WM_RBUTTONDOWN) {
                 focus_cue(h, false)
             }

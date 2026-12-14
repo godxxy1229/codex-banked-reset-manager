@@ -4,7 +4,7 @@ A small open-source Codex reset scheduler. Automatically use one saved OpenAI Co
 
 ChatGPT calls these **Usage limit resets**. Older posts may call them **Codex reset credits**. “Codex auto redeem reset” or “Codex auto reset reserve” means scheduling an existing reset, not adding quota.
 
-[한국어](README.ko.md) · [Download Windows beta](https://github.com/godxxy1229/codex-usage-limit-auto-reset/releases/tag/v3.0.0-beta.1)
+[Korean](README.ko.md) · [Download Windows beta](https://github.com/godxxy1229/codex-usage-limit-auto-reset/releases/tag/v3.0.0-beta.2)
 
 ![Windows manager showing automatic use and a scheduled reset](docs/images/manager-native.png)
 
@@ -13,10 +13,12 @@ ChatGPT calls these **Usage limit resets**. Older posts may call them **Codex re
 ## Quick start — Windows 10/11 x64
 
 1. Sign in to Codex CLI 0.144.1 or newer, installed through global npm in its default location.
-2. Download `CodexResetManager-x64.exe` from the [release](https://github.com/godxxy1229/codex-usage-limit-auto-reset/releases/tag/v3.0.0-beta.1). This beta is unsigned; compare its SHA-256 with the published checksum.
+2. Download `CodexResetManager-x64.exe` from the [release](https://github.com/godxxy1229/codex-usage-limit-auto-reset/releases/tag/v3.0.0-beta.2). This beta is unsigned; compare its SHA-256 with the published checksum.
 3. Open the EXE, choose **Install**, then **Start automatic use**. **Automatic · On** is the setting; look for a **Scheduled use** time to confirm a reservation.
 
-No Python, PowerShell 7 or administrator rights required. Reopen **Codex Usage Limit Reset Manager** from Start. Choose **Details → Language** to override the Windows display language.
+No Python, PowerShell 7 or administrator rights required. Reopen **Codex Usage Limit Reset Manager** from Start. Change language under **Details → Display language**.
+
+**Refresh schedule** shows the saved schedule first, then checks it in the background. It never uses a reset. Closing the window hides it in the tray.
 
 Updating? Choose **Exit UI** in the tray before opening the new EXE. An active reservation must match the same account, target and schedule with at least 10 minutes before the trigger. See [recovery notes](native/README.md) if interrupted. Don't run the old Python `setup.cmd` after migration.
 
@@ -52,7 +54,7 @@ One task uses only the selected reset about **5 minutes before expiry**. New Win
 
 Windows uses its synchronized clock first. Otherwise the app checks `time.windows.com` and `time.cloudflare.com`. Both must reply within 1 second, agree within 1 second, and be within ±3 minutes of the PC. **Adjusted internally** means only the app adjusts its timing. Linux still requires OS synchronization.
 
-Temporary clock or connection errors can leave a verified reservation in place. A fresh check is required before use. Check the reason in the manager and choose **Check now**, or wait for the next 30-minute check while signed in. Use `status --json` and `doctor` for read-only diagnostics. If the app is outdated, rerun setup without removing the existing installation.
+Temporary clock or connection errors can leave a verified reservation in place. A fresh check is required before use. Choose **Refresh schedule** or wait for the next 30-minute check while signed in. Use `status --json` and `doctor` for read-only diagnostics. If the app is outdated, rerun setup without removing the existing installation.
 
 When the global Codex CLI changes, `ManagerSync` automatically revalidates it read-only: version, platform trust, required app-server contracts, account, and full reset list. Windows verifies Authenticode; Linux verifies npm registry signatures, GitHub provenance, and the native executable hash. Only validated CLI updates are approved for future reservations.
 

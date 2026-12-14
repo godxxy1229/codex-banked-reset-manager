@@ -1,22 +1,24 @@
 # Codex 사용 한도 초기화 관리자
 
-OpenAI Codex의 사용 한도 초기화권을 **만료 약 5분 전**에 자동으로 사용합니다. Windows에서는 작은 Rust 앱으로, Linux에서는 Python과 systemd로 동작합니다.
+OpenAI Codex의 사용 한도 초기화를 **만료 약 5분 전**에 자동으로 실행합니다. Windows에서는 작은 Rust 앱으로, Linux에서는 Python과 systemd로 동작합니다.
 
-ChatGPT에서는 **Usage limit resets**, 이전 글에서는 **Codex reset credits**라고 부릅니다. 기존 초기화권의 사용을 예약할 뿐 추가 한도를 만들지 않습니다.
+ChatGPT에서는 **Usage limit resets**, 이전 글에서는 **Codex reset credits**라고 부릅니다. 계정에 있는 초기화 항목만 예약하며 추가 한도를 만들지 않습니다.
 
-[English](README.md) · [Windows 베타 다운로드](https://github.com/godxxy1229/codex-usage-limit-auto-reset/releases/tag/v3.0.0-beta.1)
+[English](README.md) · [Windows 베타 다운로드](https://github.com/godxxy1229/codex-usage-limit-auto-reset/releases/tag/v3.0.0-beta.2)
 
-![자동 사용과 예정 시각이 표시된 Windows 관리창](docs/images/manager-native.png)
+![자동 사용과 예정 시각이 표시된 Windows 관리창](docs/images/manager-native-ko.png)
 
 *실제 Windows 관리창에 예시 데이터를 표시한 화면입니다.*
 
 ## 빠른 시작 — Windows 10/11 x64
 
 1. 전역 npm으로 설치한 Codex CLI 0.144.1 이상에 로그인합니다. 기본 npm 설치 경로를 사용하세요.
-2. [릴리스](https://github.com/godxxy1229/codex-usage-limit-auto-reset/releases/tag/v3.0.0-beta.1)의 `CodexResetManager-x64.exe`를 받습니다. 서명되지 않은 베타이므로 함께 제공한 SHA-256을 대조하세요.
+2. [릴리스](https://github.com/godxxy1229/codex-usage-limit-auto-reset/releases/tag/v3.0.0-beta.2)의 `CodexResetManager-x64.exe`를 받습니다. 서명되지 않은 베타이므로 함께 제공한 SHA-256을 대조하세요.
 3. 파일을 열고 **설치 → 자동 사용 시작**을 선택합니다. **자동 사용 켜짐**은 설정이며 실제 예약은 **사용 예정** 시각으로 확인합니다.
 
-Python, PowerShell 7, 관리자 권한은 필요 없습니다. 시작 메뉴에서 **Codex Usage Limit Reset Manager**를 열고 **상세 정보 → 언어**에서 표시 언어를 바꿀 수 있습니다.
+Python, PowerShell 7, 관리자 권한은 필요 없습니다. 시작 메뉴에서 **Codex Usage Limit Reset Manager**를 열고 **상세 정보 → 표시 언어**에서 언어를 바꿀 수 있습니다.
+
+**예약 새로고침**은 저장된 일정을 먼저 보여주고 백그라운드에서 다시 확인합니다. 사용 한도를 즉시 초기화하지 않습니다. 창을 닫으면 트레이로 숨겨집니다.
 
 기존 사용자는 트레이에서 **관리창 종료** 후 새 EXE로 업데이트하세요. 활성 예약이 있으면 계정·대상·일정이 일치하고 작업 시작까지 10분 이상 남아야 이전합니다. 설치 중단 시 [복구 안내](native/README.md)를 참조하세요. 이전 후에는 기존 Python용 `setup.cmd`를 실행하지 마세요.
 
@@ -52,7 +54,7 @@ chmod +x setup-linux.sh
 
 Windows는 동기화된 시스템 시계를 우선 사용합니다. 미동기화 상태에서는 `time.windows.com`과 `time.cloudflare.com`을 조회합니다. 두 서버 모두 왕복 지연 1초 이하, 서로의 오차 1초 이하, PC와의 오차 ±3분 이내여야 합니다. **내부 보정**는 프로그램 안에서만 시각을 보정한다는 뜻입니다. Linux는 기존처럼 OS 동기화가 필요합니다.
 
-일시적인 시간·연결 오류에는 검증된 예약을 유지할 수 있으며, 사용 직전에 다시 확인합니다. 관리창에서 원인을 확인한 뒤 **지금 확인**를 누르거나 로그인 상태에서 다음 30분 주기 확인을 기다리세요. `status --json`과 `doctor`는 읽기 전용 진단입니다. 구버전이라면 기존 설치본을 삭제하지 않고 설치기를 다시 실행하세요.
+일시적인 시간·연결 오류에는 검증된 예약을 유지할 수 있으며, 사용 직전에 다시 확인합니다. **예약 새로고침**을 누르거나 로그인 상태에서 다음 30분 주기 확인을 기다리세요. `status --json`과 `doctor`는 읽기 전용 진단입니다. 구버전이라면 기존 설치본을 삭제하지 않고 설치기를 다시 실행하세요.
 
 전역 Codex CLI가 변경되면 `ManagerSync`가 버전, 플랫폼별 신뢰 정보, 필요한 app-server 계약, 계정, 전체 사용 한도 초기화 목록을 읽기 전용으로 자동 재검증합니다. Windows는 Authenticode를 확인하고 Linux는 npm registry 서명, GitHub provenance 및 native 실행 파일 해시를 확인합니다. 검증된 CLI 업데이트만 후속 예약에 승인합니다.
 

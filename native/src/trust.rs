@@ -1,7 +1,14 @@
 use crate::common::*;
 use serde_json::{Value, json};
-use std::path::{Path, PathBuf};
+use std::{
+    fs::{File, OpenOptions},
+    os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
+    path::{Path, PathBuf},
+};
 use windows_sys::Win32::Security::{Cryptography::*, WinTrust::*};
+use windows_sys::Win32::Storage::FileSystem::{
+    BY_HANDLE_FILE_INFORMATION, FILE_SHARE_READ, GetFileInformationByHandle,
+};
 
 fn publisher(path: &Path) -> R<String> {
     let file = wide(string(path)?);
@@ -156,27 +163,121 @@ fn schema(exe: &Path) -> R<()> {
         "SCHEMA",
     )
 }
-pub fn pinned(pin: &Value) -> R<()> {
-    let path = Path::new(text(pin, "codexExe")?);
+// A validated handle is scoped to ONE check, never kept by the tray. Disallow
+// both writes and delete/rename, including through another link to this file.
+fn hold(path: &Path) -> R<File> {
+    check(path.is_absolute(), "CLI_PATH")?;
+    OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(path)
+        .map_err(|_| "CLI_CHANGED")
+}
+fn identity(f: &File) -> R<(u32, u32, u32)> {
+    let mut i: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
     check(
-        path.is_absolute() && hash(path)? == text(pin, "codexSha256")?,
+        unsafe { GetFileInformationByHandle(f.as_raw_handle(), &mut i) } != 0,
         "CLI_CHANGED",
     )?;
-    check(publisher(path)? == text(pin, "signerSubject")?, "SIGNATURE")?;
-    let v = output(hidden(path).arg("--version"), 10)?;
-    check(
-        String::from_utf8_lossy(&v).trim() == text(pin, "codexVersion")?,
-        "CLI_CHANGED",
+    Ok((i.dwVolumeSerialNumber, i.nFileIndexHigh, i.nFileIndexLow))
+}
+fn same(path: &Path, file: &File) -> R<()> {
+    check(identity(file)? == identity(&hold(path)?)?, "CLI_CHANGED")
+}
+// Only a previously committed runtime can attest to a successful schema
+// check. Revalidate on every upgrade, including changes to the manager.
+fn reusable(policy: &Value, candidate: &Value, native: &str) -> bool {
+    valid_hash(native)
+        && policy["schemaVersion"] == 2
+        && policy["nativeSha256"] == native
+        && policy["approvedCli"] == *candidate
+        && candidate["contract"] == CONTRACT
+}
+const CONTRACT: &str = "exact-credit-v1";
+pub struct Verified {
+    file: File,
+    path: PathBuf,
+    pub pin: Value,
+}
+impl Verified {
+    pub fn unchanged(&self) -> R<()> {
+        same(&self.path, &self.file)
+    }
+    pub fn finish(self) -> R<Value> {
+        let (path, version) = cli()?;
+        check(
+            path == self.path && self.pin["codexVersion"] == version,
+            "CLI_CHANGED",
+        )?;
+        self.unchanged()?;
+        Ok(self.pin)
+    }
+}
+fn verify_file(path: PathBuf, ver: &str, home: &Path, expected: Option<&Value>) -> R<Verified> {
+    let file = hold(&path)?;
+    let (signer, sha) = std::thread::scope(|scope| -> R<_> {
+        let h = scope.spawn(|| hash_reader(&file));
+        let signer = publisher(&path)?;
+        Ok((signer, h.join().map_err(|_| "BINARY")??))
+    })?;
+    if let Some(pin) = expected {
+        check(
+            sha == text(pin, "codexSha256")? && signer == text(pin, "signerSubject")?,
+            "CLI_CHANGED",
+        )?;
+    }
+    same(&path, &file)?;
+    let v = output(hidden(&path).arg("--version"), 10)?;
+    check(String::from_utf8_lossy(&v).trim() == ver, "CLI_CHANGED")?;
+    let pin = json!({"codexExe":path,"codexVersion":ver,"codexSha256":sha,"signerSubject":signer,"codexHome":home,"contract":CONTRACT});
+    let checked = Verified { file, path, pin };
+    checked.unchanged()?;
+    Ok(checked)
+}
+pub fn pinned(pin: &Value) -> R<Verified> {
+    verify_file(
+        text(pin, "codexExe")?.into(),
+        text(pin, "codexVersion")?,
+        Path::new(text(pin, "codexHome")?),
+        Some(pin),
     )
 }
-pub fn verify(home: &Path) -> R<Value> {
+pub fn verify(home: &Path, policy: &Value) -> R<Verified> {
     let (path, ver) = cli()?;
-    let signer = publisher(&path)?;
-    let pin = json!({"codexExe":path,"codexVersion":ver,"codexSha256":hash(&path)?,"signerSubject":signer,"codexHome":home});
-    pinned(&pin)?;
-    schema(&path).map_err(|_| "SCHEMA")?;
-    check(cli()? == (path, ver), "CLI_CHANGED")?;
-    Ok(pin)
+    let verified = verify_file(path, &ver, home, None)?;
+    if !reusable(policy, &verified.pin, &hash(&exe()?)?) {
+        schema(&verified.path).map_err(|_| "SCHEMA")?;
+    }
+    verified.unchanged()?;
+    Ok(verified)
+}
+#[test]
+fn pin_cache() {
+    let native = digest(b"manager");
+    let pin = json!({"codexExe":"x","codexVersion":"v","codexSha256":"sha","contract":CONTRACT,"signerSubject":"signer","codexHome":"home"});
+    let p = json!({"schemaVersion":2,"nativeSha256":native,"approvedCli":pin});
+    assert!(reusable(&p, &pin, &native));
+    for k in pin.as_object().unwrap().keys() {
+        let mut changed = p.clone();
+        changed["approvedCli"][k] = Value::Null;
+        assert!(!reusable(&changed, &pin, &native));
+    }
+    assert!(!reusable(&p, &pin, &digest(b"new build")));
+}
+#[test]
+fn immutable_handle() {
+    let tmp = tempfile::tempdir().unwrap();
+    let a = tmp.path().join("one");
+    let b = tmp.path().join("two");
+    std::fs::write(&a, b"1").unwrap();
+    std::fs::write(&b, b"1").unwrap();
+    let f = hold(&a).unwrap();
+    assert!(same(&a, &f).is_ok());
+    assert!(same(&b, &f).is_err());
+    assert!(std::fs::write(&a, b"2").is_err());
+    assert!(std::fs::rename(&a, tmp.path().join("three")).is_err());
+    drop(f);
+    std::fs::write(&a, b"2").unwrap();
 }
 #[test]
 fn versions() {

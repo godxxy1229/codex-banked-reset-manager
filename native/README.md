@@ -2,8 +2,11 @@
 
 The same x64 executable is the installer, manager, tray and scheduled guard.
 The window is optional. There is no UI startup task, permanent Codex process,
-WebView or idle animation loop. The UI reads local state; **Check now** runs a
-check in a worker. System language, theme and animation settings are respected.
+WebView or idle animation loop. **Refresh schedule** reads local state, then
+verifies the account, reset list, CLI and clock in a worker. It never redeems a
+reset. Only the schema check is reused for an identical approved CLI and manager.
+The header doubles as a drag handle; high contrast uses the system title bar.
+System language, theme and animation settings are respected.
 The display language can be overridden (English, Korean, Japanese, simplified or traditional Chinese).
 
 ## Build and test
@@ -25,6 +28,9 @@ For the optional COM integration test run
 `cargo test --locked scheduler_rollback -- --ignored`. It creates and
 removes a unique Task Scheduler folder and uses a temporary directory.
 The preview window has fixed sample data and cannot redeem anything.
+On an interactive desktop with composition enabled and high contrast off,
+`cargo test --locked windows_preview -- --ignored --nocapture` checks the
+frame, transitions, localized buttons and DPI scaling and exports sample PNGs.
 To package an unsigned Windows build with local paths remapped, run
 `pwsh -File .\native\package.ps1` from the repository root. The EXE
 and SHA256SUMS.txt are written to `dist/`.
@@ -78,10 +84,11 @@ Do not share local state files or backups.
   run `.\CodexResetManager-x64.exe recover | Out-String` and recheck status.
   Do not restore an old snapshot after dispatch or run the legacy installer on
   top of a native installation.
-- **Details → Uninstall** pauses future use and removes ManagerSync and the
+- **Details → Uninstall app…** asks for confirmation, then pauses future use and removes ManagerSync and the
   shortcut. A live dispatch is never forcibly terminated. Retry after it exits
   if busy. Disabled task records, binaries, settings and history remain on disk.
-- **Details → Logs** opens the local logs. Time or connection failures may clear
+- **Details → Open log folder** opens the local logs. The app appends events
+  to `logs/native.jsonl` without automatic rotation. Time or connection failures may clear
   on the next check. A lost response is never retried by a new process.
 
 ## 한국어 복구 안내
@@ -90,5 +97,6 @@ Do not share local state files or backups.
 `state\migration.json`이 남았다면 관리창을 모두 종료하고 다운로드 폴더에서
 `.\CodexResetManager-x64.exe recover | Out-String`을 실행하세요. 이전 상태로
 돌아간 뒤 예약을 다시 확인하세요. 이미 사용 요청을 보낸 뒤에는 과거 예약을 임의로
-복원하지 마세요. **상세 정보 → 제거**는 자동 사용을 중지하고 ManagerSync와
-바로가기를 제거하며, 기록과 설치 파일은 보존합니다.
+복원하지 마세요. **상세 정보 → 앱 제거…**는 확인 후 자동 사용을 중지하고 ManagerSync와
+바로가기를 제거하며, 기록과 설치 파일은 보존합니다. **로그 폴더 열기**에서 확인할 수
+있는 `logs/native.jsonl`은 자동으로 정리되지 않습니다.
