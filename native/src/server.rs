@@ -1,0 +1,284 @@
+use crate::{common::*, trust};
+use serde_json::{Value, json};
+use std::{
+    io::{BufRead, BufReader, Read, Write},
+    path::Path,
+    process::{Child, Command, Stdio},
+    sync::mpsc::{Receiver, sync_channel},
+    time::{Duration, Instant},
+};
+use uuid::Uuid;
+
+pub struct Server {
+    child: Child,
+    rx: Receiver<R<Value>>,
+    id: u64,
+}
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+pub struct Credit {
+    id: String,
+    pub target: Value,
+}
+impl Credit {
+    pub fn expiry(&self) -> Option<i64> {
+        self.target["expiresAt"].as_i64()
+    }
+}
+pub(crate) fn parse(summary: &Value) -> R<Vec<Credit>> {
+    let rows = summary["credits"].as_array().ok_or("LIST")?;
+    check(
+        summary["availableCount"].as_u64() == Some(rows.len() as u64),
+        "LIST",
+    )?;
+    let mut out: Vec<Credit> = Vec::new();
+    for row in rows {
+        let id = text(row, "id")?;
+        check(
+            row.as_object().is_some_and(|o| {
+                o.keys().all(|k| {
+                    matches!(
+                        k.as_str(),
+                        "id" | "expiresAt"
+                            | "grantedAt"
+                            | "status"
+                            | "resetType"
+                            | "title"
+                            | "description"
+                    )
+                })
+            }) && id.trim() == id
+                && !out.iter().any(|c| c.id == id)
+                && row["status"] == "available"
+                && row["resetType"] == "codexRateLimits",
+            "LIST",
+        )?;
+        let granted = row["grantedAt"].as_i64().filter(|&n| n > 0).ok_or("LIST")?;
+        let expires = row.get("expiresAt").ok_or("LIST")?;
+        check(
+            expires.is_null()
+                || expires
+                    .as_i64()
+                    .is_some_and(|n| n > granted && n < 253402300800),
+            "LIST",
+        )?;
+        for k in ["title", "description"] {
+            check(row[k].is_null() || row[k].is_string(), "LIST")?
+        }
+        out.push(Credit{id:id.into(),target:json!({"creditIdSha256":digest(id.as_bytes()),"expiresAt":expires,"grantedAt":granted,"resetType":"codexRateLimits"})});
+    }
+    out.sort_by_key(|c| c.expiry().unwrap_or(i64::MAX));
+    Ok(out)
+}
+pub fn earliest(rows: &[Credit]) -> R<Option<&Credit>> {
+    let Some(first) = rows.first().filter(|c| c.expiry().is_some()) else {
+        return Ok(None);
+    };
+    check(
+        !rows.get(1).is_some_and(|c| c.expiry() == first.expiry()),
+        "TIE",
+    )?;
+    Ok(Some(first))
+}
+pub fn open(pin: &Value) -> R<Server> {
+    trust::pinned(pin)?;
+    Server::start(
+        hidden(Path::new(text(pin, "codexExe")?)).args(["app-server", "--stdio"]),
+        Path::new(text(pin, "codexHome")?),
+    )
+}
+pub fn probe(expected: Option<&str>) -> R<(Value, String, Vec<Credit>)> {
+    let home = if std::env::var_os("CODEX_HOME").is_some() {
+        env("CODEX_HOME")?
+    } else {
+        env("USERPROFILE")?.join(".codex")
+    };
+    let pin = trust::verify(&home)?;
+    let (account, rows) = open(&pin)?.list(expected)?;
+    trust::pinned(&pin)?;
+    Ok((pin, account, rows))
+}
+#[derive(PartialEq, Debug)]
+pub enum Outcome {
+    Success,
+    Empty,
+    Denied,
+}
+impl Server {
+    fn start(cmd: &mut Command, home: &Path) -> R<Self> {
+        let mut child = cmd
+            .env("CODEX_HOME", home)
+            .stdin(Stdio::piped())
+            .spawn()
+            .map_err(|_| "CLI")?;
+        let pipe = child.stdout.take().ok_or("CLI")?;
+        let (tx, rx) = sync_channel(8);
+        std::thread::spawn(move || {
+            let mut buf = BufReader::new(pipe);
+            loop {
+                let mut line = Vec::new();
+                if buf
+                    .by_ref()
+                    .take(2_000_000)
+                    .read_until(b'\n', &mut line)
+                    .unwrap_or(0)
+                    == 0
+                {
+                    break;
+                }
+                if tx
+                    .send(serde_json::from_slice(&line).map_err(|_| "PROTOCOL"))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        let mut s = Self { child, rx, id: 0 };
+        let r=s.rpc("initialize",json!({"clientInfo":{"name":"codex-reset-credit-guard","title":"Codex Usage Limit Reset Guard","version":env!("CARGO_PKG_VERSION")}}),15000)?;
+        check(
+            r["platformFamily"] == "windows"
+                && r["platformOs"] == "windows"
+                && Path::new(text(&r, "codexHome")?) == home,
+            "PLATFORM",
+        )?;
+        s.write(json!({"method":"initialized"}))?;
+        Ok(s)
+    }
+    fn write(&mut self, v: Value) -> R<()> {
+        let mut line = v.to_string();
+        line.push('\n');
+        self.child
+            .stdin
+            .as_mut()
+            .ok_or("LOST")?
+            .write_all(line.as_bytes())
+            .map_err(|_| "LOST")
+    }
+    fn rpc(&mut self, method: &str, params: Value, ms: u64) -> R<Value> {
+        self.id += 1;
+        let mut msg = json!({"method":method,"id":self.id});
+        if !params.is_null() {
+            msg["params"] = params;
+        }
+        self.write(msg)?;
+        let start = Instant::now();
+        for _ in 0..128 {
+            let limit = Duration::from_millis(ms)
+                .checked_sub(start.elapsed())
+                .ok_or("LOST")?;
+            let r = self.rx.recv_timeout(limit).map_err(|_| "LOST")??;
+            if r.get("id").is_none()
+                && r["method"].is_string()
+                && r.get("result").is_none()
+                && r.get("error").is_none()
+            {
+                continue;
+            }
+            check(r["id"] == self.id && r.get("method").is_none(), "PROTOCOL")?;
+            if let Some(e) = r.get("error") {
+                if e["code"] == -32603
+                    && e["message"] == "rate limit reset consume timed out"
+                    && r.get("result").is_none()
+                {
+                    return Err("LOST");
+                }
+                return Err("RPC");
+            }
+            return r.get("result").cloned().ok_or("PROTOCOL");
+        }
+        Err("PROTOCOL")
+    }
+    pub fn list(&mut self, expected: Option<&str>) -> R<(String, Vec<Credit>)> {
+        let a = self.rpc("account/read", json!({"refreshToken":false}), 15000)?;
+        check(a["account"]["type"] == "chatgpt", "LOGIN")?;
+        let email = text(&a["account"], "email")?.trim().to_lowercase();
+        let account = digest(email.as_bytes());
+        check(expected.is_none_or(|x| x == account), "ACCOUNT")?;
+        let l = self.rpc("account/rateLimits/read", Value::Null, 15000)?;
+        Ok((account, parse(&l["rateLimitResetCredits"])?))
+    }
+    // No public method accepts an arbitrary ID, nor can callers omit it.
+    pub fn consume(&mut self, c: &Credit, expected: &Value, key: Uuid, timeout: u64) -> R<Outcome> {
+        check(
+            c.target == *expected
+                && !c.id.trim().is_empty()
+                && digest(c.id.as_bytes()) == expected["creditIdSha256"]
+                && key.get_version_num() == 4,
+            "TARGET",
+        )?;
+        let r = self.rpc(
+            "account/rateLimitResetCredit/consume",
+            json!({"creditId":c.id,"idempotencyKey":key.to_string()}),
+            timeout,
+        )?;
+        check(r.as_object().is_some_and(|m| m.len() == 1), "OUTCOME")?;
+        match text(&r, "outcome")? {
+            "reset" | "alreadyRedeemed" => Ok(Outcome::Success),
+            "nothingToReset" => Ok(Outcome::Empty),
+            "noCredit" => Ok(Outcome::Denied),
+            _ => Err("OUTCOME"),
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn fake(args: &[(&str, &str)]) -> Server {
+        let mut cmd = hidden(Path::new("py.exe"));
+        cmd.args(["-3.13", "-B", "../tests/fake_app_server.py"])
+            .env("FAKE_EXPECTED_CREDIT_ID", "fake-credit-id")
+            .env("FAKE_REQUIRE_STABLE_REPLAY", "1")
+            .env("FAKE_INTERLEAVE_NOTIFICATION", "1");
+        for &(k, v) in args {
+            cmd.env(k, v);
+        }
+        Server::start(&mut cmd, Path::new(r"C:\fake-codex-home")).unwrap()
+    }
+    #[test]
+    fn transport() {
+        let mut s = fake(&[
+            (
+                "FAKE_CONSUME_OUTCOMES",
+                r#"["nothingToReset","alreadyRedeemed","reset","noCredit","new"]"#,
+            ),
+            ("FAKE_DROP_CONSUME_RESPONSES", "1"),
+        ]);
+        let (a, v) = s.list(None).unwrap();
+        assert_eq!(s.list(Some("wrong")).err(), Some("ACCOUNT"));
+        assert!(s.list(Some(&a)).is_ok());
+        let c = &v[0];
+        let k = Uuid::new_v4();
+        assert_eq!(s.consume(c, &Value::Null, k, 50), Err("TARGET"));
+        for result in [
+            Err("LOST"),
+            Ok(Outcome::Empty),
+            Ok(Outcome::Success),
+            Ok(Outcome::Success),
+            Ok(Outcome::Denied),
+            Err("OUTCOME"),
+        ] {
+            assert_eq!(s.consume(c, &c.target, k, 300), result);
+        }
+        let mut s = fake(&[("FAKE_EOF_ON_CONSUME", "1")]);
+        assert_eq!(s.consume(c, &c.target, k, 300), Err("LOST"))
+    }
+    #[test]
+    fn lists() {
+        let x = json!({"id":"a","expiresAt":101,"grantedAt":2,"status":"available","resetType":"codexRateLimits"});
+        let mut y = x.clone();
+        y["id"] = json!("b");
+        let pair = |x: &Value, y: &Value| parse(&json!({"availableCount":2,"credits":[x,y]}));
+        assert!(pair(&x, &x).is_err());
+        assert!(earliest(&pair(&x, &y).unwrap()).is_err());
+        y["expiresAt"] = Value::Null;
+        assert_eq!(earliest(&pair(&y, &x).unwrap()).unwrap().unwrap().id, "a");
+        for rows in [Value::Null, json!([x])] {
+            assert!(parse(&json!({"availableCount":2,"credits":rows})).is_err())
+        }
+    }
+}

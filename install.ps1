@@ -65,6 +65,16 @@ param(
 )
 
 Set-StrictMode -Version Latest
+if ($env:LOCALAPPDATA -and (Test-Path -LiteralPath (Join-Path $env:LOCALAPPDATA 'CodexResetCredit\state\migration.json'))) {
+    throw 'Native migration in progress. Use the native manager to recover it first.'
+}
+if ($env:LOCALAPPDATA) {
+    $nativePolicy = Join-Path $env:LOCALAPPDATA 'CodexResetCredit\state\policy.json'
+    if ((Test-Path -LiteralPath $nativePolicy) -and
+        ((Get-Content -Raw -LiteralPath $nativePolicy | ConvertFrom-Json).schemaVersion -eq 2)) {
+        throw 'The native manager owns this installation. Use its EXE to update it.'
+    }
+}
 $ErrorActionPreference = 'Stop'
 
 $TaskFolder = '\CodexResetCredit\'

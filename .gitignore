@@ -4,6 +4,9 @@ __pycache__/
 .pytest_cache/
 *.log
 *.lock
+!Cargo.lock
+/target/
+/dist/
 *manifest*.json
 *.jsonl
 *.json.cancel

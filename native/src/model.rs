@@ -1,0 +1,217 @@
+use crate::{
+    common::*,
+    tasks::{PREFIX, SYNC, Tasks},
+};
+use serde_json::{Value, json};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+use uuid::Uuid;
+
+pub fn state(name: &str) -> R<PathBuf> {
+    Ok(root()?.join("state").join(name))
+}
+pub fn policy() -> R<PathBuf> {
+    state("policy.json")
+}
+pub fn marker() -> R<PathBuf> {
+    state("migration.json")
+}
+pub fn runtime(sha: &str) -> R<PathBuf> {
+    check(valid_hash(sha), "BINARY")?;
+    Ok(root()?
+        .join("runners")
+        .join(format!("CodexResetManager-{sha}.exe")))
+}
+pub fn binding(p: &Value) -> R<PathBuf> {
+    let sha = text(p, "nativeSha256")?;
+    let bin = runtime(sha)?;
+    check(
+        p["schemaVersion"] == 2
+            && p["enabled"].is_boolean()
+            && valid_hash(text(p, "accountEmailSha256")?)
+            && p["quarantine"].is_array()
+            && p.get("currentJob").is_some()
+            && p.get("blocked").is_some()
+            && hash(&bin)? == sha,
+        "POLICY",
+    )?;
+    Ok(bin)
+}
+pub fn load() -> R<Value> {
+    check(!marker()?.exists(), "MIGRATION")?;
+    let p = read(&policy()?)?;
+    check(
+        p["uninstalled"] != true && binding(&p)? == exe()?,
+        "OLD_RUNTIME",
+    )?;
+    Ok(p)
+}
+pub fn store(p: &mut Value) -> R<()> {
+    p["updatedAtUtc"] = json!(utc(now()));
+    save(&policy()?, p)
+}
+pub fn schedule(t: i64) -> Value {
+    json!({"triggerAtUtc":utc(t-525),"processAtUtc":utc(t-300),"cutoffAtUtc":utc(t-15),"expiresAtUtc":utc(t)})
+}
+fn manifest(id: Uuid) -> R<PathBuf> {
+    Ok(root()?
+        .join("manifests")
+        .join(format!("managed-{}.json", id.simple())))
+}
+fn name(target: &Value, id: Uuid) -> R<String> {
+    let h = text(target, "creditIdSha256")?;
+    check(valid_hash(h), "TARGET")?;
+    Ok(format!(
+        "Consume-{}-{}",
+        &h[..12],
+        &id.simple().to_string()[..8]
+    ))
+}
+pub struct Job {
+    pub path: PathBuf,
+    pub name: String,
+    pub data: Value,
+    pub t: i64,
+}
+impl Job {
+    pub fn from(p: &Value) -> R<Option<Job>> {
+        let r = &p["currentJob"];
+        if r.is_null() {
+            return Ok(None);
+        }
+        let id = Uuid::parse_str(text(r, "jobId")?).map_err(|_| "JOB")?;
+        let path = manifest(id)?;
+        check(Path::new(text(r, "manifestPath")?) == path, "JOB")?;
+        let j = read(&path)?;
+        let target = &j["target"];
+        let t = target["expiresAt"]
+            .as_i64()
+            .filter(|&x| x > 525 && x < 253402300800)
+            .ok_or("TARGET")?;
+        let name = name(target, id)?;
+        check(
+            j["jobId"] == r["jobId"]
+                && j["task"]["name"] == format!("{PREFIX}{name}")
+                && j["account"]["emailSha256"] == p["accountEmailSha256"]
+                && valid_hash(text(p, "accountEmailSha256")?)
+                && j["schedule"] == schedule(t)
+                && target["resetType"] == "codexRateLimits"
+                && target["grantedAt"].as_i64().is_some_and(|v| v > 0 && v < t),
+            "JOB",
+        )?;
+        if p["schemaVersion"] == 1 {
+            check(j["schemaVersion"] == 3, "LEGACY")?
+        } else {
+            check(
+                j["schemaVersion"] == 4
+                    && j["nativeSha256"] == p["nativeSha256"]
+                    && j["runtime"] == p["approvedCli"]
+                    && p["jobBinding"] == pin(&j),
+                "JOB_BINDING",
+            )?
+        }
+        Ok(Some(Job {
+            path,
+            name,
+            data: j,
+            t,
+        }))
+    }
+    pub fn new(p: &Value, target: &Value) -> R<Self> {
+        let id = Uuid::new_v4();
+        let path = manifest(id)?;
+        let name = name(target, id)?;
+        let t = target["expiresAt"].as_i64().ok_or("TARGET")?;
+        let data = json!({"schemaVersion":4,"jobId":id.to_string(),"createdAtUtc":utc(now()),"state":"PREPARED","armed":false,"target":target,"account":{"emailSha256":p["accountEmailSha256"]},"runtime":p["approvedCli"],"nativeSha256":p["nativeSha256"],"task":{"name":format!("{PREFIX}{name}")},"schedule":schedule(t),"execution":{"phase":"preDispatch","failureCode":null,"terminalAt":null,"result":null}});
+        Ok(Self {
+            path,
+            name,
+            data,
+            t,
+        })
+    }
+    pub fn bind(&self, p: &mut Value) {
+        p["currentJob"] = json!({"jobId":self.data["jobId"],"manifestPath":self.path});
+        p["jobBinding"] = json!(pin(&self.data))
+    }
+    pub fn save(&self) -> R<()> {
+        save(&self.path, &self.data)
+    }
+    pub fn cancelled(&self) -> bool {
+        self.path.with_extension("json.cancel").exists()
+    }
+    pub fn cancel(&self) -> R<()> {
+        save(
+            &self.path.with_extension("json.cancel"),
+            &json!({"schemaVersion":1,"jobId":self.data["jobId"],"requestedAtUtc":utc(now())}),
+        )
+    }
+    pub fn armed(&self) -> bool {
+        self.data["armed"] == true
+            && self.data["state"] == "ARMED"
+            && self.data["execution"]
+                == json!({"phase":"preDispatch","result":null,"terminalAt":null,"failureCode":null})
+            && !self.cancelled()
+    }
+    pub fn finish(&mut self, state: &str, reason: &str, posted: bool) -> R<()> {
+        self.data["state"] = json!(state);
+        self.data["armed"] = json!(false);
+        self.data["execution"] = json!({"phase":if posted{"postDispatch"}else{"preDispatch"},"result":state,"failureCode":if reason.is_empty(){None}else{Some(reason)},"terminalAt":utc(now())});
+        self.save()
+    }
+    pub fn verify(&self, tasks: &Tasks, bin: &Path) -> R<()> {
+        tasks
+            .get(&self.name)?
+            .verify(bin, Some((&self.path, self.t)), None)
+    }
+}
+fn pin(j: &Value) -> String {
+    let mut v = j.clone();
+    for k in ["armed", "execution", "state"] {
+        v[k] = Value::Null
+    }
+    digest(v.to_string().as_bytes())
+}
+pub fn inventory(tasks: &Tasks, current: Option<&Job>) -> R<()> {
+    for t in tasks.list()? {
+        if (t.enabled || t.running) && t.name != SYNC {
+            check(current.is_some_and(|j| j.name == t.name), "EXTRA_TASK")?
+        }
+    }
+    let dir = root()?.join("manifests");
+    if dir.exists() {
+        for f in fs::read_dir(dir).map_err(|_| "READ")? {
+            let path = f.map_err(|_| "READ")?.path();
+            if path.extension().is_some_and(|x| x == "json")
+                && !current.is_some_and(|j| j.path == path)
+            {
+                let data = read(&path)?;
+                check(
+                    data["armed"] == false && data["state"] != "ARMED",
+                    "EXTRA_JOB",
+                )?
+            }
+        }
+    }
+    Ok(())
+}
+pub fn available(t: i64, corrected: i64, local: i64) -> bool {
+    t - 525 - corrected.max(local) >= 600
+}
+#[test]
+fn margin() {
+    assert!(available(2000, 875, 875));
+    assert!(!available(2000, 875, 876));
+    assert!(!available(2000, 876, 875));
+}
+#[test]
+fn binding_changes() {
+    let mut j = json!({"target":{"expiresAt":5},"runtime":"first","state":"ARMED"});
+    let h = pin(&j);
+    j["state"] = json!("SUCCEEDED");
+    assert_eq!(pin(&j), h);
+    j["target"]["expiresAt"] = json!(4);
+    assert_ne!(pin(&j), h)
+}

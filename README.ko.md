@@ -1,35 +1,24 @@
 # Codex 사용 한도 초기화 관리자
 
-Codex Usage Limit Reset Manager는 Windows 및 systemd Linux용으로 만든 작고 단순한 오픈소스 Codex reset scheduler입니다. OpenAI Codex에서 선택한 사용 한도 초기화 한 건을 만료 약 5분 전에 자동으로 사용합니다. 몇 개의 Python 스크립트와 로컬 Codex CLI app-server, 운영체제의 작업 스케줄러를 결합한 토이 프로젝트이며 Windows에는 작은 Tkinter 관리창도 포함됩니다.
+OpenAI Codex의 사용 한도 초기화권을 **만료 약 5분 전**에 자동으로 사용합니다. Windows에서는 작은 Rust 앱으로, Linux에서는 Python과 systemd로 동작합니다.
 
-ChatGPT 화면에는 이 기능이 **Usage limit resets**로 표시됩니다. 과거 게시물에서는 **Codex reset credits**라고 부르기도 하며, 로컬 Codex app-server는 내부적으로 rate-limit reset credit 용어를 사용합니다.
+ChatGPT에서는 **Usage limit resets**, 이전 글에서는 **Codex reset credits**라고 부릅니다. 기존 초기화권의 사용을 예약할 뿐 추가 한도를 만들지 않습니다.
 
-**Codex auto redeem reset**, **Codex auto reset reserve** 같은 검색 문구는 이 프로젝트에서 기존 사용 한도 초기화 항목의 사용을 예약하고 실행한다는 뜻일 뿐이며, 추가 초기화를 만들거나 플랜의 사용 한도를 늘리지 않고 `auth.json`을 읽거나 backend API를 직접 호출하지 않습니다.
+[English](README.md) · [Windows 베타 다운로드](https://github.com/godxxy1229/codex-usage-limit-auto-reset/releases/tag/v3.0.0-beta.1)
 
-영문 문서는 [README.md](README.md)에 있습니다.
+![자동 사용과 예정 시각이 표시된 Windows 관리창](docs/images/manager-native.png)
 
-![자동 사용이 켜져 있고 사용 한도 초기화 시각이 예약된 Codex Usage Limit Reset Manager 창](docs/images/manager-ui-example-01.png)
+*실제 Windows 관리창에 예시 데이터를 표시한 화면입니다.*
 
-*실제 Codex Usage Limit Reset Manager 화면입니다.*
+## 빠른 시작 — Windows 10/11 x64
 
-## 빠른 시작 — Windows
+1. 전역 npm으로 설치한 Codex CLI 0.144.1 이상에 로그인합니다. 기본 npm 설치 경로를 사용하세요.
+2. [릴리스](https://github.com/godxxy1229/codex-usage-limit-auto-reset/releases/tag/v3.0.0-beta.1)의 `CodexResetManager-x64.exe`를 받습니다. 서명되지 않은 베타이므로 함께 제공한 SHA-256을 대조하세요.
+3. 파일을 열고 **설치 → 자동 사용 시작**을 선택합니다. **자동 사용 켜짐**은 설정이며 실제 예약은 **사용 예정** 시각으로 확인합니다.
 
-요구 사항:
+Python, PowerShell 7, 관리자 권한은 필요 없습니다. 시작 메뉴에서 **Codex Usage Limit Reset Manager**를 열고 **상세 정보 → 언어**에서 표시 언어를 바꿀 수 있습니다.
 
-- PowerShell 7(`pwsh.exe`)을 사용할 수 있는 Windows
-- 가상 환경이 아닌 정식 릴리스·일반 GIL 기반 CPython 3.11 이상이며, 같은 설치 폴더에 `python.exe`와 `pythonw.exe`가 있을 것
-- 전역 npm으로 설치한 Codex CLI `0.144.1` 이상
-- Codex CLI에 로그인된 계정
-
-CPython 3.10, 사전 릴리스, free-threaded 빌드, PyPy, 가상 환경, WindowsApps 실행 별칭은 지원하지 않습니다. 향후 정식 CPython 3.x는 동일한 내장 capability 검사를 통과할 때만 자동으로 허용되며, 설치기는 Python을 다운로드하지 않습니다.
-
-1. `setup.cmd`를 더블클릭합니다.
-2. 관리창에서 **Start Automatic Use**를 선택합니다.
-3. **Automatic use: On**과 사용 예정 시각을 확인합니다.
-
-새 설치는 일시정지 상태로 시작합니다. 일반 설치에서는 Windows 시간 설정을 변경하거나 시간 복구를 위한 UAC 권한을 요청하지 않습니다.
-
-설치기는 선택한 Python 실행 파일의 절대 경로를 예약 작업에 고정합니다. 해당 Python 설치를 제거하거나 이동하면 호환되는 runtime으로 도구를 다시 설치할 때까지 manager와 one-shot 작업이 실행되지 않습니다.
+기존 사용자는 트레이에서 **관리창 종료** 후 새 EXE로 업데이트하세요. 활성 예약이 있으면 계정·대상·일정이 일치하고 작업 시작까지 10분 이상 남아야 이전합니다. 설치 중단 시 [복구 안내](native/README.md)를 참조하세요. 이전 후에는 기존 Python용 `setup.cmd`를 실행하지 마세요.
 
 ## 빠른 시작 — Linux
 
@@ -61,16 +50,16 @@ chmod +x setup-linux.sh
 
 ### 확인에 실패할 때
 
-Windows는 동기화된 시스템 시계를 우선 사용합니다. 미동기화 상태에서는 `time.windows.com`과 `time.cloudflare.com`을 조회합니다. 두 서버 모두 왕복 지연 1초 이하, 서로의 오차 1초 이하, PC와의 오차 ±3분 이내여야 합니다. **Corrected locally**는 프로그램 안에서만 시각을 보정한다는 뜻입니다. Linux는 기존처럼 OS 동기화가 필요합니다.
+Windows는 동기화된 시스템 시계를 우선 사용합니다. 미동기화 상태에서는 `time.windows.com`과 `time.cloudflare.com`을 조회합니다. 두 서버 모두 왕복 지연 1초 이하, 서로의 오차 1초 이하, PC와의 오차 ±3분 이내여야 합니다. **내부 보정**는 프로그램 안에서만 시각을 보정한다는 뜻입니다. Linux는 기존처럼 OS 동기화가 필요합니다.
 
-일시적인 시간·연결 오류에는 검증된 예약을 유지할 수 있으며, 사용 직전에 다시 확인합니다. 관리창에서 원인을 확인한 뒤 **Check Now**를 누르거나 로그인 상태에서 다음 30분 주기 확인을 기다리세요. `status --json`과 `doctor`는 읽기 전용 진단입니다. 구버전이라면 기존 설치본을 삭제하지 않고 설치기를 다시 실행하세요.
+일시적인 시간·연결 오류에는 검증된 예약을 유지할 수 있으며, 사용 직전에 다시 확인합니다. 관리창에서 원인을 확인한 뒤 **지금 확인**를 누르거나 로그인 상태에서 다음 30분 주기 확인을 기다리세요. `status --json`과 `doctor`는 읽기 전용 진단입니다. 구버전이라면 기존 설치본을 삭제하지 않고 설치기를 다시 실행하세요.
 
 전역 Codex CLI가 변경되면 `ManagerSync`가 버전, 플랫폼별 신뢰 정보, 필요한 app-server 계약, 계정, 전체 사용 한도 초기화 목록을 읽기 전용으로 자동 재검증합니다. Windows는 Authenticode를 확인하고 Linux는 npm registry 서명, GitHub provenance 및 native 실행 파일 해시를 확인합니다. 검증된 CLI 업데이트만 후속 예약에 승인합니다.
 
 ## 알아둘 점
 
-- **X**는 관리창을 알림 영역으로 숨깁니다. **Exit UI**는 창과 tray 아이콘만 종료합니다. 둘 다 자동 사용을 일시정지하지 않으며 시작 메뉴 바로가기로 다시 열 수 있습니다.
-- **Pause Automatic Use** 또는 `pause` 명령은 자동운영을 멈추고 활성 예약에 취소 표시를 남기며 다음 예약을 막습니다.
+- **X**는 관리창을 알림 영역으로 숨깁니다. **관리창 종료**는 창과 tray 아이콘만 종료합니다. 둘 다 자동 사용을 일시정지하지 않으며 시작 메뉴 바로가기로 다시 열 수 있습니다.
+- **일시정지** 또는 `pause` 명령은 자동운영을 멈추고 활성 예약에 취소 표시를 남기며 다음 예약을 막습니다.
 - 작업은 현재 사용자가 로그인한 동안에만 실행됩니다. Windows one-shot 작업은 `WakeToRun`을 유지하지만 Linux timer는 PC를 깨우지 않습니다. Linux의 persistent timer는 user manager가 살아 있는 동안 절전 복귀 후 따라잡을 수 있으며, cutoff가 지난 경우 guard가 계속 실행을 거부합니다.
 - Linux에는 관리창이나 tray 아이콘이 없습니다. `codex-reset-manager status --json`, `enable`, `pause`, `sync --scheduled`, `doctor`를 사용합니다.
 - 같은 Codex 계정의 자동 사용을 여러 PC에서 동시에 켜지 마십시오. 각 설치가 같은 사용 한도 초기화를 두고 경쟁할 수 있습니다.
@@ -82,47 +71,4 @@ Windows는 동기화된 시스템 시계를 우선 사용합니다. 미동기화
 - 불완전하거나 모호한 정보, 계정 변경, 시계 문제, 비호환 CLI, 변경된 계약은 fail-closed 처리합니다.
 - 각 사용 한도 초기화는 미리 선택한 exact internal ID에 고정됩니다. 불명 결과는 해당 항목이 만료되어 목록에서 사라질 때까지 장벽으로 남으며, controller가 추측하거나 더 늦은 항목으로 넘어가지 않습니다.
 
-<details>
-<summary>Advanced / development</summary>
-
-PowerShell에서 설치를 미리 확인하거나 실행합니다.
-
-```powershell
-# 변경하지 않는 사전 확인
-pwsh -NoProfile -File .\install.ps1 -WhatIf -Confirm:$false
-
-# 설치 또는 업데이트
-pwsh -NoProfile -File .\install.ps1 -Confirm:$false
-
-# 필요한 경우 UAC를 이용한 시간 복구 허용
-pwsh -NoProfile -File .\install.ps1 -ConfigureWindowsTime -Confirm:$false
-```
-
-Manager 명령:
-
-```powershell
-python .\codex_reset_manager.py ui
-python .\codex_reset_manager.py enable
-python .\codex_reset_manager.py pause
-python .\codex_reset_manager.py sync --scheduled
-python .\codex_reset_manager.py status --json
-python .\codex_reset_manager.py doctor
-```
-
-Linux 설치본에서도 같은 headless 명령을 사용합니다.
-
-```sh
-codex-reset-manager enable
-codex-reset-manager pause
-codex-reset-manager sync --scheduled
-codex-reset-manager status --json
-codex-reset-manager doctor
-```
-
-실제 consume 없는 fake app-server 테스트를 실행합니다.
-
-```powershell
-python -W error::ResourceWarning -m unittest discover -s tests -v
-```
-
-</details>
+[Windows 빌드·검사·복구 방법](native/README.md)
