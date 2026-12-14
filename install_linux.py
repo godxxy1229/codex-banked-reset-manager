@@ -1147,7 +1147,7 @@ def _install_normal(args: argparse.Namespace) -> dict[str, Any]:
         # schema.  ManagerSync is stopped and active one-shot bytes/state are
         # checked on both sides of this short handoff.
         _assert_snapshots_unchanged(active_files, active_states)
-        _invoke_manager(runtime, layout, ["status", "--json"])
+        _invoke_manager(runtime, layout, ["status", "--json", "--install-bootstrap"])
         with _installer_locks(layout):
             _assert_snapshots_unchanged(active_files, active_states)
             policy = _read_json(policy_path, "Manager policy")
@@ -1323,7 +1323,16 @@ def _install_child(args: argparse.Namespace) -> dict[str, Any]:
     if any(value["state"] not in TERMINAL_STATES for _, value in _manifest_inventory(layout)):
         raise InstallError("A nonterminal one-shot already exists.")
 
-    manifest_path = layout.manifests / f"job-{uuid.uuid4()}.json"
+    selection = _read_json(layout.state / "enrollment.json", "Manager selection")
+    try:
+        pending_id = uuid.UUID(str(selection["jobId"]))
+    except (KeyError, ValueError) as error:
+        raise InstallError("Invalid enrollment ID.") from error
+    if pending_id.version != 4 or selection.get("accountEmailSha256") != policy.get("accountEmailSha256"):
+        raise InstallError("Enrollment account or job ID changed.")
+    manifest_path = layout.manifests / f"managed-{pending_id.hex}.json"
+    if manifest_path.exists():
+        raise InstallError("Enrollment already exists.")
     runtime = RuntimeFiles(
         python, codex, inherited_codex_home, guard_path, None, installer, npm=npm
     )
@@ -1367,6 +1376,9 @@ def _install_child(args: argparse.Namespace) -> dict[str, Any]:
             raise InstallError("Enrolled manifest schema is incomplete.")
         credit_hash = str(target.get("creditIdSha256", ""))
         job_id = uuid.UUID(str(manifest.get("jobId", "")))
+        if (job_id != pending_id or target != selection.get("target")
+                or manifest.get("account") != {"emailSha256": policy["accountEmailSha256"]}):
+            raise InstallError("Enrollment does not match the selected reset.")
         if not re.fullmatch(r"[0-9a-f]{64}", credit_hash):
             raise InstallError("Enrolled target hash is invalid.")
         trigger = _parse_utc(schedule.get("triggerAtUtc"), "triggerAtUtc")

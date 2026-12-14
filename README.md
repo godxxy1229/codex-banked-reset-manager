@@ -27,7 +27,7 @@ CPython 3.10, prereleases, free-threaded builds, PyPy, virtual environments, and
 2. In the manager window, select **Start Automatic Use**.
 3. Check for **Automatic use: On** and a scheduled-use time.
 
-New installations start paused. UAC is requested only when Windows Time needs synchronization with `time.windows.com`; a healthy clock needs no prompt.
+New installations start paused. Normal setup never changes Windows Time or requests a clock repair.
 
 The installer pins scheduled tasks to the selected Python executable's absolute path. Keep that Python installation in place; removing or moving it stops the manager and one-shot tasks until the tool is reinstalled with a compatible runtime.
 
@@ -57,7 +57,13 @@ New Linux installations start paused. Use the full wrapper path immediately afte
 
 `ManagerSync` runs at Windows sign-in or about one minute after the Linux user manager starts, then every 30 minutes. It checks the account, clock, Codex CLI, and complete list of resets, maintains at most one reservation, and never uses a reset.
 
-One exact-ID, one-shot task starts shortly beforehand and uses the reset at about T−5 minutes. It can use only the selected reset and never falls back. Because synchronization runs every 30 minutes, automatic discovery is guaranteed only when a new reset appears with about **46 minutes** remaining. If the controller discovers it too close to expiry, it does not create a rushed live task.
+One task uses only the selected reset about **5 minutes before expiry**. New Windows tasks start 8 min 45 sec early (Linux: 5 min 45 sec) and wait. No new request is sent in the last 15 seconds. Allow at least 49 minutes on Windows or 46 on Linux for a check and the 10-minute registration margin, plus any clock skew and delays.
+
+### If a check fails
+
+Windows uses its synchronized clock first. Otherwise the app checks `time.windows.com` and `time.cloudflare.com`. Both must reply within 1 second, agree within 1 second, and be within ±3 minutes of the PC. **Corrected locally** means only the app adjusts its timing. Linux still requires OS synchronization.
+
+Temporary clock or connection errors can leave a verified reservation in place. A fresh check is required before use. Check the reason in the manager and choose **Check Now**, or wait for the next 30-minute check while signed in. Use `status --json` and `doctor` for read-only diagnostics. If the app is outdated, rerun setup without removing the existing installation.
 
 When the global Codex CLI changes, `ManagerSync` automatically revalidates it read-only: version, platform trust, required app-server contracts, account, and full reset list. Windows verifies Authenticode; Linux verifies npm registry signatures, GitHub provenance, and the native executable hash. Only validated CLI updates are approved for future reservations.
 

@@ -84,6 +84,29 @@ class DispatchLockTests(unittest.TestCase):
 
 
 class ManifestV2Tests(unittest.TestCase):
+    def test_rpc_contract_rejects_description_only_and_extra_outcomes(self):
+        params = {"required": ["idempotencyKey"], "properties": {
+            "creditId": {"type": ["string", "null"]}, "idempotencyKey": {"type": "string"}}}
+        choices = ["alreadyRedeemed", "noCredit", "nothingToReset", "reset"]
+        response = {"properties": {"outcome": {"enum": choices}}}
+        rates = {"definitions": {
+            "RateLimitResetCreditsSummary": {"properties": {
+                "availableCount": {"type": "integer"},
+                "credits": {"items": {"$ref": "#/definitions/RateLimitResetCredit"}}}},
+            "RateLimitResetCredit": {"properties": {
+                "id": {"type": "string"}, "grantedAt": {"type": "integer"},
+                "expiresAt": {"type": ["integer", "null"]}, "status": {}, "resetType": {}}},
+        }}
+        guard._check_rpc_contract(params, response, rates)
+        for outcome in ("newOutcome", "reset"):
+            choices.append(outcome)
+            with self.assertRaises(guard.GuardError):
+                guard._check_rpc_contract(params, response, rates)
+            choices.pop()
+        response["description"] = choices.pop()
+        with self.assertRaises(guard.GuardError):
+            guard._check_rpc_contract(params, response, rates)
+
     def test_new_manifest_never_persists_idempotency_key(self) -> None:
         transport = ReadOnlyTransport()
         binary = guard.BinaryInfo(
@@ -103,7 +126,7 @@ class ManifestV2Tests(unittest.TestCase):
                     Path(binary.path), Path(r"C:\fake-codex-home"), path, force=False
                 )
 
-            self.assertEqual(manifest["schemaVersion"], 2)
+            self.assertEqual(manifest["schemaVersion"], 3 if guard.os.name == "nt" else 2)
             self.assertNotIn("idempotencyKey", manifest)
             stored = json.loads(path.read_text(encoding="utf-8"))
             self.assertNotIn("idempotencyKey", stored)

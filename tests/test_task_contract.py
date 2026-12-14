@@ -55,6 +55,12 @@ class ScheduledTaskContractTests(unittest.TestCase):
     def test_exact_installer_contract_is_accepted(self) -> None:
         self.validate(self.xml())
 
+    def test_v3_requires_longer_windows_runtime(self) -> None:
+        self.manifest["schemaVersion"] = 3
+        with self.assertRaises(guard.GuardError):
+            self.validate(self.xml())
+        self.validate(self.xml().replace("PT10M", "PT15M"))
+
     def test_windowless_python_live_contract_is_accepted(self) -> None:
         pythonw = Path(sys.executable).with_name("pythonw.exe").resolve()
         with mock.patch.object(guard.sys, "executable", str(pythonw)):

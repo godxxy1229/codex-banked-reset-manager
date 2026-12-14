@@ -97,7 +97,7 @@ def write_manifest(
             "signerSubject": "CN=OpenAI, L.L.C.",
         },
         "schedule": {
-            "triggerAtUtc": _utc_text(expires - 345),
+            "triggerAtUtc": _utc_text(expires - (525 if schema == 3 else 345)),
             "processAtUtc": _utc_text(expires - 300),
             "cutoffAtUtc": _utc_text(expires - 15),
             "expiresAtUtc": _utc_text(expires),
@@ -108,7 +108,7 @@ def write_manifest(
         # Adopted legacy v1 manifests keep their original key. New v2
         # manifests intentionally never persist one.
         manifest["idempotencyKey"] = "cb0c64f9-5f27-44f4-9fc5-4e4ae12e522f"
-    if schema == 2:
+    if schema >= 2:
         phase = "postDispatch" if state in {"SUCCEEDED", "NO_ACTION", "INDETERMINATE"} else "preDispatch"
         manifest["execution"] = {
             "phase": phase,
@@ -127,7 +127,7 @@ def set_terminal(path: Path, state: str, *, failure_code: str | None = None) -> 
     manifest["state"] = state
     manifest["armed"] = False
     manifest["task"]["name"] = manifest["task"].get("name")
-    if manifest["schemaVersion"] == 2:
+    if manifest["schemaVersion"] >= 2:
         manifest["execution"] = {
             "phase": "postDispatch" if state in {"SUCCEEDED", "NO_ACTION", "INDETERMINATE"} else "preDispatch",
             "result": state,
@@ -207,14 +207,21 @@ class FakeServices:
         if policy.get("enabled") is not True:
             raise AssertionError("ManagerChildOnly was called before enabled consent was persisted")
         self.created += 1
-        chosen = sorted(self.rows, key=lambda item: item["expiresAt"])[0]
+        pending = json.loads((self.root / "state" / "enrollment.json").read_text(encoding="utf-8"))
+        chosen = min((item for item in self.rows if item["expiresAt"] is not None), key=lambda item: item["expiresAt"])
+        job_id = pending["jobId"]
         path = write_manifest(
             self.root,
             chosen,
-            schema=2,
-            suffix=f"child-{self.created}",
+            schema=3,
+            job_id=job_id,
+            suffix=f"managed-{uuid.UUID(job_id).hex}",
         )
         manifest = json.loads(path.read_text(encoding="utf-8"))
+        suffix = f"{pending['target']['creditIdSha256'][:12]}-{uuid.UUID(job_id).hex[:8]}"
+        manifest["task"]["name"] = rf"\CodexResetCredit\Consume-{suffix}"
+        manifest["runtime"].update({key: value for key, value in policy["approvedCli"].items() if key != "approvedAtUtc"})
+        path.write_text(json.dumps(manifest), encoding="utf-8")
         return {"manifestPath": str(path), "taskName": manifest["task"]["name"], "jobId": manifest["jobId"]}
 
     def notify(self, title: str, message: str, level: str) -> bool:
@@ -241,7 +248,7 @@ class ManagerControllerTests(unittest.TestCase):
     def test_bootstrap_adopts_existing_armed_v1_without_replacing_it(self) -> None:
         existing = write_manifest(self.root, self.first, schema=1, suffix="existing-v1")
 
-        status = self.controller.bootstrap_status()
+        status = self.controller.install_bootstrap()
 
         self.assertEqual(status["automation"], "paused")
         self.assertEqual(status["reservationStatus"], "scheduled")
@@ -249,6 +256,95 @@ class ManagerControllerTests(unittest.TestCase):
         stored = self.policy()
         self.assertEqual(stored["currentJob"]["manifestPath"], str(existing.resolve()))
         self.assertFalse(stored["enabled"])
+
+    def test_read_only_checks_preserve_block_policy_and_reservation(self) -> None:
+        self.controller.enable()
+        self.services.time_failure = "TIME_NOT_SYNCHRONIZED"
+        blocked = self.controller.sync(scheduled=True)
+        self.assertEqual(blocked["blockedCode"], self.services.time_failure)
+        path = Path(self.policy()["currentJob"]["manifestPath"])
+        self.assertTrue(_read_job(path).armed)
+        self.services.time_failure = None
+        before = self.controller.policy_path.read_bytes(), path.read_bytes()
+        self.assertEqual(self.controller.bootstrap_status()["automation"], "attention")
+        report = self.controller.doctor()
+        self.assertFalse(report["healthy"])
+        self.assertIn("TIME_NOT_SYNCHRONIZED", report["issues"])
+        self.assertEqual(before, (self.controller.policy_path.read_bytes(), path.read_bytes()))
+        self.assertEqual(self.services.disarmed, [])
+        self.assertEqual(self.controller.sync()["automation"], "on")
+        self.assertEqual(self.services.created, 1)
+
+    def test_diagnostics_fail_without_repairing_task_or_account(self) -> None:
+        self.controller.enable()
+        self.services.extra_tasks = [ScheduledTask("orphan", True)]
+        self.services.validate_cli = lambda _: dict(snapshot(self.services.rows), accountEmailSha256="f"*64)
+        before = self.controller.policy_path.read_bytes()
+        issues = self.controller.doctor()["issues"]
+        self.assertIn("ACCOUNT_CHANGED", issues)
+        self.assertIn("TASK_INVENTORY_MISMATCH", issues)
+        self.assertEqual(self.services.disabled_tasks, [])
+        self.assertEqual(self.controller.policy_path.read_bytes(), before)
+
+    def test_expired_undispatched_job_recovers_after_absence(self) -> None:
+        self.controller.enable()
+        self.clock[0] = self.first["expiresAt"] - 15
+        self.assertEqual(self.controller.sync()["reservationStatus"], "waiting")
+        self.assertEqual(self.policy()["lastResult"]["state"], "NO_ACTION")
+        self.clock[0] += 16
+        self.assertEqual(self.controller.sync()["reservationStatus"], "waiting")
+        self.services.rows = [self.second]
+        self.assertEqual(self.controller.sync()["reservationStatus"], "scheduled")
+
+    def test_pre_dispatch_time_failure_does_not_block_future_jobs(self) -> None:
+        self.controller.enable()
+        path = Path(self.policy()["currentJob"]["manifestPath"])
+        set_terminal(path, "FAILED", failure_code="PRE_DISPATCH_TIME_SYNC")
+        self.clock[0] = self.first["expiresAt"] + 1
+        self.services.rows = [self.second]
+        self.assertEqual(self.controller.sync()["reservationStatus"], "scheduled")
+        self.assertEqual(self.services.created, 2)
+
+    def test_changed_target_during_enrollment_is_never_committed(self) -> None:
+        create = self.services.create_child
+        def changed(*args):
+            self.services.rows = [self.second]
+            return create(*args)
+        self.services.create_child = changed
+        self.assertEqual(self.controller.enable()["blockedCode"], "CHILD_TARGET_MISMATCH")
+        self.assertIsNone(self.policy()["currentJob"])
+        self.assertEqual(len(self.services.disarmed), 1)
+        self.assertFalse(any(job.armed for job in self.controller._jobs()))
+        self.assertFalse(self.controller.enrollment.exists())
+
+    def test_partial_child_is_recovered_only_if_uncommitted(self) -> None:
+        create = self.services.create_child
+        def crash(*args):
+            create(*args)
+            raise SystemExit
+        self.services.create_child = crash
+        with self.assertRaises(SystemExit):
+            self.controller.enable()
+        self.assertIsNone(self.policy()["currentJob"])
+        self.assertTrue(self.controller.enrollment.exists())
+        self.services.create_child = create
+        self.assertEqual(self.controller.sync()["reservationStatus"], "scheduled")
+        self.assertEqual(len(self.services.disarmed), 1)
+        self.controller.enrollment.write_text(json.dumps({
+            "jobId": self.policy()["currentJob"]["jobId"], "target": self.first
+        }), encoding="utf-8")
+        self.assertEqual(self.controller.sync()["reservationStatus"], "scheduled")
+        self.assertEqual(self.services.created, 2)
+        self.assertEqual(len(self.services.disarmed), 1)
+
+    def test_null_expiry_rows_validated_but_not_scheduled(self) -> None:
+        indefinite = dict(self.first, expiresAt=None)
+        self.services.rows = [indefinite]
+        self.assertEqual(self.controller.enable()["reservationStatus"], "none")
+        self.services.rows.append(self.second)
+        self.assertEqual(self.controller.sync()["nextExpiresAtUtc"], _utc_text(self.second["expiresAt"]))
+        self.services.rows.append(self.first)
+        self.assertEqual(self.controller.sync()["blockedCode"], "INVENTORY_INCOMPLETE")
 
     def test_enable_preserves_existing_job_and_validates_task(self) -> None:
         path = write_manifest(self.root, self.first, schema=1, suffix="existing-v1")

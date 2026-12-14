@@ -647,7 +647,7 @@ class LinuxElapsedTimerControllerTests(unittest.TestCase):
 
 
 class LinuxChildCleanupTests(unittest.TestCase):
-    TASK = "codex-reset-consume-111111111111-22222222.timer"
+    TASK = "codex-reset-consume-cccccccccccc-22222222.timer"
     NOW = 2_000_000_000
 
     def setUp(self) -> None:
@@ -679,7 +679,7 @@ class LinuxChildCleanupTests(unittest.TestCase):
     def _write_valid_manifest(self) -> Path:
         manifest = {
             "schemaVersion": 2,
-            "jobId": str(uuid.uuid4()),
+            "jobId": "22222222-0000-4000-8000-000000000000",
             "createdAtUtc": manager._utc_text(self.NOW),
             "armed": True,
             "state": "ARMED",
@@ -711,7 +711,7 @@ class LinuxChildCleanupTests(unittest.TestCase):
                 "terminalAt": None,
             },
         }
-        path = self.root / "manifests" / "child.json"
+        path = self.root / "manifests" / "managed-22222222000040008000000000000000.json"
         path.parent.mkdir(parents=True)
         path.write_text(json.dumps(manifest), encoding="utf-8")
         return path
@@ -721,7 +721,7 @@ class LinuxChildCleanupTests(unittest.TestCase):
     ) -> tuple[FailingChildLinuxServices, manager.ManagerError]:
         services = FailingChildLinuxServices(
             self.root,
-            inventories=[[], [manager.ScheduledTask(self.TASK, True)]],
+            inventories=[[manager.ScheduledTask(self.TASK, True), manager.ScheduledTask("unrelated.timer", True)]],
             on_create=on_create,
             child_error=child_error,
         )
@@ -730,6 +730,7 @@ class LinuxChildCleanupTests(unittest.TestCase):
         )
         with (
             mock.patch.object(manager.sys, "platform", "linux"),
+            mock.patch.object(manager.uuid, "uuid4", return_value=uuid.UUID("22222222-0000-4000-8000-000000000000")),
             self.assertRaises(manager.ManagerError) as raised,
         ):
             controller._create_child(self._policy(), [self.credit])

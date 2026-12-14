@@ -16,8 +16,7 @@ created job as JSON, and creates no manager task, shortcut, or UI process.
 
 Windows Time configuration is intentionally opt-in because it changes a machine
 service. Use -ConfigureWindowsTime to permit a narrowly scoped UAC repair only
-when verification fails.  -InteractiveSetup explains the problem and asks
-before showing the same UAC prompt.
+when verification fails. Normal setup uses the guard's read-only clock check.
 
 -WhatIf discovers and validates local prerequisites, including read-only
 Python and Codex probes, but does not invoke the guard or app-server, copy
@@ -914,6 +913,9 @@ function Assert-RegisteredTask {
 
     if ((Get-RequiredXmlText -Document $xml -XPath "$settingsRoot/*[local-name()='WakeToRun']" -Description 'WakeToRun') -ne 'true') {
         throw 'WakeToRun was not preserved in the registered task.'
+    }
+    if ((Get-RequiredXmlText -Document $xml -XPath "$settingsRoot/*[local-name()='ExecutionTimeLimit']" -Description 'ExecutionTimeLimit') -ne 'PT15M') {
+        throw 'Expected a 15-minute execution limit.'
     }
     if ((Get-RequiredXmlText -Document $xml -XPath "$settingsRoot/*[local-name()='StartWhenAvailable']" -Description 'StartWhenAvailable') -ne 'true') {
         throw 'StartWhenAvailable was not preserved in the registered task.'
@@ -1910,50 +1912,51 @@ if ($ManagerChildOnly) {
         -GuardPath $sourceRunnerPath `
         -GuardSha256 $sourceRunnerHash `
         -ObservedCodex $codex
+    $selection = Get-Content -Raw -LiteralPath (Join-Path $stateDirectory 'enrollment.json') | ConvertFrom-Json
+    $policy = Get-Content -Raw -LiteralPath $policyPath | ConvertFrom-Json
+    if ($selection.jobId -cnotmatch '^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$' -or
+        $selection.accountEmailSha256 -cne $policy.accountEmailSha256 -or $null -ne $policy.currentJob -or
+        $TaskName -or $ReplaceExistingTask) {
+        throw 'Enrollment does not match the approved account or job.'
+    }
+    $manifestPath = Join-Path $manifestsDirectory ("managed-{0}.json" -f ([Guid] $selection.jobId).ToString('N'))
 }
 
 $timeHealth = $null
-$timeFailure = $null
-try {
-    $timeHealth = Get-WindowsTimeHealth
-    if ($timeHealth.Source -notmatch '(?i)^time\.windows\.com(?:,0x9)?\s*$') {
-        throw "Windows Time source is '$($timeHealth.Source)', not time.windows.com,0x9."
+if ($ConfigureWindowsTime -and -not $ManagerChildOnly) {
+    $timeFailure = $null
+    try {
+        $timeHealth = Get-WindowsTimeHealth
+        if ($timeHealth.Source -notmatch '(?i)^time\.windows\.com(?:,0x9)?\s*$') {
+            throw "Windows Time source is '$($timeHealth.Source)', not time.windows.com,0x9."
+        }
     }
-}
-catch {
-    $timeFailure = $_.Exception.Message
-}
+    catch {
+        $timeFailure = $_.Exception.Message
+    }
 
-if ($null -ne $timeFailure) {
-    $repairTime = [bool] $ConfigureWindowsTime
-    if (-not $repairTime -and $InteractiveSetup) {
-        Write-Warning "Windows Time must be repaired before automatic use: $timeFailure"
-        $answer = Read-Host 'Configure time.windows.com now? Windows will show one UAC prompt. [Y/N]'
-        $repairTime = $answer -match '^(?i)y(?:es)?$'
-    }
-    if (-not $repairTime) {
-        throw "Windows Time verification failed: $timeFailure Rerun with -ConfigureWindowsTime, or double-click setup.cmd and approve repair."
-    }
-    if ($PSCmdlet.ShouldProcess('Windows Time service', 'Configure time.windows.com,0x9 and force resynchronization with elevation')) {
-        Invoke-ElevatedWindowsTimeConfiguration
-    }
-    for ($attempt = 1; $attempt -le 5; $attempt++) {
-        try {
-            $timeHealth = Get-WindowsTimeHealth
-            if ($timeHealth.Source -notmatch '(?i)^time\.windows\.com(?:,0x9)?\s*$') {
-                throw "Windows Time source remains '$($timeHealth.Source)'."
+    if ($null -ne $timeFailure) {
+        if ($PSCmdlet.ShouldProcess('Windows Time service', 'Configure time.windows.com,0x9 and force resynchronization with elevation')) {
+            Invoke-ElevatedWindowsTimeConfiguration
+        }
+        for ($attempt = 1; $attempt -le 5; $attempt++) {
+            try {
+                $timeHealth = Get-WindowsTimeHealth
+                if ($timeHealth.Source -notmatch '(?i)^time\.windows\.com(?:,0x9)?\s*$') {
+                    throw "Windows Time source remains '$($timeHealth.Source)'."
+                }
+                $timeFailure = $null
+                break
             }
-            $timeFailure = $null
-            break
+            catch {
+                $timeFailure = $_.Exception.Message
+                if ($attempt -lt 5) { Start-Sleep -Seconds 2 }
+            }
         }
-        catch {
-            $timeFailure = $_.Exception.Message
-            if ($attempt -lt 5) { Start-Sleep -Seconds 2 }
-        }
+        if ($null -ne $timeFailure) { throw "Windows Time repair could not be verified: $timeFailure" }
     }
-    if ($null -ne $timeFailure) { throw "Windows Time repair could not be verified: $timeFailure" }
+    Write-Host "Windows Time source verified: $($timeHealth.Source)"
 }
-Write-Host "Windows Time source verified: $($timeHealth.Source)"
 
 if ($PSCmdlet.ShouldProcess($installRoot, 'Create private runtime directories')) {
     $null = New-Item -ItemType Directory -Path $installRoot -Force
@@ -2101,7 +2104,7 @@ if (-not $ManagerChildOnly) {
             -Manager $runtimeManager `
             -RuntimeInstaller $runtimeInstaller `
             -RuntimeGuard $runtimeRunner `
-            -Arguments @('status', '--json')
+            -Arguments @('status', '--json', '--install-bootstrap')
         if ($null -ne $managerStatus) { $managerStatus | Write-Output }
         Assert-ManagerPolicyRuntimePins `
             -PolicyPath $policyPath `
@@ -2403,6 +2406,14 @@ try {
     }
 
     $manifest = Get-Content -Raw -LiteralPath $manifestPath | ConvertFrom-Json -Depth 100
+    if ($manifest.schemaVersion -ne 3 -or $manifest.jobId -cne $selection.jobId -or
+        $manifest.account.emailSha256 -cne $selection.accountEmailSha256 -or
+        $manifest.target.creditIdSha256 -cne $selection.target.creditIdSha256 -or
+        $manifest.target.grantedAt -ne $selection.target.grantedAt -or
+        $manifest.target.expiresAt -ne $selection.target.expiresAt -or
+        $manifest.target.resetType -cne $selection.target.resetType) {
+        throw 'Enrollment does not match the selected reset.'
+    }
     $manifestArmedValue = Get-JsonPathValue -Object $manifest -CandidatePaths @('armed', 'state.armed', 'lifecycle.armed') -Description 'an armed flag'
     if ($manifestArmedValue -isnot [bool]) {
         throw 'Manifest armed flag must be a JSON boolean.'
@@ -2492,7 +2503,7 @@ try {
         -DontStopIfGoingOnBatteries `
         -DisallowDemandStart `
         -MultipleInstances IgnoreNew `
-        -ExecutionTimeLimit (New-TimeSpan -Minutes 10) `
+        -ExecutionTimeLimit (New-TimeSpan -Minutes 15) `
         -RestartCount 0
     $definition = New-ScheduledTask -Action $action -Trigger $trigger -Principal $principal -Settings $settings
 

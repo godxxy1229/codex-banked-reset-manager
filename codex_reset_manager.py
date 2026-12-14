@@ -33,10 +33,11 @@ from typing import Any, Callable, Mapping, Protocol, Sequence
 
 
 UTC = timezone.utc
-APP_VERSION = "2.5.0"
+APP_VERSION = "2.6.0"
 POLICY_SCHEMA_VERSION = 1
 MINIMUM_SCHEDULE_MARGIN_SECONDS = 600
 TASK_START_LEAD_SECONDS = 345
+WINDOWS_START_LEAD = 525
 TERMINAL_STATES = {
     "SUCCEEDED",
     "NO_ACTION",
@@ -55,7 +56,7 @@ _UI_TONE_COLORS = {
     "danger": "#B42318",
     "muted": "#667085",
 }
-_UI_POSITIVE_TEXT = {"On", "Compatible", "Synchronized", "SUCCEEDED", "Scheduled"}
+_UI_POSITIVE_TEXT = {"On", "Compatible", "Synchronized", "Corrected locally", "SUCCEEDED", "Scheduled"}
 _UI_INFO_TEXT = {"Preparing", "Waiting safely"}
 _UI_WARNING_TEXT = {"Needs attention", "NO_ACTION"}
 _UI_DANGER_TEXT = {"FAILED", "INDETERMINATE"}
@@ -91,6 +92,7 @@ def _ui_tone_for_text(value: object) -> str:
 
 NONTERMINAL_STATES = {"UNARMED", "ARMED", "WAITING", "DISPATCHING"}
 TRANSIENT_PRE_DISPATCH_FAILURES = {
+    "PRE_DISPATCH_TIME_SYNC",
     "PRE_DISPATCH_RPC_ERROR",
     "PRE_DISPATCH_TRANSPORT_ERROR",
 }
@@ -459,7 +461,7 @@ def _read_job(path: Path) -> Job:
     raw = _read_object(path, "MANIFEST_INVALID")
     try:
         schema = raw["schemaVersion"]
-        if schema not in {1, 2}:
+        if type(schema) is not int or schema not in {1, 2, 3}:
             raise ValueError
         job_id = str(uuid.UUID(str(raw["jobId"])))
         state = raw["state"]
@@ -486,10 +488,12 @@ def _read_job(path: Path) -> Job:
             raise ValueError
         trigger = _utc_epoch(schedule["triggerAtUtc"])
         process = _utc_epoch(schedule["processAtUtc"])
-        if trigger != expires - TASK_START_LEAD_SECONDS:
+        if (trigger != expires - (WINDOWS_START_LEAD if schema == 3 else TASK_START_LEAD_SECONDS)
+                or process != expires - 300 or _utc_epoch(schedule["cutoffAtUtc"]) != expires - 15
+                or _utc_epoch(schedule["expiresAtUtc"]) != expires):
             raise ValueError
-        execution = raw.get("execution") if schema == 2 else None
-        if schema == 2:
+        execution = raw.get("execution") if schema >= 2 else None
+        if schema >= 2:
             if not isinstance(execution, Mapping):
                 raise ValueError
             phase = execution.get("phase")
@@ -807,7 +811,12 @@ class RealServices:
 
     def time_status(self) -> str:
         try:
-            return str(self._guard_module()._time_status())
+            guard = self._guard_module()
+            if sys.platform == "win32" and hasattr(guard, "VerifiedClock"):
+                self.clock = guard.VerifiedClock()
+                return self.clock.verify()
+            guard._time_status()
+            return "synchronized"
         except Exception as error:
             raise ManagerError("TIME_NOT_SYNCHRONIZED") from error
 
@@ -1033,6 +1042,8 @@ class RealServices:
         except (OSError, subprocess.TimeoutExpired) as error:
             raise ManagerError("CHILD_INSTALL_FAILED") from error
         if completed.returncode != 0:
+            if "TIME_NOT_SYNCHRONIZED" in completed.stderr:
+                raise ManagerError("TIME_NOT_SYNCHRONIZED")
             raise ManagerError("CHILD_INSTALL_FAILED")
         for line in reversed(completed.stdout.splitlines()):
             with contextlib.suppress(json.JSONDecodeError):
@@ -1819,6 +1830,16 @@ class Controller:
             LinuxServices(self.root) if sys.platform.startswith("linux") else RealServices(self.root)
         )
         self.now = now
+        self.enrollment = self.state_dir / "enrollment.json"
+
+    def _verified_now(self) -> float:
+        clock = getattr(self.services, "clock", None)
+        if clock is None or sys.platform != "win32" or self.now is not time.time:
+            return self.now()
+        try:
+            return clock.now()
+        except Exception as error:
+            raise ManagerError("TIME_NOT_SYNCHRONIZED") from error
 
     def _controller_lock(self) -> FileLock:
         return FileLock(self.controller_lock_path, busy_code="CONTROLLER_BUSY")
@@ -1908,6 +1929,10 @@ class Controller:
             referenced = self._ref_job(policy, jobs)
         if active:
             candidate = active[0]
+            if (candidate.schema_version == 3 or candidate.path.name.startswith("managed-")) and (
+                referenced is None or referenced.job_id != candidate.job_id
+            ):
+                raise ManagerError("UNCOMMITTED_JOB")
             if referenced is not None and referenced.job_id != candidate.job_id and not referenced.terminal:
                 raise ManagerError("MULTIPLE_ACTIVE_JOBS")
             policy["currentJob"] = self._current_ref(candidate)
@@ -1926,7 +1951,7 @@ class Controller:
             return candidate
         return referenced
 
-    def _validate_task_inventory(self, jobs: Sequence[Job]) -> None:
+    def _validate_task_inventory(self, jobs: Sequence[Job], *, repair: bool = True) -> None:
         """Require a one-to-one match between enabled consume tasks and live jobs.
 
         Disabled tasks are immutable audit records and are intentionally
@@ -1945,12 +1970,13 @@ class Controller:
         )
         if valid:
             return
-        for task in enabled:
-            self.services.disable_task(task.name)
+        if repair:
+            for task in enabled:
+                self.services.disable_task(task.name)
         raise ManagerError("TASK_INVENTORY_MISMATCH")
 
     @staticmethod
-    def _credits(snapshot: Mapping[str, Any]) -> list[Credit]:
+    def _credits(snapshot: Mapping[str, Any], protected: set[str] | None = None) -> list[Credit]:
         rows = snapshot.get("credits")
         available_count = snapshot.get("availableCount")
         if not isinstance(rows, list) or type(available_count) is not int or available_count != len(rows):
@@ -1969,13 +1995,18 @@ class Controller:
                 not isinstance(digest, str)
                 or not re.fullmatch(r"[0-9a-f]{64}", digest)
                 or digest in hashes
-                or type(expires) is not int
+                or "expiresAt" not in row
+                or (expires is not None and (type(expires) is not int or expires <= 0))
                 or type(granted) is not int
                 or reset_type != "codexRateLimits"
                 or status != "available"
             ):
                 raise ManagerError("INVENTORY_INCOMPLETE")
             hashes.add(digest)
+            if expires is None:
+                if protected and digest in protected:
+                    raise ManagerError("TARGET_METADATA_CHANGED")
+                continue
             credits.append(Credit(digest, expires, granted, reset_type, status))
         if credits:
             earliest = min(item.expires_at for item in credits)
@@ -2032,7 +2063,10 @@ class Controller:
             raise ManagerError("CLI_VALIDATION_FAILED") from error
         if not re.fullmatch(r"[0-9a-f]{64}", approved["codexSha256"]):
             raise ManagerError("CLI_VALIDATION_FAILED")
-        credits = self._credits(snapshot)
+        protected = {entry["creditIdSha256"] for entry in policy["quarantine"]}
+        if policy["currentJob"]:
+            protected.add(_read_job(Path(policy["currentJob"]["manifestPath"])).credit_sha256)
+        credits = self._credits(snapshot, protected)
         # Commit the newly observed identity/pin only after the entire
         # read-only response has passed strict inventory validation.
         if policy["accountEmailSha256"] is None:
@@ -2133,7 +2167,7 @@ class Controller:
             else:
                 if entry["absentObservedAtUtc"] is None:
                     entry["absentObservedAtUtc"] = _utc_text(self.now())
-                if self.now() < entry["expiresAt"]:
+                if self._verified_now() < entry["expiresAt"]:
                     unresolved = True
         return unresolved
 
@@ -2171,9 +2205,12 @@ class Controller:
                 "This reset will not be retried. Automation will continue after it expires.",
                 level,
             )
-            return self.now() >= job.expires_at and current is None
+            return self._verified_now() >= job.expires_at and current is None
         if job.state == "FAILED":
             if job.pre_dispatch and job.failure_code in TRANSIENT_PRE_DISPATCH_FAILURES:
+                if current is None or not self._has_margin(job):
+                    self._quarantine_credit(policy, job, job.failure_code)
+                    return self._verified_now() >= job.expires_at and current is None
                 return True
             raise ManagerError(job.failure_code or "JOB_FAILED")
         if job.state in {"DISARMED", "SUPERSEDED_CLI", "CLEANED"}:
@@ -2181,7 +2218,8 @@ class Controller:
         raise ManagerError("TERMINAL_RESULT_UNKNOWN")
 
     def _has_margin(self, credit: Credit | Job) -> bool:
-        return self.now() <= credit.expires_at - TASK_START_LEAD_SECONDS - MINIMUM_SCHEDULE_MARGIN_SECONDS
+        lead = WINDOWS_START_LEAD if sys.platform == "win32" else TASK_START_LEAD_SECONDS
+        return max(self.now(), self._verified_now()) <= credit.expires_at - lead - MINIMUM_SCHEDULE_MARGIN_SECONDS
 
     def _installer_path(self, policy: Mapping[str, Any]) -> Path:
         value = policy.get("runtimeInstaller")
@@ -2193,61 +2231,34 @@ class Controller:
             raise ManagerError("RUNTIME_INSTALLER_NOT_FOUND")
         return path
 
-    def _linux_child_snapshot(self) -> tuple[set[str], set[Path]] | None:
-        """Capture only the state needed to undo a failed Linux enrollment."""
-        if not isinstance(self.services, LinuxServices):
-            return None
-        enabled_tasks = {
-            _platform_identity(task.name)
-            for task in self.services.consume_tasks()
-            if task.enabled
-        }
-        manifests = {
-            path.resolve() for path in self.manifest_dir.glob("*.json")
-        }
-        return enabled_tasks, manifests
-
-    def _cleanup_failed_linux_child(
-        self, snapshot: tuple[set[str], set[Path]] | None
-    ) -> None:
-        """Fail closed if a Linux child exits after partially enrolling a job."""
-        if snapshot is None:
+    def _recover_enrollment(self, policy: Mapping[str, Any]) -> None:
+        """Undo only the pending attempt. A committed job survives marker cleanup."""
+        if not self.enrollment.exists():
             return
-        enabled_before, manifests_before = snapshot
-        cleanup_failed = False
-
-        # Disable newly-enabled timers before inspecting manifests. A child may
-        # have armed a timer and then died while writing an incomplete manifest.
+        pending = _read_object(self.enrollment, "ENROLLMENT_INVALID")
         try:
-            tasks_after = list(self.services.consume_tasks())
-        except ManagerError:
-            tasks_after = []
-            cleanup_failed = True
-        for task in tasks_after:
-            if task.enabled and _platform_identity(task.name) not in enabled_before:
-                try:
+            job_id = uuid.UUID(pending["jobId"])
+            digest = pending["target"]["creditIdSha256"]
+            if job_id.version != 4 or not re.fullmatch("[0-9a-f]{64}", digest):
+                raise ValueError
+        except (ValueError, TypeError, KeyError, AttributeError) as error:
+            raise ManagerError("ENROLLMENT_INVALID") from error
+        path = self.manifest_dir / f"managed-{job_id.hex}.json"
+        committed = policy["currentJob"] == {"jobId": str(job_id), "manifestPath": str(path)}
+        if not committed:
+            suffix = f"{digest[:12]}-{job_id.hex[:8]}"
+            name = (f"codex-reset-consume-{suffix}.timer" if isinstance(self.services, LinuxServices)
+                    else rf"\CodexResetCredit\Consume-{suffix}")
+            for task in self.services.consume_tasks():
+                if task.enabled and _platform_identity(task.name) == _platform_identity(name):
                     self.services.disable_task(task.name)
-                except ManagerError:
-                    cleanup_failed = True
-
-        manifests_after = {
-            path.resolve() for path in self.manifest_dir.glob("*.json")
-        }
-        for path in sorted(manifests_after - manifests_before):
-            try:
+            if path.exists():
                 job = _read_job(path)
-            except ManagerError:
-                # The timer inventory above remains authoritative for a
-                # malformed or partially-written child manifest.
-                continue
-            if not job.terminal:
-                try:
+                if job.job_id != str(job_id) or job.task_name not in {None, name}:
+                    raise ManagerError("CHILD_INSTALL_CLEANUP_FAILED")
+                if not job.terminal:
                     self.services.disarm(job)
-                except ManagerError:
-                    cleanup_failed = True
-
-        if cleanup_failed:
-            raise ManagerError("CHILD_INSTALL_CLEANUP_FAILED")
+        self.enrollment.unlink(missing_ok=True)
 
     def _create_child(self, policy: dict[str, Any], credits: Sequence[Credit]) -> Job:
         if not credits:
@@ -2259,9 +2270,20 @@ class Controller:
         approved = policy.get("approvedCli")
         if not isinstance(approved, Mapping):
             raise ManagerError("CLI_NOT_APPROVED")
-        linux_snapshot = self._linux_child_snapshot()
+        if self.enrollment.exists():
+            raise ManagerError("ENROLLMENT_PENDING")
+        # Both installers consume this journal under controller + dispatch locks.
+        # The child must never see the previous block, account or binary pin.
+        self._save_policy(policy)
+        job_id = uuid.uuid4()
+        expected_path = self.manifest_dir / f"managed-{job_id.hex}.json"
+        _atomic_json(self.enrollment, {
+            "jobId": str(job_id), "accountEmailSha256": policy["accountEmailSha256"],
+            "target": {"creditIdSha256": earliest.credit_sha256, "expiresAt": earliest.expires_at,
+                       "grantedAt": earliest.granted_at, "resetType": earliest.reset_type},
+        })
         try:
-            self.services.create_child(
+            result = self.services.create_child(
                 self._installer_path(policy),
                 str(approved["codexExe"]),
                 policy.get("runtimeGuard"),
@@ -2271,22 +2293,44 @@ class Controller:
             if len(active) != 1:
                 raise ManagerError("CHILD_JOB_NOT_UNIQUE")
             child = active[0]
-            if not self._credit_matches_job(earliest, child):
+            if (not self._credit_matches_job(earliest, child)
+                    or child.account_sha256 != policy["accountEmailSha256"]
+                    or child.job_id != str(job_id) or child.path != expected_path
+                    or child.state != "ARMED" or not child.armed or not child.pre_dispatch
+                    or not child.task_name or result != {**self._current_ref(child), "taskName": child.task_name}
+                    or Path(child.codex_exe).resolve() != Path(approved["codexExe"]).resolve()
+                    or child.codex_version != approved["codexVersion"]
+                    or child.codex_sha256 != approved["codexSha256"]
+                    or child.signer_subject != approved["signerSubject"]):
                 raise ManagerError("CHILD_TARGET_MISMATCH")
-            policy["currentJob"] = self._current_ref(child)
-            self._notify_once(
-                f"scheduled:{child.job_id}",
-                "Codex Usage Limit Reset Scheduled",
-                f"Automatic use is scheduled for {_local_time(child.process_at)}.",
-            )
-            self._log("scheduled", expiresAtUtc=_utc_text(child.expires_at))
-            return child
-        except ManagerError as error:
+            suffix = f"{earliest.credit_sha256[:12]}-{job_id.hex[:8]}"
+            if isinstance(self.services, LinuxServices):
+                if child.schema_version != 2 or child.task_name != f"codex-reset-consume-{suffix}.timer":
+                    raise ManagerError("CHILD_TARGET_MISMATCH")
+            elif child.schema_version != 3 or child.task_name != rf"\CodexResetCredit\Consume-{suffix}":
+                raise ManagerError("CHILD_TARGET_MISMATCH")
+            self._validate_task_inventory(jobs, repair=False)
+            self.services.validate_task(child)
+            if not self._has_margin(earliest):
+                raise ManagerError("INSUFFICIENT_LEAD_TIME")
+            committed = dict(policy, currentJob=self._current_ref(child))
+            self._save_policy(committed)
+            policy.update(committed)
+        except (ManagerError, OSError) as error:
             try:
-                self._cleanup_failed_linux_child(linux_snapshot)
-            except ManagerError as cleanup_error:
-                raise cleanup_error from error
+                self._recover_enrollment(policy)
+            except (ManagerError, OSError) as cleanup_error:
+                raise ManagerError("CHILD_INSTALL_CLEANUP_FAILED") from cleanup_error
+            if isinstance(error, OSError):
+                raise ManagerError("CHILD_INSTALL_FAILED") from error
             raise
+        self.enrollment.unlink(missing_ok=True)
+        self._notify_once(
+            f"scheduled:{child.job_id}", "Codex Usage Limit Reset Scheduled",
+            f"Automatic use is scheduled for {_local_time(child.process_at)}.",
+        )
+        self._log("scheduled", expiresAtUtc=_utc_text(child.expires_at))
+        return child
 
     def _sync_locked(self, policy: dict[str, Any], jobs: Sequence[Job]) -> dict[str, Any]:
         current = self._adopt(policy, jobs)
@@ -2339,28 +2383,43 @@ class Controller:
         if not policy["enabled"]:
             self._save_policy(policy)
             return self._status_from(policy, current, time_state="unknown")
-        self.services.time_status()
         try:
+            time_state = self.services.time_status()
+            if time_state != "corrected":
+                time_state = "synchronized"
             snapshot, credits = self._validate_runtime(policy)
         except ManagerError as error:
-            if preserve_on_global_cli_failure and error.code != "ACCOUNT_CHANGED":
+            if preserve_on_global_cli_failure and error.code in {
+                "TIME_NOT_SYNCHRONIZED", "CLI_VALIDATION_FAILED", "CLI_PACKAGE_MISMATCH"
+            }:
                 raise PreserveActiveJobError(error.code) from error
             raise
         del snapshot
         policy["lastSyncAtUtc"] = _utc_text(self.now())
         self._clear_block(policy)
+        if (current and not current.terminal and current.pre_dispatch
+                and self._verified_now() >= current.expires_at - 15):
+            self.services.disarm(current)
+            self._quarantine_credit(policy, current, "PRE_DISPATCH_TRIGGER_ELAPSED")
+            policy["lastResult"] = {
+                "state": "NO_ACTION", "atUtc": _utc_text(self.now()),
+                "expiresAtUtc": _utc_text(current.expires_at),
+                "failureCode": "PRE_DISPATCH_TRIGGER_ELAPSED",
+            }
+            policy["currentJob"] = None
+            current = None
         if self._quarantine_barrier(policy, credits):
             self._save_policy(policy)
-            return self._status_from(policy, current, time_state="synchronized", reservation="waiting")
+            return self._status_from(policy, current, time_state=time_state, reservation="waiting")
 
         if current is not None and current.terminal:
             if not self._terminal_reconciled(policy, current, credits):
                 self._save_policy(policy)
-                return self._status_from(policy, current, time_state="synchronized", reservation="waiting")
+                return self._status_from(policy, current, time_state=time_state, reservation="waiting")
             # Quarantine may have been added while reconciling.
             if self._quarantine_barrier(policy, credits):
                 self._save_policy(policy)
-                return self._status_from(policy, current, time_state="synchronized", reservation="waiting")
+                return self._status_from(policy, current, time_state=time_state, reservation="waiting")
             policy["currentJob"] = None
             current = None
 
@@ -2386,7 +2445,7 @@ class Controller:
                 return self._status_from(
                     policy,
                     None,
-                    time_state="synchronized",
+                    time_state=time_state,
                     reservation="waiting",
                 )
             earliest = credits[0] if credits else None
@@ -2403,12 +2462,12 @@ class Controller:
                     "failureCode": "PRE_DISPATCH_TARGET_MISSING",
                 }
                 policy["currentJob"] = None
-                if self.now() < current.expires_at:
+                if self._verified_now() < current.expires_at:
                     self._save_policy(policy)
                     return self._status_from(
                         policy,
                         None,
-                        time_state="synchronized",
+                        time_state=time_state,
                         reservation="waiting",
                     )
                 current = None
@@ -2425,14 +2484,14 @@ class Controller:
                 if not self._has_margin(earliest):
                     self._quarantine_credit(policy, earliest, "EARLIER_CREDIT_TOO_LATE")
                     self._save_policy(policy)
-                    return self._status_from(policy, None, time_state="synchronized", reservation="waiting")
+                    return self._status_from(policy, None, time_state=time_state, reservation="waiting")
             elif not self.services.binary_pin_available(current):
                 self.services.disarm(current)
                 policy["currentJob"] = None
                 if not self._has_margin(current):
                     self._quarantine_credit(policy, current, "CLI_CHANGED_TOO_LATE")
                     self._save_policy(policy)
-                    return self._status_from(policy, None, time_state="synchronized", reservation="waiting")
+                    return self._status_from(policy, None, time_state=time_state, reservation="waiting")
                 current = None
             else:
                 # The exact task contract was validated before the mutable
@@ -2442,28 +2501,28 @@ class Controller:
         if current is None:
             if not credits:
                 self._save_policy(policy)
-                return self._status_from(policy, None, time_state="synchronized", reservation="none")
+                return self._status_from(policy, None, time_state=time_state, reservation="none")
             if not self._has_margin(credits[0]):
                 self._quarantine_credit(policy, credits[0], "INSUFFICIENT_LEAD_TIME")
                 self._save_policy(policy)
                 return self._status_from(
                     policy,
                     None,
-                    time_state="synchronized",
+                    time_state=time_state,
                     reservation="waiting",
                 )
             current = self._create_child(policy, credits)
         self._save_policy(policy)
-        return self._status_from(policy, current, time_state="synchronized")
+        return self._status_from(policy, current, time_state=time_state)
 
     def _mutating_operation(self, operation: Callable[[dict[str, Any], list[Job]], dict[str, Any]]) -> dict[str, Any]:
-        with self._controller_lock():
+        with self._controller_lock(), self._dispatch_lock():
             policy = self._load_policy()
             jobs: list[Job] = []
             try:
-                with self._dispatch_lock():
-                    jobs = self._jobs()
-                    return operation(policy, jobs)
+                self._recover_enrollment(policy)
+                jobs = self._jobs()
+                return operation(policy, jobs)
             except ManagerError as error:
                 if error.code in {"CONTROLLER_BUSY", "LIVE_DISPATCH_ACTIVE"}:
                     raise
@@ -2472,7 +2531,7 @@ class Controller:
                 # required.  The one-shot audit record itself is retained.
                 active = [job for job in jobs if not job.terminal]
                 preserved: Job | None = None
-                if isinstance(error, PreserveActiveJobError) and len(active) == 1:
+                if (isinstance(error, PreserveActiveJobError) or error.code == "TIME_NOT_SYNCHRONIZED") and len(active) == 1:
                     preserved = active[0]
                 else:
                     for active_job in active:
@@ -2480,29 +2539,32 @@ class Controller:
                             self.services.disarm(active_job)
                 self._block(policy, error.code)
                 self._save_policy(policy)
-                return self._status_from(policy, preserved, time_state="attention")
+                return self._status_from(policy, preserved, time_state=(
+                    "attention" if error.code == "TIME_NOT_SYNCHRONIZED" else "unknown"
+                ))
+
+    def install_bootstrap(self) -> dict[str, Any]:
+        # Installation may retain an existing attention state, but must fail
+        # on broken pins, conflicting jobs or a busy controller.
+        with self._controller_lock(), self._dispatch_lock():
+            policy = self._load_policy()
+            if self.enrollment.exists():
+                raise ManagerError("ENROLLMENT_PENDING")
+            current = self._adopt(policy, self._jobs())
+            self._save_policy(policy)
+            return self._status_from(policy, current, time_state="unknown")
 
     def bootstrap_status(self) -> dict[str, Any]:
-        def action(policy: dict[str, Any], jobs: list[Job]) -> dict[str, Any]:
-            current = self._adopt(policy, jobs)
-            self._save_policy(policy)
-            try:
-                self.services.time_status()
-                time_state = "synchronized"
-            except ManagerError:
-                time_state = "attention"
-            return self._status_from(policy, current, time_state=time_state)
-
+        """Read a snapshot without saving, reconciling or cancelling anything."""
+        policy = self._load_policy()
+        current = self._adopt(policy, self._jobs())
         try:
-            return self._mutating_operation(action)
+            state = "corrected" if self.services.time_status() == "corrected" else "synchronized"
         except ManagerError as error:
-            if error.code not in {"CONTROLLER_BUSY", "LIVE_DISPATCH_ACTIVE"} or not self.policy_path.is_file():
-                raise
-            policy = _read_object(self.policy_path, "POLICY_INVALID")
-            _validate_policy(policy)
-            jobs = self._jobs()
-            current = self._ref_job(policy, jobs) if policy["currentJob"] else None
-            return self._status_from(policy, current, time_state="unknown")
+            state = "attention"
+            if policy["enabled"] and not policy["blocked"]:
+                policy["blocked"] = {"code": error.code}
+        return self._status_from(policy, current, time_state=state)
 
     def enable(self) -> dict[str, Any]:
         def action(policy: dict[str, Any], jobs: list[Job]) -> dict[str, Any]:
@@ -2574,41 +2636,39 @@ class Controller:
         issues: list[str] = []
         try:
             status = self.bootstrap_status()
-            policy = _read_object(self.policy_path, "POLICY_INVALID")
-            _validate_policy(policy)
+            policy = self._load_policy()
+            if status["blockedCode"]:
+                issues.append(status["blockedCode"])
+            if status["timeStatus"] == "attention":
+                issues.append("TIME_NOT_SYNCHRONIZED")
+            if self.enrollment.exists():
+                issues.append("ENROLLMENT_PENDING")
             jobs = self._jobs()
-            active = [job for job in jobs if not job.terminal]
-            if len(active) > 1:
-                issues.append("MULTIPLE_ACTIVE_JOBS")
+            current = self._adopt(policy, jobs)
             try:
-                self.services.time_status()
+                self._validate_task_inventory(jobs, repair=False)
+                if current and not current.terminal:
+                    self.services.validate_task(current)
+                    if not self.services.binary_pin_available(current):
+                        issues.append("CLI_PIN_UNAVAILABLE")
+                    if not current.armed or self._verified_now() >= current.expires_at - 15:
+                        issues.append("RESERVATION_INACTIVE")
             except ManagerError as error:
                 issues.append(error.code)
             try:
-                if getattr(self.services, "supports_approved_cli_cache", False):
-                    self.services.validate_cli(
-                        policy["accountEmailSha256"], policy.get("approvedCli")
-                    )
-                else:
-                    self.services.validate_cli(policy["accountEmailSha256"])
+                _, credits = self._validate_runtime(policy)
+                waiting = self._quarantine_barrier(policy, credits)
+                if policy["enabled"] and credits and not waiting and not current:
+                    issues.append("RESERVATION_MISSING")
             except ManagerError as error:
                 issues.append(error.code)
-            if active:
-                try:
-                    self.services.validate_task(active[0])
-                except ManagerError as error:
-                    issues.append(error.code)
-            if policy["runtimeInstaller"] is None:
-                issues.append("RUNTIME_INSTALLER_NOT_FOUND")
-            if policy["runtimeGuard"] is None:
-                issues.append("GUARD_RUNTIME_NOT_FOUND")
+            for key, code in (("runtimeInstaller", "RUNTIME_INSTALLER_NOT_FOUND"),
+                              ("runtimeGuard", "GUARD_RUNTIME_NOT_FOUND")):
+                if not policy[key] or not Path(policy[key]).is_file():
+                    issues.append(code)
         except ManagerError as error:
-            status = {
-                "automation": "attention",
-                "enabled": False,
-                "reservationStatus": "attention",
-                "blockedCode": error.code,
-            }
+            status = {"automation": "attention", "enabled": False,
+                      "reservationStatus": "attention", "blockedCode": error.code}
             issues.append(error.code)
         return {"healthy": not issues, "issues": sorted(set(issues)), "status": status}
 
@@ -2664,11 +2724,16 @@ def _system_time_label() -> str:
 
 ERROR_MESSAGES = {
     "ACCOUNT_CHANGED": "The Codex account has changed.",
+    "CHILD_INSTALL_FAILED": "Could not register the one-shot job.",
+    "CHILD_TARGET_MISMATCH": "The selected reset changed during registration.",
+    "ENROLLMENT_PENDING": "An interrupted registration needs a check.",
+    "RESERVATION_MISSING": "An expiring reset has no reservation.",
+    "RESERVATION_INACTIVE": "The reservation is no longer active.",
     "CLI_VALIDATION_FAILED": "Codex CLI compatibility could not be verified.",
     "TIME_NOT_SYNCHRONIZED": (
         "System time is not synchronized."
         if sys.platform.startswith("linux")
-        else "Windows time is not synchronized."
+        else "Windows time and the two network clocks could not be verified."
     ),
     "MULTIPLE_ACTIVE_JOBS": "Multiple active jobs were found, so automation stopped safely.",
     "TASK_CONTRACT_INVALID": (
@@ -2701,6 +2766,7 @@ def _human_status(status: Mapping[str, Any]) -> str:
         "attention": "Needs attention",
     }.get(status.get("cliStatus"), "Needs attention")
     time_text = {
+        "corrected": "Corrected locally",
         "synchronized": "Synchronized",
         "unknown": "Not checked",
         "attention": "Needs attention",
@@ -2918,6 +2984,7 @@ def run_ui(controller: Controller) -> int:
             )
             variables["clock"].set(
                 {
+                    "corrected": "Corrected locally",
                     "synchronized": "Synchronized",
                     "unknown": "Not checked",
                     "attention": "Needs attention",
@@ -2942,6 +3009,14 @@ def run_ui(controller: Controller) -> int:
                 )
             toggle.configure(
                 text="Pause Automatic Use" if status.get("enabled") else "Start Automatic Use"
+            )
+            code = status.get("blockedCode")
+            message = ERROR_MESSAGES.get(code, str(code)) if code else ""
+            if code and status.get("enabled"):
+                message += " Next check within 30 min while signed in."
+            footer.configure(
+                text=message or "Automation continues when this window is hidden or exited.",
+                wraplength=505,
             )
 
         def worker(kind: str) -> None:
@@ -3068,9 +3143,23 @@ def run_ui(controller: Controller) -> int:
             if not closing["destroyed"]:
                 root.after(100, poll_tray_events)
 
+        def policy_revision() -> int | None:
+            try:
+                return (controller.state_dir / "policy.json").stat().st_mtime_ns
+            except OSError:
+                return None
+
+        last_revision = policy_revision()
+
         def poll_show_request() -> None:
+            nonlocal last_revision
             if lease.consume_show_request():
                 restore_window()
+            revision = policy_revision()
+            if (revision != last_revision and not busy.get() and not closing["requested"]
+                    and not (controller.state_dir / "enrollment.json").exists()):
+                last_revision = revision
+                start("status")
             if not closing["destroyed"]:
                 root.after(250, poll_show_request)
 
@@ -3122,6 +3211,7 @@ def _build_parser() -> argparse.ArgumentParser:
     sync.add_argument("--scheduled", action="store_true", help=argparse.SUPPRESS)
     status = commands.add_parser("status", help="show sanitized automatic-use status")
     status.add_argument("--json", action="store_true")
+    status.add_argument("--install-bootstrap", action="store_true", help=argparse.SUPPRESS)
     commands.add_parser("doctor", help="run safety diagnostics and refresh sanitized status")
     return parser
 
@@ -3139,7 +3229,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         elif args.command == "sync":
             result = controller.sync(scheduled=args.scheduled)
         elif args.command == "status":
-            result = controller.bootstrap_status()
+            result = controller.install_bootstrap() if args.install_bootstrap else controller.bootstrap_status()
         elif args.command == "doctor":
             report = controller.doctor()
             _console_print(
@@ -3156,6 +3246,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             _console_print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
         else:
             _console_print(_human_status(result))
+        if args.command == "status" and args.install_bootstrap:
+            return 0
         return 0 if result.get("automation") != "attention" else 1
     except ManagerError as error:
         _console_print(f"error: {error.code}", error=True)

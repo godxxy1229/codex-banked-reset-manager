@@ -819,6 +819,48 @@ class InstallerPythonRuntimeTests(unittest.TestCase):
 
 
 class InstallerAdmissionTests(unittest.TestCase):
+    def test_controller_to_real_child_admission(self) -> None:
+        from tests.test_manager import ManagerControllerTests, snapshot
+
+        for case in ("initial", "recovery", "upgrade"):
+            with self.subTest(case=case):
+                fixture = ManagerControllerTests()
+                fixture.setUp()
+                self.addCleanup(fixture.doCleanups)
+                ctrl = fixture.controller
+                service = fixture.services
+                if manager.sys.platform.startswith("linux"):
+                    fixture.controller._installer_path = lambda policy: self.installer
+                create = service.create_child
+
+                def probe(_account):
+                    response = snapshot(service.rows)
+                    response["binary"].update(path=str(self.codex), version="codex-cli 0.144.1",
+                                              sha256=self.codex_hash)
+                    return response
+
+                def admit(*args):
+                    result = self.invoke(fixture.policy())
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    return create(*args)
+
+                service.validate_cli = probe
+                service.create_child = admit
+                policy = ctrl._load_policy()
+                policy.update(enabled=case != "initial", runtimeInstaller=str(self.installer),
+                              runtimeGuard=str(self.guard))
+                if case == "upgrade":
+                    ctrl._validate_runtime(policy)
+                    policy["approvedCli"]["codexSha256"] = "f" * 64
+                ctrl._save_policy(policy)
+                if case == "recovery":
+                    service.time_failure = "TIME_NOT_SYNCHRONIZED"
+                    self.assertEqual(ctrl.sync()["blockedCode"], service.time_failure)
+                    service.time_failure = None
+                result = ctrl.enable() if case == "initial" else ctrl.sync(scheduled=True)
+                self.assertEqual(result["reservationStatus"], "scheduled")
+                self.assertEqual(service.created, 1)
+
     def setUp(self) -> None:
         self.pwsh = shutil.which("pwsh")
         if not self.pwsh:
@@ -975,7 +1017,8 @@ class InstallerSourceContractTests(unittest.TestCase):
         )
         self.assertIn('$expectedInterval = "PT$($ManagerSyncIntervalMinutes)M"', source)
         self.assertIn("$intervalNode.InnerText.Trim() -ne $expectedInterval", source)
-        self.assertNotIn("PT15M", source)
+        self.assertNotIn("PT15M", source[source.index("function Assert-ManagerTask"):])
+        self.assertIn("-ExecutionTimeLimit (New-TimeSpan -Minutes 15)", source)
         self.assertIn(
             "$logonTrigger = New-ScheduledTaskTrigger -AtLogOn -User $currentUser",
             source,

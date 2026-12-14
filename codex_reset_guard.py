@@ -13,6 +13,7 @@ import contextlib
 import copy
 import hashlib
 import json
+from concurrent.futures import ThreadPoolExecutor
 import math
 import os
 import platform
@@ -35,15 +36,18 @@ from typing import Any, Callable, Iterable, Mapping, Sequence
 
 
 UTC = timezone.utc
-APP_VERSION = "2.2.0"
+APP_VERSION = "2.3.0"
 LEGACY_MANIFEST_SCHEMA_VERSION = 1
 MANIFEST_SCHEMA_VERSION = 2
+WINDOWS_MANIFEST_VERSION = 3
 SUPPORTED_MANIFEST_SCHEMA_VERSIONS = {
+    WINDOWS_MANIFEST_VERSION,
     LEGACY_MANIFEST_SCHEMA_VERSION,
     MANIFEST_SCHEMA_VERSION,
 }
 MINIMUM_CODEX_VERSION = (0, 144, 1)
 TASK_START_LEAD_SECONDS = 345
+WINDOWS_START_LEAD = 525
 PROCESS_LEAD_SECONDS = 300
 CUTOFF_LEAD_SECONDS = 15
 ARM_MINIMUM_MARGIN_SECONDS = 600
@@ -651,7 +655,7 @@ def _validate_manifest(manifest: Mapping[str, Any]) -> None:
         "task",
     }
     schema_version = manifest.get("schemaVersion")
-    if schema_version not in SUPPORTED_MANIFEST_SCHEMA_VERSIONS:
+    if type(schema_version) is not int or schema_version not in SUPPORTED_MANIFEST_SCHEMA_VERSIONS:
         raise GuardError("manifest schema version is unsupported")
     required = set(base_required)
     if schema_version == LEGACY_MANIFEST_SCHEMA_VERSION:
@@ -704,7 +708,7 @@ def _validate_manifest(manifest: Mapping[str, Any]) -> None:
     cutoff = _parse_iso_utc(schedule["cutoffAtUtc"])
     expires = _parse_iso_utc(schedule["expiresAtUtc"])
     if (
-        trigger != expires - TASK_START_LEAD_SECONDS
+        trigger != expires - (WINDOWS_START_LEAD if schema_version == 3 else TASK_START_LEAD_SECONDS)
         or process != expires - PROCESS_LEAD_SECONDS
         or cutoff != expires - CUTOFF_LEAD_SECONDS
         or expires != target["expiresAt"]
@@ -717,7 +721,7 @@ def _validate_manifest(manifest: Mapping[str, Any]) -> None:
         raise GuardError("manifest task name is invalid")
     if manifest.get("armed") and not isinstance(task.get("name"), str):
         raise GuardError("armed manifest has no Scheduled Task name")
-    if schema_version == MANIFEST_SCHEMA_VERSION:
+    if schema_version >= 2:
         execution = manifest.get("execution")
         if not isinstance(execution, Mapping) or set(execution) != EXECUTION_KEYS:
             raise GuardError("manifest execution metadata is invalid")
@@ -815,7 +819,7 @@ def _update_manifest_state(
     manifest["state"] = state
     if armed is not None:
         manifest["armed"] = armed
-    if manifest.get("schemaVersion") == MANIFEST_SCHEMA_VERSION:
+    if manifest["schemaVersion"] >= 2:
         execution = manifest["execution"]
         if phase is not None:
             if phase not in EXECUTION_PHASES:
@@ -1953,21 +1957,135 @@ def _validate_cli_schema(exe: Path) -> None:
             )
         except (OSError, json.JSONDecodeError) as error:
             raise GuardError("Codex app-server schema bundle is incomplete") from error
-        properties = consume_params.get("properties", {})
-        required = consume_params.get("required", [])
-        if "creditId" not in properties or "idempotencyKey" not in required:
-            raise GuardError("Codex consume contract no longer supports exact creditId values")
-        serialized_consume = json.dumps(consume_response, sort_keys=True)
-        for outcome in ("reset", "nothingToReset", "noCredit", "alreadyRedeemed"):
-            if outcome not in serialized_consume:
-                raise GuardError("Codex consume outcomes changed")
-        serialized_rates = json.dumps(rate_response, sort_keys=True)
-        for field_name in ("RateLimitResetCredit", "availableCount", "credits", "expiresAt", "grantedAt"):
-            if field_name not in serialized_rates:
-                raise GuardError("Codex usage limit reset detail contract changed")
+        _check_rpc_contract(consume_params, consume_response, rate_response)
+
+
+def _check_rpc_contract(params: Mapping, response: Mapping, rates: Mapping) -> None:
+    # Validate fields and enum values, not words found in schema descriptions.
+    try:
+        props = params["properties"]
+        if (props["creditId"]["type"] not in (["string", "null"], ["null", "string"], "string")
+                or props["idempotencyKey"]["type"] != "string"
+                or not {"idempotencyKey"} <= set(params["required"]) <= {"idempotencyKey", "creditId"}):
+            raise GuardError("Codex exact-ID contract changed")
+        outcome = response["properties"]["outcome"]
+        if "$ref" in outcome:
+            outcome = response["definitions"][outcome["$ref"].split("/")[-1]]
+        values = [value for variant in outcome.get("oneOf", [outcome]) for value in variant["enum"]]
+        if sorted(values) != ["alreadyRedeemed", "noCredit", "nothingToReset", "reset"]:
+            raise GuardError("Codex consume outcomes changed")
+        defs = rates["definitions"]
+        summary = defs["RateLimitResetCreditsSummary"]["properties"]
+        row = defs["RateLimitResetCredit"]["properties"]
+        if (summary["availableCount"]["type"] != "integer"
+                or summary["credits"]["items"]["$ref"] != "#/definitions/RateLimitResetCredit"
+                or row["id"]["type"] != "string" or row["grantedAt"]["type"] != "integer"
+                or set(row["expiresAt"]["type"]) != {"integer", "null"}
+                or not {"status", "resetType"}.issubset(row)):
+            raise GuardError("Codex reset detail contract changed")
+    except (KeyError, TypeError, AttributeError) as error:
+        raise GuardError("Codex RPC schema is incomplete") from error
+
+
+def _windows_sample(host: str) -> tuple[float, float]:
+    # w32tm can report an NTP timeout in the CSV with exit code zero.
+    # Retry a missing response only. Never average away a bad measurement.
+    for attempt in range(3):
+        try:
+            return _read_windows_sample(host)
+        except (TimeoutError, subprocess.TimeoutExpired) as error:
+            if attempt == 2:
+                raise GuardError("network clock did not reply") from error
+            time.sleep(2 ** attempt)
+    raise GuardError("network clock unavailable")
+
+
+def _read_windows_sample(host: str) -> tuple[float, float]:
+    # /rdtsc produces numeric CSV even on localized Windows installations.
+    result = subprocess.run(
+        ["w32tm", "/stripchart", f"/computer:{host}", "/samples:1", "/rdtsc"],
+        capture_output=True, text=True, errors="replace", timeout=6, check=False,
+        creationflags=_subprocess_creationflags(),
+    )
+    rows = re.findall(
+        r"^\s*\d+,\s*\d+,\s*\d+,\s*([+-]?\d+[.,]\d+),\s*([+-]?\d+[.,]\d+)\s*$",
+        result.stdout, re.MULTILINE,
+    )
+    if not rows and "0x800705b4" in result.stdout.lower():
+        raise TimeoutError
+    if result.returncode or len(rows) != 1:
+        raise GuardError("invalid time measurement")
+    delay, offset = rows[0]
+    return float(delay.replace(",", ".")), float(offset.replace(",", "."))
+
+
+def _windows_offset() -> float:
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            samples = list(pool.map(_windows_sample, ("time.windows.com", "time.cloudflare.com")))
+    except (OSError, subprocess.TimeoutExpired, ValueError) as error:
+        raise GuardError("time measurement failed") from error
+    if any(not (0 <= delay <= 1 and abs(offset) <= 180) for delay, offset in samples):
+        raise GuardError("time measurement outside limits")
+    first, second = (offset for _, offset in samples)
+    if abs(first - second) > 1:
+        raise GuardError("time measurements disagree")
+    return (first + second) / 2
+
+
+class VerifiedClock:
+    """Process-local UTC estimate. Never apply an offset to the OS clock."""
+
+    def __init__(self, wall: Callable[[], float] = time.time,
+                 monotonic: Callable[[], float] = time.monotonic) -> None:
+        self.wall = wall
+        self.monotonic = monotonic
+        self.offset = 0.0
+        self.sampled: float | None = None
+        self.baseline = 0.0
+        self.last_read = 0.0
+        self.state = "unknown"
+
+    def verify(self, *, force: bool = False) -> str:
+        tick = self.monotonic()
+        wall = self.wall()
+        # Sleep/resume can advance both clocks equally. Long gaps invalidate
+        # the sample even when the wall-vs-monotonic delta stays unchanged.
+        if (not force and self.sampled is not None and 0 <= tick - self.sampled < 60
+                and 0 <= tick - self.last_read <= 32
+                and abs(wall - self.baseline - (tick - self.sampled)) <= 1):
+            self.last_read = tick
+            return self.state
+        self.sampled = None
+        try:
+            _os_time_status()
+            offset = 0.0
+            state = "synchronized"
+        except (GuardError, OSError, subprocess.TimeoutExpired) as error:
+            if sys.platform != "win32" or _is_linux():
+                raise GuardError("system time unavailable") from error
+            offset = _windows_offset()
+            state = "corrected"
+        if abs(self.wall() - wall - (self.monotonic() - tick)) > 1:
+            raise GuardError("clock changed during verification")
+        self.sampled = self.last_read = tick
+        self.baseline = wall
+        self.offset = offset
+        self.state = state
+        return state
+
+    def now(self) -> float:
+        self.verify()
+        return self.wall() + self.offset
 
 
 def _time_status() -> str:
+    if _is_linux():
+        return _os_time_status()
+    return VerifiedClock().verify()
+
+
+def _os_time_status() -> str:
     if _is_linux():
         _assert_supported_linux_host()
         loginctl = shutil.which("loginctl")
@@ -2044,7 +2162,7 @@ def _time_status() -> str:
         completed.returncode != 0
         or leap_match is None
         or leap_unsynchronized
-        or "time.windows.com" not in lowered
+        or re.search(r":\s*time\.windows\.com(?:,0x[0-9a-f]+)?\s*$", lowered, re.M) is None
         or any(marker in lowered for marker in rejected)
     ):
         raise GuardError("Windows Time is not synchronized to a trusted source")
@@ -2750,7 +2868,7 @@ def _validate_scheduled_task_contract(
         "MultipleInstancesPolicy": "IgnoreNew",
         "DisallowStartIfOnBatteries": "false",
         "StopIfGoingOnBatteries": "false",
-        "ExecutionTimeLimit": "PT10M",
+        "ExecutionTimeLimit": "PT15M" if manifest.get("schemaVersion") == 3 else "PT10M",
     }
     for name, expected in required_settings.items():
         if _xml_text(settings, name) != expected:
@@ -2851,6 +2969,37 @@ def _guard_failure_code(error: GuardError, *, post_dispatch: bool) -> str:
     )
 
 
+def _check_manager_binding(path: Path, manifest: Mapping[str, Any], *, committed: bool) -> None:
+    """A child cannot authorize its own live dispatch, even if its parent dies."""
+    if not path.name.startswith("managed-") and manifest["schemaVersion"] != 3:
+        return
+    state = path.parent.parent / "state"
+    policy = _load_json(state / "policy.json")
+    job_id = manifest["jobId"]
+    if (path.name != f"managed-{uuid.UUID(job_id).hex}.json"
+            or policy.get("enabled") is not True
+            or policy.get("accountEmailSha256") != manifest["account"]["emailSha256"]):
+        raise GuardError("manager account or consent changed")
+    if committed:
+        if policy.get("currentJob") != {"jobId": job_id, "manifestPath": str(path.resolve())}:
+            raise GuardError("manager did not commit this job")
+        block = policy.get("blocked")
+        if block is not None and (not isinstance(block, Mapping) or block.get("code") not in {
+            "TIME_NOT_SYNCHRONIZED", "CLI_VALIDATION_FAILED", "CLI_PACKAGE_MISMATCH"
+        }):
+            raise GuardError("manager blocked this job")
+        return
+    expected = _load_json(state / "enrollment.json")
+    approved = policy.get("approvedCli")
+    if (policy.get("blocked") is not None or policy.get("currentJob") is not None
+            or expected != {"jobId": job_id, "accountEmailSha256": policy["accountEmailSha256"],
+                            "target": manifest["target"]}
+            or not isinstance(approved, Mapping)
+            or any(approved.get(key) != manifest["runtime"][key]
+                   for key in ("codexExe", "codexVersion", "codexSha256", "signerSubject"))):
+        raise GuardError("enrollment no longer matches manager selection")
+
+
 def _run_guard_impl(
     manifest_path: Path,
     *,
@@ -2884,6 +3033,7 @@ def _run_guard_impl(
         codex_home = Path(manifest["runtime"]["codexHome"])
         exe = Path(manifest["runtime"]["codexExe"])
 
+        clock = None
         if live:
             if not manifest["armed"] or manifest["state"] != "ARMED":
                 if manifest["state"] in {"DISPATCHING", "INDETERMINATE"}:
@@ -2900,18 +3050,22 @@ def _run_guard_impl(
             if _cancellation_requested(manifest_path, manifest):
                 return _finish_cancelled(manifest_path, manifest)
             try:
+                _check_manager_binding(manifest_path, manifest, committed=True)
                 task_verifier(manifest["task"]["name"], manifest_path, manifest)
             except GuardError as error:
                 raise SafetyCheckError("task", str(error)) from error
-            try:
-                time_verifier()
-            except GuardError as error:
-                raise SafetyCheckError("time", str(error)) from error
-            wall_baseline = now_func()
+            local_now = now_func
+            clock = VerifiedClock(local_now) if (
+                manifest["schemaVersion"] == 3 and time_verifier is _time_status
+            ) else None
+            wall_baseline = local_now()
             monotonic_baseline = time.monotonic()
 
             def verify_live_clock() -> None:
                 try:
+                    if clock:
+                        clock.verify(force=True)
+                        return
                     time_verifier()
                 except GuardError as error:
                     raise SafetyCheckError("time", str(error)) from error
@@ -2922,11 +3076,22 @@ def _run_guard_impl(
                         raise SafetyCheckError(
                             "time", "system clock changed during the live window"
                         )
+            def verified_now() -> float:
+                assert clock is not None
+                try:
+                    return clock.now()
+                except GuardError as error:
+                    raise SafetyCheckError("time", str(error)) from error
+
+            verify_live_clock()
+            if clock:
+                now_func = verified_now
             trigger = _parse_iso_utc(manifest["schedule"]["triggerAtUtc"])
             process_at = _parse_iso_utc(manifest["schedule"]["processAtUtc"])
             cutoff = _parse_iso_utc(manifest["schedule"]["cutoffAtUtc"])
             now = int(now_func())
-            if now < trigger:
+            # Windows starts the task using the local (uncorrected) clock.
+            if local_now() < trigger:
                 raise GuardError("live execution started before the allowed trigger")
             if now >= cutoff:
                 _update_manifest_state(
@@ -2946,6 +3111,25 @@ def _run_guard_impl(
             def verify_live_clock() -> None:
                 return None
 
+        if live and clock:
+            _wait_until(process_at - 30, sleeper=sleeper, now_func=now_func)
+            if _cancellation_requested(manifest_path, manifest):
+                return _finish_cancelled(manifest_path, manifest)
+            if now_func() >= cutoff:
+                _update_manifest_state(manifest_path, manifest, "NO_ACTION", armed=False,
+                                       failure_code=FAILURE_PRE_DISPATCH_CUTOFF)
+                _disable_task_best_effort(manifest["task"]["name"])
+                return RunResult("NO_ACTION", message="cutoff reached after resume")
+            # The Windows wait may span a CLI upgrade or a task edit.
+            try:
+                validate_binary_pin(_manifest_runtime_pin(manifest), binary_observer(manifest))
+            except GuardError as error:
+                raise SafetyCheckError("cli", str(error)) from error
+            try:
+                _check_manager_binding(manifest_path, manifest, committed=True)
+                task_verifier(manifest["task"]["name"], manifest_path, manifest)
+            except GuardError as error:
+                raise SafetyCheckError("task", str(error)) from error
         transport = transport_factory(exe, codex_home)
         try:
             transport.start()
@@ -2984,6 +3168,9 @@ def _run_guard_impl(
                 rate_limits = _read_rate_limits(transport)
                 raw_credit_id = _validate_live_context(manifest, account, rate_limits)
                 verify_live_clock()
+                if now_func() < process_at:
+                    _wait_until(process_at, sleeper=sleeper, now_func=now_func)
+                    continue
                 if _cancellation_requested(manifest_path, manifest):
                     return _finish_cancelled(manifest_path, manifest)
                 if now_func() >= cutoff:
@@ -3012,6 +3199,8 @@ def _run_guard_impl(
                 indeterminate_reason = "unconfirmed-dispatch"
                 indeterminate_failure_code = FAILURE_POST_DISPATCH_UNCONFIRMED
                 try:
+                    if not process_at <= now_func() < cutoff or _cancellation_requested(manifest_path, manifest):
+                        raise SafetyCheckError("time", "dispatch window closed")
                     consume_result = _consume_exact(
                         transport, raw_credit_id, idempotency_key
                     )
@@ -3072,7 +3261,7 @@ def _run_guard_impl(
                             verify_live_clock()
                             if (
                                 _cancellation_requested(manifest_path, manifest)
-                                or now_func() >= cutoff
+                                or not process_at <= now_func() < cutoff
                             ):
                                 break
                             replay_result = _consume_exact(
@@ -3345,9 +3534,11 @@ def _enroll_unlocked(
         selected = select_unique_earliest_credit(rates)
         target = make_target_pin(selected)
     expires = target["expiresAt"]
+    windows = os.name == "nt" and not _is_linux()
+    managed_id = re.fullmatch(r"managed-([0-9a-f]{32})", manifest_path.stem)
     manifest: dict[str, Any] = {
-        "schemaVersion": MANIFEST_SCHEMA_VERSION,
-        "jobId": str(uuid.uuid4()),
+        "schemaVersion": WINDOWS_MANIFEST_VERSION if windows else MANIFEST_SCHEMA_VERSION,
+        "jobId": str(uuid.UUID(managed_id[1]) if managed_id else uuid.uuid4()),
         "createdAtUtc": _iso_utc(int(time.time())),
         "armed": False,
         "state": "UNARMED",
@@ -3361,7 +3552,7 @@ def _enroll_unlocked(
             "signerSubject": binary.signer_subject,
         },
         "schedule": {
-            "triggerAtUtc": _iso_utc(expires - TASK_START_LEAD_SECONDS),
+            "triggerAtUtc": _iso_utc(expires - (WINDOWS_START_LEAD if windows else TASK_START_LEAD_SECONDS)),
             "processAtUtc": _iso_utc(expires - PROCESS_LEAD_SECONDS),
             "cutoffAtUtc": _iso_utc(expires - CUTOFF_LEAD_SECONDS),
             "expiresAtUtc": _iso_utc(expires),
@@ -3375,6 +3566,8 @@ def _enroll_unlocked(
         },
     }
     _validate_manifest(manifest)
+    if managed_id:
+        _check_manager_binding(manifest_path, manifest, committed=False)
     _atomic_write_json(manifest_path, manifest)
     _log_event(
         manifest_path,
@@ -3438,7 +3631,16 @@ def _arm_unlocked(manifest_path: Path, task_name: str) -> dict[str, Any]:
     trigger = _parse_iso_utc(manifest["schedule"]["triggerAtUtc"])
     if time.time() > trigger - ARM_MINIMUM_MARGIN_SECONDS:
         raise GuardError("less than ten minutes remain before the task trigger")
-    _time_status()
+    _check_manager_binding(manifest_path, manifest, committed=False)
+    if manifest["schemaVersion"] == 3:
+        try:
+            corrected = VerifiedClock().now()
+        except GuardError as error:
+            raise GuardError("TIME_NOT_SYNCHRONIZED") from error
+        if corrected > trigger - ARM_MINIMUM_MARGIN_SECONDS:
+            raise GuardError("insufficient corrected trigger margin")
+    else:
+        _time_status()
     observed = _observe_pinned_binary(manifest)
     validate_binary_pin(_manifest_runtime_pin(manifest), observed)
     if _is_linux():
@@ -3451,6 +3653,7 @@ def _arm_unlocked(manifest_path: Path, task_name: str) -> dict[str, Any]:
         account = _read_account(transport)
         rates = _read_rate_limits(transport)
         _validate_live_context(manifest, account, rates)
+    _check_manager_binding(manifest_path, manifest, committed=False)
     manifest["task"]["name"] = task_name
     _update_manifest_state(manifest_path, manifest, "ARMED", armed=True)
     _log_event(manifest_path, manifest, "armed", taskName=task_name)
@@ -3501,7 +3704,7 @@ def _status_view(manifest: Mapping[str, Any]) -> dict[str, Any]:
         "codexVersion": manifest["runtime"]["codexVersion"],
         "taskName": manifest["task"]["name"],
     }
-    if manifest.get("schemaVersion") == MANIFEST_SCHEMA_VERSION:
+    if manifest["schemaVersion"] >= 2:
         view["execution"] = dict(manifest["execution"])
     return view
 

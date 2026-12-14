@@ -7,6 +7,8 @@ import json
 import tempfile
 import unittest
 import uuid
+from unittest import mock
+import codex_reset_guard as guard
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping
@@ -175,7 +177,7 @@ class RunLoopTests(unittest.TestCase):
                 "signerSubject": "CN=OpenAI, L.L.C.",
             },
             "schedule": {
-                "triggerAtUtc": iso_utc(EXPIRY - 345),
+                "triggerAtUtc": iso_utc(EXPIRY - (525 if schema_version == 3 else 345)),
                 "processAtUtc": iso_utc(EXPIRY - 300),
                 "cutoffAtUtc": iso_utc(EXPIRY - 15),
                 "expiresAtUtc": iso_utc(EXPIRY),
@@ -188,7 +190,7 @@ class RunLoopTests(unittest.TestCase):
         }
         if schema_version == 1:
             manifest["idempotencyKey"] = IDEMPOTENCY_KEY
-        if schema_version == 2:
+        if schema_version >= 2:
             manifest["execution"] = {
                 "phase": "preDispatch",
                 "result": None,
@@ -283,6 +285,36 @@ class RunLoopTests(unittest.TestCase):
         stored = self.read_manifest()
         self.assertEqual(stored["state"], "SUCCEEDED")
         self.assertFalse(stored["armed"])
+
+    def test_manager_commit_required_and_corrected_dispatch_boundaries(self) -> None:
+        for offset, start, outcome in [(180, -525, "SUCCEEDED"), (-180, -525, "SUCCEEDED"),
+                                       (180, -195, "NO_ACTION"), (-5, -10, "NO_ACTION")]:
+            with self.subTest(offset=offset, start=start):
+                self.manifest_path = self.root / "manifests" / "managed-5f03547ec2af46a18a50b8d2f1151b8a.json"
+                m = self.write_manifest(armed=True, state="ARMED", schema_version=3)
+                policy_path = self.root / "state" / "policy.json"
+                policy_path.parent.mkdir(exist_ok=True)
+                policy = {"enabled": True, "currentJob": None, "accountEmailSha256": m["account"]["emailSha256"]}
+                policy_path.write_text(json.dumps(policy), encoding="utf-8")
+                with self.assertRaises(GuardError):
+                    guard._check_manager_binding(self.manifest_path, m, committed=True)
+                policy["currentJob"] = {"jobId": m["jobId"], "manifestPath": str(self.manifest_path.resolve())}
+                policy_path.write_text(json.dumps(policy), encoding="utf-8")
+                clock = FakeClock(EXPIRY + start)
+                verified = guard.VerifiedClock(clock.now, clock.now)
+                fake = FakeTransport(consume_actions=[{"outcome": "reset"}])
+                with (mock.patch.object(guard, "VerifiedClock", return_value=verified),
+                      mock.patch.object(guard.sys, "platform", "win32"),
+                      mock.patch.object(guard, "_os_time_status", side_effect=GuardError("unsynced")),
+                      mock.patch.object(guard, "_windows_offset", return_value=offset),
+                      mock.patch.object(guard, "_disable_task_best_effort")):
+                    result, _ = self.run_with(fake, clock, live=True, time_verifier=guard._time_status)
+                self.assertEqual(result.state, outcome)
+                if outcome == "SUCCEEDED":
+                    self.assertEqual(clock.now() + offset, EXPIRY - 300)
+                    self.assert_exact_consume_params(fake, 1, expected_key=None)
+                else:
+                    self.assertFalse(fake.consume_params())
 
     def test_nothing_to_reset_revalidates_then_retries_on_absolute_slot(self) -> None:
         self.write_manifest(armed=True, state="ARMED")
