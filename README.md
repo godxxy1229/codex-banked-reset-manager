@@ -41,4 +41,4 @@ To stop, run `~/.local/bin/codex-reset-manager pause`. If an update conflicts wi
 
 If you use a scheduled reset yourself, the next check (every 30 minutes or **Refresh schedule**) schedules the next eligible reset once the old one disappears.
 
-[release]: https://github.com/godxxy1229/codex-usage-limit-auto-reset/releases/tag/v3.0.0-beta.3
+[release]: https://github.com/godxxy1229/codex-banked-reset-manager/releases/tag/v3.0.0-beta.3
