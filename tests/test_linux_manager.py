@@ -259,7 +259,8 @@ class LinuxPathAndCliTests(unittest.TestCase):
             snapshot = services.validate_cli("a" * 64, approved)
 
         self.assertTrue(snapshot["compatible"])
-        self.assertIs(guard.compatibility_calls[0]["trusted_binary"], approved)
+        self.assertIs(guard.compatibility_calls[0]["approved_linux_cli"], approved)
+        self.assertEqual(guard.observe_calls, [])
 
     def test_active_job_uses_exact_path_old_pin_observer(self) -> None:
         binary = {
@@ -280,7 +281,7 @@ class LinuxPathAndCliTests(unittest.TestCase):
         self.assertTrue(services.binary_pin_available(job))
         self.assertEqual(guard.observe_calls, [binary["path"]])
 
-    def test_linux_cli_change_runs_full_provenance_validation(self) -> None:
+    def test_linux_cli_change_forwards_previous_approval_as_hint_only(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             package = Path(directory) / "node_modules" / "@openai" / "codex"
             binary = (
@@ -318,7 +319,8 @@ class LinuxPathAndCliTests(unittest.TestCase):
             snapshot = services.validate_cli("a" * 64, previous)
 
         self.assertTrue(snapshot["compatible"])
-        self.assertIsNone(guard.compatibility_calls[0]["trusted_binary"])
+        self.assertIs(guard.compatibility_calls[0]["approved_linux_cli"], previous)
+        self.assertNotIn("trusted_binary", guard.compatibility_calls[0])
 
     def test_linux_first_validation_runs_full_provenance_validation(self) -> None:
         guard = FakeGuard(
@@ -335,7 +337,7 @@ class LinuxPathAndCliTests(unittest.TestCase):
             services.validate_cli(None, None)
 
         self.assertEqual(guard.observe_calls, [])
-        self.assertIsNone(guard.compatibility_calls[0]["trusted_binary"])
+        self.assertIsNone(guard.compatibility_calls[0]["approved_linux_cli"])
 
     def test_cached_validation_preserves_original_approval_time(self) -> None:
         binary = {
@@ -394,7 +396,7 @@ class LinuxSystemdServicesTests(unittest.TestCase):
         )
         shown = SimpleNamespace(
             returncode=0,
-            stdout="UnitFileState=disabled\nActiveState=active\n",
+            stdout=f"Id={self.TASK}\nUnitFileState=disabled\nActiveState=active\n",
             stderr="",
         )
         with (
@@ -412,6 +414,40 @@ class LinuxSystemdServicesTests(unittest.TestCase):
                 call.kwargs["creationflags"], manager.WINDOWLESS_SUBPROCESS_FLAGS
             )
             self.assertEqual(call.kwargs["env"]["LC_ALL"], "C")
+
+    def test_batch_timer_inventory_is_bounded_and_order_independent(self) -> None:
+        def reply(args, **kwargs):
+            if "show" in args:
+                requested = [arg for arg in args if arg.endswith(".timer")]
+                self.assertTrue(1 <= len(requested) <= 64)
+                body = "\n\n".join(
+                    f"Id={name}\nUnitFileState=disabled\nActiveState=inactive"
+                    for name in reversed(requested)
+                )
+            else:
+                body = "\n".join(names)
+            return SimpleNamespace(returncode=0, stdout=body)
+
+        for count, calls in [(0, 2), (1, 3), (10, 3), (64, 3), (65, 4), (100, 4)]:
+            names = [f"codex-reset-consume-{n:012x}-89abcdef.timer" for n in range(count)]
+            with (self.subTest(count=count),
+                  mock.patch.object(manager.shutil, "which", return_value="systemctl"),
+                  mock.patch.object(manager.subprocess, "run", side_effect=reply) as run):
+                tasks = self.services.consume_tasks()
+                self.assertEqual(tasks, [manager.ScheduledTask(name, False) for name in names])
+                self.assertEqual(run.call_count, calls)
+
+    def test_batch_timer_inventory_rejects_ambiguous_output(self) -> None:
+        good = f"Id={self.TASK}\nUnitFileState=disabled\nActiveState=inactive"
+        for body in ("", good + "\n\n" + good, good + "\nId=other", good + "\nunknown",
+                     good.replace(self.TASK, "other.timer"), good + "\nExtra=value",
+                     good.replace("inactive", "unknown"), good.replace("disabled", "masked")):
+            replies = [SimpleNamespace(returncode=0, stdout=s) for s in (self.TASK, "", body)]
+            with (self.subTest(body=body),
+                  mock.patch.object(manager.shutil, "which", return_value="systemctl"),
+                  mock.patch.object(manager.subprocess, "run", side_effect=replies),
+                  self.assertRaisesRegex(manager.ManagerError, "TASK_ENUMERATION_FAILED")):
+                self.services.consume_tasks()
 
     def test_consume_inventory_rejects_unexpected_unit_name(self) -> None:
         completed = SimpleNamespace(
@@ -465,6 +501,19 @@ class LinuxSystemdServicesTests(unittest.TestCase):
             self.assertRaisesRegex(manager.ManagerError, "TASK_ENUMERATION_FAILED"),
         ):
             self.services.consume_tasks()
+
+    def test_retirement_checks_service_even_after_timer_is_disabled(self) -> None:
+        service = self.TASK.replace(".timer", ".service")
+        timer = {"Id": self.TASK, "ActiveState": "inactive", "UnitFileState": "disabled"}
+        stopped = {"Id": service, "ActiveState": "inactive", "MainPID": "0"}
+        guard = mock.Mock()
+        guard._systemd_unit_names.return_value = self.TASK, service
+        guard._systemd_show.side_effect = [timer, stopped, timer, dict(stopped, MainPID="42")]
+        self.services._guard = guard
+        job = SimpleNamespace(task_name=self.TASK)
+        self.services.verify_retired(job)
+        with self.assertRaisesRegex(manager.ManagerError, "DISARM_FAILED"):
+            self.services.verify_retired(job)
 
     def test_task_validation_and_disable_delegate_to_guard(self) -> None:
         manifest_path = self.root / "manifest.json"

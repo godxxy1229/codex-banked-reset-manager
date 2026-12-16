@@ -33,7 +33,8 @@ from typing import Any, Callable, Mapping, Protocol, Sequence
 
 
 UTC = timezone.utc
-APP_VERSION = "2.6.0"
+APP_VERSION = "2.7.0"
+REMOVED_BEFORE_DISPATCH = "REMOVED_BEFORE_DISPATCH"
 POLICY_SCHEMA_VERSION = 1
 MINIMUM_SCHEDULE_MARGIN_SECONDS = 600
 TASK_START_LEAD_SECONDS = 345
@@ -1091,28 +1092,14 @@ class LinuxServices(RealServices):
         helper = getattr(guard, "validate_cli_compatibility", None)
         if not callable(helper):
             raise ManagerError("CLI_VALIDATION_FAILED")
-        trusted_binary: Mapping[str, Any] | None = None
         try:
-            if isinstance(approved_cli, Mapping):
-                observe = getattr(guard, "observe_cli_pin", None)
-                if not callable(observe):
-                    raise ManagerError("CLI_VALIDATION_FAILED")
-                current = observe(codex_path=None)
-                approved_path = Path(str(approved_cli["codexExe"])).resolve()
-                approved_sha256 = str(approved_cli["codexSha256"]).lower()
-                if (
-                    Path(str(current["path"])).resolve() == approved_path
-                    and str(current["version"]) == str(approved_cli["codexVersion"])
-                    and str(current["sha256"]).lower() == approved_sha256
-                ):
-                    trusted_binary = approved_cli
             result = helper(
                 codex_path=None,
                 codex_home=None,
                 # Account identity changes are classified by Controller after
                 # the complete response has passed strict parsing.
                 expected_account_email_sha256=None,
-                trusted_binary=trusted_binary,
+                approved_linux_cli=approved_cli,
             )
         except Exception as error:
             raise ManagerError("CLI_VALIDATION_FAILED") from error
@@ -1230,16 +1217,19 @@ class LinuxServices(RealServices):
                     observed_in_command.add(name)
                     names.add(name)
             tasks: list[ScheduledTask] = []
-            for name in sorted(names):
+            ordered = sorted(names)
+            for start in range(0, len(ordered), 64):
+                batch = ordered[start:start + 64]
                 state = subprocess.run(
                     [
                         systemctl,
                         "--user",
                         "show",
                         "--no-pager",
+                        "--property=Id",
                         "--property=UnitFileState",
                         "--property=ActiveState",
-                        name,
+                        *batch,
                     ],
                     capture_output=True,
                     text=True,
@@ -1252,30 +1242,28 @@ class LinuxServices(RealServices):
                 )
                 if state.returncode != 0:
                     raise ManagerError("TASK_ENUMERATION_FAILED")
-                properties: dict[str, str] = {}
-                for line in state.stdout.splitlines():
-                    if "=" not in line:
-                        continue
-                    key, value = line.split("=", 1)
-                    if key in properties:
+                # systemctl separates units with blank lines. Match by Id,
+                # never by output order, and reject partial or aliased replies.
+                observed: dict[str, bool] = {}
+                for block in state.stdout.rstrip("\n").split("\n\n"):
+                    properties: dict[str, str] = {}
+                    for line in block.splitlines():
+                        key, sep, value = line.partition("=")
+                        if not sep or key in properties:
+                            raise ManagerError("TASK_ENUMERATION_FAILED")
+                        properties[key] = value
+                    if set(properties) != {"Id", "UnitFileState", "ActiveState"}:
                         raise ManagerError("TASK_ENUMERATION_FAILED")
-                    properties[key] = value
-                if set(properties) != {"UnitFileState", "ActiveState"}:
+                    name = properties["Id"]
+                    unit_state = properties["UnitFileState"]
+                    active_state = properties["ActiveState"]
+                    if (name in observed or unit_state not in {"enabled", "disabled"}
+                            or active_state not in {"active", "inactive", "failed"}):
+                        raise ManagerError("TASK_ENUMERATION_FAILED")
+                    observed[name] = unit_state == "enabled" or active_state == "active"
+                if set(observed) != set(batch):
                     raise ManagerError("TASK_ENUMERATION_FAILED")
-                unit_state = properties["UnitFileState"]
-                active_state = properties["ActiveState"]
-                if unit_state not in {"enabled", "disabled"} or active_state not in {
-                    "active",
-                    "inactive",
-                    "failed",
-                }:
-                    raise ManagerError("TASK_ENUMERATION_FAILED")
-                tasks.append(
-                    ScheduledTask(
-                        name=name,
-                        enabled=unit_state == "enabled" or active_state == "active",
-                    )
-                )
+                tasks.extend(ScheduledTask(name, observed[name]) for name in batch)
             return tasks
         except ManagerError:
             raise
@@ -1291,6 +1279,21 @@ class LinuxServices(RealServices):
             raise ManagerError("TASK_DISABLE_FAILED") from error
         if disabled is not True:
             raise ManagerError("TASK_DISABLE_FAILED")
+
+    def verify_retired(self, job: Job) -> None:
+        """A disabled timer alone does not prove its service has stopped."""
+        guard = self._guard_module()
+        try:
+            timer, service = guard._systemd_unit_names(job.task_name)
+            timer_state = guard._systemd_show(timer, {"Id", "UnitFileState", "ActiveState"})
+            service_state = guard._systemd_show(service, {"Id", "ActiveState", "MainPID"})
+        except Exception as error:
+            raise ManagerError("DISARM_FAILED") from error
+        if (timer_state["Id"] != timer or timer_state["UnitFileState"] != "disabled"
+                or timer_state["ActiveState"] not in {"inactive", "failed"}
+                or service_state["Id"] != service or service_state["MainPID"] != "0"
+                or service_state["ActiveState"] not in {"inactive", "failed"}):
+            raise ManagerError("DISARM_FAILED")
 
     def create_child(
         self,
@@ -2145,7 +2148,9 @@ class Controller:
                 "resetType": credit.reset_type,
                 "reason": reason,
                 "firstSeenAtUtc": _utc_text(self.now()),
-                "absentObservedAtUtc": None,
+                "absentObservedAtUtc": (
+                    _utc_text(self.now()) if reason == REMOVED_BEFORE_DISPATCH else None
+                ),
             }
         )
 
@@ -2167,7 +2172,7 @@ class Controller:
             else:
                 if entry["absentObservedAtUtc"] is None:
                     entry["absentObservedAtUtc"] = _utc_text(self.now())
-                if self._verified_now() < entry["expiresAt"]:
+                if entry["reason"] != REMOVED_BEFORE_DISPATCH and self._verified_now() < entry["expiresAt"]:
                     unresolved = True
         return unresolved
 
@@ -2197,7 +2202,8 @@ class Controller:
         if job.state in {"NO_ACTION", "INDETERMINATE"} or (
             job.failure_code == "POST_DISPATCH_NO_CREDIT"
         ):
-            self._quarantine_credit(policy, job, job.failure_code or job.state)
+            reason = job.failure_code or job.state
+            self._quarantine_credit(policy, job, job.state if reason == REMOVED_BEFORE_DISPATCH else reason)
             level = "warning" if job.state == "NO_ACTION" else "error"
             self._notify_once(
                 f"terminal:{job.job_id}:{job.state}:{job.failure_code}",
@@ -2207,6 +2213,14 @@ class Controller:
             )
             return self._verified_now() >= job.expires_at and current is None
         if job.state == "FAILED":
+            if (job.pre_dispatch and job.schema_version >= 2 and not job.armed
+                    and job.failure_code == REMOVED_BEFORE_DISPATCH
+                    and job.account_sha256 == policy["accountEmailSha256"]
+                    and not job.path.with_suffix(".json.cancel").exists()):
+                self._quarantine_credit(policy, job, REMOVED_BEFORE_DISPATCH)
+                if isinstance(self.services, LinuxServices):
+                    self.services.verify_retired(job)
+                return True  # The caller checks for reappearance before succession.
             if job.pre_dispatch and job.failure_code in TRANSIENT_PRE_DISPATCH_FAILURES:
                 if current is None or not self._has_margin(job):
                     self._quarantine_credit(policy, job, job.failure_code)
@@ -2214,6 +2228,13 @@ class Controller:
                 return True
             raise ManagerError(job.failure_code or "JOB_FAILED")
         if job.state in {"DISARMED", "SUPERSEDED_CLI", "CLEANED"}:
+            if (isinstance(self.services, LinuxServices) and any(
+                entry["creditIdSha256"] == job.credit_sha256
+                and entry["reason"] == REMOVED_BEFORE_DISPATCH
+                for entry in policy["quarantine"]
+            )):
+                # Retry the post-disarm check if the previous sync was interrupted.
+                self.services.verify_retired(job)
             return True
         raise ManagerError("TERMINAL_RESULT_UNKNOWN")
 
@@ -2336,11 +2357,8 @@ class Controller:
         current = self._adopt(policy, jobs)
         self._validate_task_inventory(jobs)
 
-        # Validate the immutable task contract and its pinned native binary
-        # before looking at the mutable global npm installation.  A broken or
-        # incompatible newly-installed global CLI must not cancel a healthy
-        # already-scheduled one-shot that still has its original binary.
-        preserve_on_global_cli_failure = False
+        # Check the task first. Probe a separate, older pinned binary only
+        # when global validation fails or the verified global pin differs.
         if current is not None and not current.terminal:
             if current.account_sha256 != policy["accountEmailSha256"]:
                 raise ManagerError("ACCOUNT_CHANGED")
@@ -2376,10 +2394,6 @@ class Controller:
                     "warning",
                 )
                 current = None
-            if current is not None:
-                preserve_on_global_cli_failure = (
-                    current.pre_dispatch and self.services.binary_pin_available(current)
-                )
         if not policy["enabled"]:
             self._save_policy(policy)
             return self._status_from(policy, current, time_state="unknown")
@@ -2389,9 +2403,9 @@ class Controller:
                 time_state = "synchronized"
             snapshot, credits = self._validate_runtime(policy)
         except ManagerError as error:
-            if preserve_on_global_cli_failure and error.code in {
+            if (current and not current.terminal and current.pre_dispatch and error.code in {
                 "TIME_NOT_SYNCHRONIZED", "CLI_VALIDATION_FAILED", "CLI_PACKAGE_MISMATCH"
-            }:
+            } and self.services.binary_pin_available(current)):
                 raise PreserveActiveJobError(error.code) from error
             raise
         del snapshot
@@ -2453,16 +2467,33 @@ class Controller:
             if target is not None and not self._credit_matches_job(target, current):
                 raise ManagerError("TARGET_METADATA_CHANGED")
             if target is None:
+                # Legacy manifests infer the phase; only an explicit, unposted
+                # reservation may release its expiry barrier early.
+                removed = (
+                    current.schema_version >= 2 and current.pre_dispatch
+                    and current.state == "ARMED" and current.armed and current.task_name
+                    and not current.path.with_suffix(".json.cancel").exists()
+                )
+                reason = REMOVED_BEFORE_DISPATCH if removed else "TARGET_MISSING"
+                self._quarantine_credit(policy, current, reason)
+                self._save_policy(policy)
                 self.services.disarm(current)
-                self._quarantine_credit(policy, current, "TARGET_MISSING")
+                if removed:
+                    retired = _read_job(current.path)
+                    if (retired.job_id != current.job_id or retired.state != "DISARMED"
+                            or not retired.pre_dispatch or retired.armed):
+                        raise ManagerError("DISARM_FAILED")
+                    self._validate_task_inventory([retired], repair=False)
+                    if isinstance(self.services, LinuxServices):
+                        self.services.verify_retired(retired)
                 policy["lastResult"] = {
-                    "state": "NO_ACTION",
+                    "state": "DISARMED" if removed else "NO_ACTION",
                     "atUtc": _utc_text(self.now()),
                     "expiresAtUtc": _utc_text(current.expires_at),
-                    "failureCode": "PRE_DISPATCH_TARGET_MISSING",
+                    "failureCode": reason if removed else "PRE_DISPATCH_TARGET_MISSING",
                 }
                 policy["currentJob"] = None
-                if self._verified_now() < current.expires_at:
+                if self._quarantine_barrier(policy, credits):
                     self._save_policy(policy)
                     return self._status_from(
                         policy,
@@ -2485,7 +2516,7 @@ class Controller:
                     self._quarantine_credit(policy, earliest, "EARLIER_CREDIT_TOO_LATE")
                     self._save_policy(policy)
                     return self._status_from(policy, None, time_state=time_state, reservation="waiting")
-            elif not self.services.binary_pin_available(current):
+            elif not self._pin_available(current, policy["approvedCli"]):
                 self.services.disarm(current)
                 policy["currentJob"] = None
                 if not self._has_margin(current):
@@ -2514,6 +2545,15 @@ class Controller:
             current = self._create_child(policy, credits)
         self._save_policy(policy)
         return self._status_from(policy, current, time_state=time_state)
+
+    def _pin_available(self, job: Job, approved: Mapping[str, Any]) -> bool:
+        if (isinstance(self.services, LinuxServices)
+                and job.codex_exe == approved["codexExe"]
+                and job.codex_version == approved["codexVersion"]
+                and job.codex_sha256 == approved["codexSha256"]
+                and job.signer_subject == approved["signerSubject"]):
+            return True
+        return self.services.binary_pin_available(job)
 
     def _mutating_operation(self, operation: Callable[[dict[str, Any], list[Job]], dict[str, Any]]) -> dict[str, Any]:
         with self._controller_lock(), self._dispatch_lock():

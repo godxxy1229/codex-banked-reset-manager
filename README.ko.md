@@ -33,10 +33,12 @@ sh setup-linux.sh
 ~/.local/bin/codex-reset-manager status --json
 ```
 
-중지하려면 `~/.local/bin/codex-reset-manager pause`를 실행하세요.
+중지하려면 `~/.local/bin/codex-reset-manager pause`를 실행하세요. 기존 예약 때문에 업데이트가 중단되면 예약이 끝날 때까지 기다리거나, 일시정지 후 설치하고 다시 `enable`을 실행하세요.
 
 </details>
 
-**Codex 계정당 한 대의 PC에서만 자동 사용을 켜세요.** 예약 시각에는 로그인과 인터넷 연결을 유지하세요. 새 항목은 30분마다 확인합니다.
+**Codex 계정당 한 대의 PC에서만 자동 사용을 켜세요.** 예약 시각에는 로그인과 인터넷 연결을 유지하세요.
 
-[release]: https://github.com/godxxy1229/codex-usage-limit-auto-reset/releases/tag/v3.0.0-beta.2
+예약한 항목을 미리 직접 사용하면 30분마다 또는 **예약 새로고침**을 누를 때 목록에서 사라진 것을 확인하고 다음 사용 가능한 항목을 예약합니다.
+
+[release]: https://github.com/godxxy1229/codex-usage-limit-auto-reset/releases/tag/v3.0.0-beta.3

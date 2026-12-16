@@ -964,7 +964,7 @@ def _manifest_inventory(layout: Layout) -> list[tuple[Path, dict[str, Any]]]:
 
 
 def _active_manifest_snapshot(
-    layout: Layout, python: Path
+    layout: Layout, runtime: RuntimeFiles
 ) -> tuple[dict[Path, str], dict[str, UnitState]]:
     active = [(path, value) for path, value in _manifest_inventory(layout) if value["state"] not in TERMINAL_STATES]
     if len(active) > 1:
@@ -980,8 +980,14 @@ def _active_manifest_snapshot(
         service_path = layout.unit_dir / service
         if not service_path.is_file() or service_path.is_symlink():
             raise InstallError("The active one-shot service is incomplete.")
-        if f"ExecStart={_unit_quote(python)} ".encode() not in service_path.read_bytes():
-            raise InstallError("The selected Python differs from the active one-shot runtime.")
+        # The manager validates ExecStart against its own immutable guard.
+        # Never switch runtimes underneath a still-armed user timer.
+        if service_path.read_bytes() != _consume_service(runtime, layout, path):
+            raise InstallError(
+                "The active reservation uses a different one-shot service. "
+                "Wait for it to finish or pause automatic use before updating. "
+                "After pausing, run enable again after setup."
+            )
         for item in (path, layout.unit_dir / task_name, layout.unit_dir / service):
             if not item.is_file() or item.is_symlink():
                 raise InstallError("The active one-shot installation is incomplete.")
@@ -1137,7 +1143,7 @@ def _install_normal(args: argparse.Namespace) -> dict[str, Any]:
     paths = (policy_path, service_path, timer_path, layout.wrapper)
     snapshots = {path: _snapshot(path) for path in paths}
     prior_state = _unit_state(MANAGER_TIMER)
-    active_files, active_states = _active_manifest_snapshot(layout, python)
+    active_files, active_states = _active_manifest_snapshot(layout, runtime)
 
     _systemctl("stop", MANAGER_TIMER, check=False)
     try:
@@ -1149,7 +1155,8 @@ def _install_normal(args: argparse.Namespace) -> dict[str, Any]:
         _assert_snapshots_unchanged(active_files, active_states)
         _invoke_manager(runtime, layout, ["status", "--json", "--install-bootstrap"])
         with _installer_locks(layout):
-            _assert_snapshots_unchanged(active_files, active_states)
+            if _active_manifest_snapshot(layout, runtime) != (active_files, active_states):
+                raise InstallError("The active reservation changed during installation.")
             policy = _read_json(policy_path, "Manager policy")
             if policy.get("runtimeInstaller") != str(installer) or policy.get("runtimeGuard") != str(guard):
                 raise InstallError("Manager policy did not pin the installed immutable runtimes.")

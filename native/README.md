@@ -29,9 +29,9 @@ cargo build --locked --release
 
 The transport tests use the Python launcher and Python 3.13 to run
 `tests/fake_app_server.py`. Neither is required by the installed app.
-For the optional COM integration test run
-`cargo test --locked scheduler_rollback -- --ignored`. It creates and
-removes a unique Task Scheduler folder and uses a temporary directory.
+The optional COM tests `scheduler_rollback` and `retire_before_selecting_successor`
+run with `cargo test --locked <test_name> -- --ignored`. Each creates and
+removes an isolated Task Scheduler folder and uses a temporary directory.
 The preview window has fixed sample data and cannot redeem anything.
 On an interactive desktop with composition enabled and high contrast off,
 `cargo test --locked windows_preview -- --ignored --nocapture` checks the

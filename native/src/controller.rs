@@ -8,6 +8,8 @@ use crate::{
 };
 use serde_json::{Value, json};
 
+pub const REMOVED: &str = "REMOVED_BEFORE_DISPATCH";
+
 fn quarantine(p: &mut Value, target: &Value, reason: &str) -> R<()> {
     let q = p["quarantine"].as_array_mut().ok_or("POLICY")?;
     if !q
@@ -17,7 +19,11 @@ fn quarantine(p: &mut Value, target: &Value, reason: &str) -> R<()> {
         let mut entry = target.clone();
         entry["reason"] = json!(reason);
         entry["firstSeenAtUtc"] = json!(utc(now()));
-        entry["absentObservedAtUtc"] = Value::Null;
+        entry["absentObservedAtUtc"] = if reason == REMOVED {
+            entry["firstSeenAtUtc"].clone()
+        } else {
+            Value::Null
+        };
         q.push(entry);
     }
     Ok(())
@@ -43,7 +49,7 @@ pub fn barrier(p: &mut Value, rows: &[Credit], at: i64) -> R<bool> {
             if e["absentObservedAtUtc"].is_null() {
                 e["absentObservedAtUtc"] = json!(utc(now()))
             }
-            if e["reason"] != "SUCCEEDED" && at < expiry {
+            if e["reason"] != "SUCCEEDED" && e["reason"] != REMOVED && at < expiry {
                 wait = true
             }
         }
@@ -158,15 +164,24 @@ fn clear(p: &mut Value) {
     p["currentJob"] = Value::Null;
     p["jobBinding"] = Value::Null;
 }
+fn removed_before_dispatch(j: &Job, present: bool, enabled: bool, at: i64) -> bool {
+    if j.data["execution"]["phase"] != "preDispatch" || j.cancelled() {
+        return false;
+    }
+    (j.data["state"] == "FAILED"
+        && j.data["armed"] == false
+        && j.data["execution"]["result"] == "FAILED"
+        && j.data["execution"]["failureCode"] == REMOVED)
+        || (!present && j.armed() && enabled && at < j.t - 15)
+}
 fn reconcile(
     p: &mut Value,
     tasks: &Tasks,
     j: &mut Job,
     rows: &[Credit],
     pin: &Value,
-    clock: &Clock,
+    t: i64,
 ) -> R<bool> {
-    let t = clock.current()?;
     let target = j.data["target"].clone();
     let task = tasks.list()?.into_iter().find(|x| x.name == j.name);
     if let Some(ref x) = task {
@@ -202,13 +217,33 @@ fn reconcile(
             check(!barrier(p, rows, t)?, "QUARANTINE")?;
             return Ok(true);
         }
-        if present.is_none() || t >= j.t - 15 {
-            quarantine(p, &target, "MISSED")?
+        // An absence is not a redemption. Persist the observation before
+        // retiring A, so a restart cannot silently re-arm it.
+        let removed = removed_before_dispatch(
+            j,
+            present.is_some(),
+            task.as_ref().is_some_and(|x| x.enabled),
+            t,
+        );
+        if removed {
+            quarantine(p, &target, REMOVED)?;
+            p["lastResult"] = json!({"state":"DISARMED","failureCode":REMOVED,"atUtc":utc(now()),"expiresAtUtc":utc(j.t)});
+            store(p)?;
+        } else if present.is_none() || t >= j.t - 15 {
+            quarantine(p, &target, "MISSED")?;
         }
-        j.finish("DISARMED", "RECONCILED", false)?;
+        j.finish(
+            "DISARMED",
+            if removed { REMOVED } else { "RECONCILED" },
+            false,
+        )?;
     }
-    if task.is_some_and(|x| x.enabled) {
-        tasks.disable(&j.name)?
+    if let Some(task) = task {
+        if task.enabled {
+            tasks.disable(&j.name)?;
+        }
+        let retired = tasks.get(&j.name)?;
+        check(!retired.enabled && !retired.running, "TASK")?;
     }
     clear(p);
     store(p)?;
@@ -242,7 +277,11 @@ fn enroll(
         tasks.register(&j.name, &xml(&bin, Some((&j.path, j.t)))?)?;
         j.verify(tasks, &bin)?;
         notify(Stage::Confirming);
-        session.confirm(text(p, "accountEmailSha256")?, &candidate.target)?;
+        let confirmed = session.confirm(text(p, "accountEmailSha256")?, &candidate.target)?;
+        check(
+            !barrier(&mut p.clone(), &confirmed, c.current()?)?,
+            "QUARANTINE",
+        )?;
         check(session.checked_pin()? == &p["approvedCli"], "CLI_CHANGED")?;
         check(available(j.t, c.current()?, now()), "TARGET")?;
         check(
@@ -278,7 +317,7 @@ fn update(p: &mut Value, enable: bool, notify: &dyn Fn(Stage)) -> R<()> {
     p["time"] = json!(c.state);
     p["blocked"] = Value::Null;
     if let Some(ref mut j) = current
-        && reconcile(p, &tasks, j, &rows, &pin, &c)?
+        && reconcile(p, &tasks, j, &rows, &pin, c.current()?)?
     {
         return Ok(());
     }
@@ -316,13 +355,87 @@ pub fn sync(enable: bool, notify: &dyn Fn(Stage)) -> R<()> {
 #[test]
 fn later_jobs() {
     let list=server::parse(&json!({"availableCount":1,"credits":[{"id":"fake-id","expiresAt":2000,"grantedAt":1,"status":"available","resetType":"codexRateLimits"}]})).unwrap();
-    for state in ["SUCCEEDED", "INDETERMINATE", "NO_ACTION", "MISSED"] {
+    for state in [
+        "SUCCEEDED",
+        "INDETERMINATE",
+        "NO_ACTION",
+        "MISSED",
+        "TARGET_MISSING",
+        "NO_CREDIT",
+    ] {
         let mut p = json!({"quarantine":[]});
         quarantine(&mut p, &list[0].target, state).unwrap();
         assert!(!p.to_string().contains("fake-id"));
         assert!(barrier(&mut p, &list, 2010).unwrap());
+        quarantine(&mut p, &list[0].target, REMOVED).unwrap();
         assert_eq!(barrier(&mut p, &[], 1999).unwrap(), state != "SUCCEEDED");
         assert!(!barrier(&mut p, &[], 2000).unwrap());
         assert!(barrier(&mut p, &list, 2010).is_err())
     }
+}
+#[test]
+fn only_proven_unsent_removals_can_advance() {
+    let mut j = Job {
+        path: std::env::temp_dir().join(uuid::Uuid::new_v4().to_string()),
+        name: "fake".into(),
+        data: json!({"state":"ARMED","armed":true,"execution":{"phase":"preDispatch","result":null,"failureCode":null,"terminalAt":null}}),
+        t: 2000,
+    };
+    assert!(removed_before_dispatch(&j, false, true, 1700));
+    assert!(!removed_before_dispatch(&j, true, true, 1700));
+    assert!(!removed_before_dispatch(&j, false, false, 1700));
+    assert!(!removed_before_dispatch(&j, false, true, 1985));
+    j.data = json!({"state":"FAILED","armed":false,"execution":{"phase":"preDispatch","result":"FAILED","failureCode":REMOVED}});
+    assert!(removed_before_dispatch(&j, false, false, 1700));
+    j.data["execution"]["phase"] = json!("postDispatch");
+    assert!(!removed_before_dispatch(&j, false, false, 1700));
+}
+
+#[test]
+fn removed_is_not_success_and_reappearance_blocks_even_a_later_expiry() {
+    let row = |id: &str, expiry| json!({"id":id,"expiresAt":expiry,"grantedAt":1,"status":"available","resetType":"codexRateLimits"});
+    let a = row("old", 2000);
+    let b = row("next", 4000);
+    let both = server::parse(&json!({"availableCount":2,"credits":[a,b]})).unwrap();
+    let next = server::parse(&json!({"availableCount":1,"credits":[b]})).unwrap();
+    let mut p = json!({"quarantine":[]});
+    quarantine(&mut p, &both[0].target, REMOVED).unwrap();
+    assert!(!barrier(&mut p, &next, 1500).unwrap());
+    assert_eq!(p["quarantine"][0]["reason"], REMOVED);
+    assert_eq!(barrier(&mut p, &both, 1500), Err("QUARANTINE"));
+    let changed =
+        server::parse(&json!({"availableCount":2,"credits":[b,row("old",5000)]})).unwrap();
+    assert_eq!(earliest(&changed).unwrap().unwrap().target, next[0].target);
+    assert_eq!(barrier(&mut p, &changed, 3000), Err("QUARANTINE"));
+}
+
+#[test]
+#[ignore = "Creates and removes an isolated Windows scheduler folder"]
+fn retire_before_selecting_successor() {
+    let temp = tempfile::tempdir().unwrap();
+    TEST_ROOT.with_borrow_mut(|r| *r = Some(temp.path().into()));
+    std::fs::create_dir(temp.path().join("state")).unwrap();
+    std::fs::create_dir(temp.path().join("manifests")).unwrap();
+    Tasks::isolated(|tasks| {
+        let at = now();
+        let mut p = json!({"quarantine":[],"approvedCli":{},"accountEmailSha256":"a".repeat(64)});
+        let row = |id: &str, seconds: i64| json!({"id":id,"expiresAt":at+seconds,"grantedAt":at-1,"status":"available","resetType":"codexRateLimits"});
+        let a = server::parse(&json!({"availableCount":1,"credits":[row("first",3600)]})).unwrap();
+        let b = server::parse(&json!({"availableCount":1,"credits":[row("second",7200)]})).unwrap();
+        let mut j = Job::new(&p, &a[0].target).unwrap();
+        j.data["state"] = json!("ARMED");
+        j.data["armed"] = json!(true);
+        j.save().unwrap();
+        j.bind(&mut p);
+        let action = xml(&exe().unwrap(), Some((&j.path, j.t))).unwrap();
+        tasks.register(&j.name, &action).unwrap();
+        assert!(!reconcile(&mut p, tasks, &mut j, &b, &json!({}), at).unwrap());
+        assert!(!tasks.get(&j.name).unwrap().enabled);
+        assert_eq!(read(&j.path).unwrap()["execution"]["failureCode"], REMOVED);
+        let mut persisted = read(&policy().unwrap()).unwrap();
+        assert!(persisted["currentJob"].is_null());
+        assert!(!barrier(&mut persisted, &b, at).unwrap());
+        assert_eq!(barrier(&mut persisted, &a, at), Err("QUARANTINE"));
+    });
+    TEST_ROOT.with_borrow_mut(|r| *r = None);
 }

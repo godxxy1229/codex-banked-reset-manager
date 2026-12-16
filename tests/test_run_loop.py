@@ -640,6 +640,27 @@ class RunLoopTests(unittest.TestCase):
         self.assertIsNone(execution["failureCode"])
         self.assertRegex(execution["terminalAt"], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
 
+    def test_removal_before_initial_post_is_distinct_from_removal_during_retry(self) -> None:
+        missing = rate_response(target_present=False)
+        for posted in (False, True):
+            with self.subTest(posted=posted):
+                self.write_manifest(armed=True, state="ARMED", schema_version=2)
+                fake = FakeTransport(
+                    consume_actions=[{"outcome": "nothingToReset"}] if posted else [],
+                    rate_responses=[rate_response()] * (2 if posted else 1) + [missing],
+                )
+                with self.assertRaises(GuardError):
+                    self.run_with(fake, FakeClock(EXPIRY - 300), live=True)
+                execution = self.read_manifest()["execution"]
+                self.assertEqual(len(fake.consume_params()), int(posted))
+                if posted:
+                    self.assertEqual(execution["phase"], "postDispatch")
+                    self.assertEqual(execution["result"], "INDETERMINATE")
+                    self.assertNotEqual(execution["failureCode"], "REMOVED_BEFORE_DISPATCH")
+                else:
+                    self.assertEqual(execution["phase"], "preDispatch")
+                    self.assertEqual(execution["failureCode"], "REMOVED_BEFORE_DISPATCH")
+
     def test_v2_pre_dispatch_failure_has_stable_failure_code(self) -> None:
         self.write_manifest(armed=True, state="ARMED", schema_version=2)
         fake = FakeTransport()

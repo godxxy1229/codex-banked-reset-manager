@@ -63,6 +63,40 @@ class ReadOnlyTransport:
         raise AssertionError(f"unexpected method: {method}")
 
 
+class RemovedTargetTests(unittest.TestCase):
+    def test_only_validated_absence_before_first_post_releases_barrier(self) -> None:
+        manifest = {
+            "account": {"emailSha256": guard._account_identity(account_response()).email_sha256},
+            "target": guard.make_target_pin(guard.select_unique_earliest_credit(rate_response())),
+        }
+        empty = {"rateLimitResetCredits": {"availableCount": 0, "credits": []}}
+        with self.assertRaises(guard.SafetyCheckError) as raised:
+            guard._validate_live_context(manifest, account_response(), empty)
+        self.assertEqual(guard._guard_failure_code(raised.exception, post_dispatch=False),
+                         "REMOVED_BEFORE_DISPATCH")
+        self.assertEqual(guard._guard_failure_code(raised.exception, post_dispatch=True),
+                         guard.FAILURE_POST_DISPATCH_INVENTORY)
+        missing_field = rate_response()
+        row = missing_field["rateLimitResetCredits"]["credits"][0]
+        row["id"] = "other"
+        del row["expiresAt"]
+        for response in (missing_field, {"rateLimitResetCredits": {"availableCount": 1, "credits": []}}):
+            with self.assertRaises(guard.SafetyCheckError) as raised:
+                guard._validate_live_context(manifest, account_response(), response)
+            self.assertEqual(raised.exception.check, "inventory")
+
+    def test_reappearing_hash_blocks_enrollment_and_live_even_without_expiry(self) -> None:
+        manifest = {"schemaVersion": 2, "jobId": "f" * 32}
+        policy = {"quarantine": [{"creditIdSha256": guard.sha256_text(RAW_CREDIT_ID)}]}
+        rates = rate_response()
+        rates["rateLimitResetCredits"]["credits"][0]["expiresAt"] = None
+        with mock.patch.object(guard, "_load_json", return_value=policy):
+            for committed in (False, True):
+                with self.assertRaisesRegex(guard.SafetyCheckError, "quarantine"):
+                    guard._check_manager_binding(Path("managed-fake.json"), manifest,
+                                                 committed=committed, rates=rates)
+
+
 class DispatchLockTests(unittest.TestCase):
     def test_all_manifests_under_one_root_share_the_dispatch_lock(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

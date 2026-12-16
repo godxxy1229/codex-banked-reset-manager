@@ -36,7 +36,7 @@ from typing import Any, Callable, Iterable, Mapping, Sequence
 
 
 UTC = timezone.utc
-APP_VERSION = "2.3.0"
+APP_VERSION = "2.4.0"
 LEGACY_MANIFEST_SCHEMA_VERSION = 1
 MANIFEST_SCHEMA_VERSION = 2
 WINDOWS_MANIFEST_VERSION = 3
@@ -164,6 +164,10 @@ def _validate_app_server_platform(initialized: Mapping[str, Any]) -> None:
 
 class GuardError(Exception):
     """A deterministic fail-closed guard error."""
+
+
+class MissingPinnedCredit(GuardError):
+    """The exact ID is absent from a complete, validated inventory."""
 
 
 class ProtocolError(GuardError):
@@ -320,6 +324,8 @@ def _credit_records(full_response: Mapping[str, Any]) -> list[CreditRecord]:
         if not isinstance(row, Mapping):
             raise GuardError("usage limit reset detail must be an object")
         _expect_exact_keys(dict(row), allowed_keys, "usage limit reset detail")
+        if "expiresAt" not in row:
+            raise GuardError("usage limit reset expiration is missing")
         raw_id = row.get("id")
         granted_at = row.get("grantedAt")
         expires_at = row.get("expiresAt")
@@ -417,6 +423,8 @@ def resolve_pinned_credit(full_rate_limits_response: Mapping[str, Any], pin: Map
     _validate_target_pin(pin)
     records = _credit_records(full_rate_limits_response)
     matches = [record for record in records if record.id_sha256 == pin["creditIdSha256"]]
+    if not matches:
+        raise MissingPinnedCredit("the pinned usage limit reset is missing")
     if len(matches) != 1:
         raise GuardError("the pinned usage limit reset is missing or ambiguous")
     target = matches[0]
@@ -1198,7 +1206,6 @@ def _find_native_codex(explicit: str | None = None) -> Path:
         if not path.is_file():
             raise GuardError(f"Codex executable not found: {path}")
         if _is_linux():
-            _linux_native_package_root(path, require_global=True)
             discovered = _discover_global_linux_native_codex()
             if path != discovered:
                 raise GuardError("explicit Codex path is not the unique global npm native binary")
@@ -1248,7 +1255,11 @@ def _discover_global_linux_native_codex() -> Path:
         if matches:
             raise GuardError("multiple npm Codex Linux native executables were found")
         raise GuardError("npm Codex Linux native executable was not found")
-    _linux_native_package_root(matches[0], require_global=True)
+    # Compare to the root already discovered for this observation. The
+    # independent post-RPC observation resolves the global root again.
+    root, _ = _linux_native_package_root(matches[0], require_global=False)
+    if root != package_root.resolve():
+        raise GuardError("Codex executable is not in the global npm package")
     return matches[0]
 
 
@@ -1755,7 +1766,8 @@ def _isolated_npm_env(directory: Path, npm: Path) -> dict[str, str]:
 def observe_cli_pin(codex_path: str | None = None) -> dict[str, str]:
     """Return a cheap local npm/binary pin without network or app-server I/O."""
     exe = _find_native_codex(codex_path)
-    package_version = _npm_package_version_for_native(exe)
+    package_version = (_linux_local_package_version(exe, require_global=False)
+                       if _is_linux() else _npm_package_version_for_native(exe))
     version = _codex_version(exe)
     _stable_codex_version(version)
     if version != f"codex-cli {package_version}":
@@ -1890,10 +1902,15 @@ def validate_linux_cli_trust(codex_path: Path) -> dict[str, str]:
 def _trusted_linux_binary_info(
     exe: Path, trusted_binary: Mapping[str, Any]
 ) -> BinaryInfo:
+    return _validated_linux_observation(observe_cli_pin(str(exe)), trusted_binary)
+
+
+def _validated_linux_observation(
+    observed: Mapping[str, str], trusted_binary: Mapping[str, Any]
+) -> BinaryInfo:
     required = {"codexExe", "codexVersion", "codexSha256", "signerSubject"}
     if not required.issubset(trusted_binary):
         raise GuardError("cached Codex approval is incomplete")
-    observed = observe_cli_pin(str(exe))
     expected = {
         "path": str(Path(str(trusted_binary["codexExe"])).expanduser().resolve()),
         "version": str(trusted_binary["codexVersion"]),
@@ -2241,6 +2258,7 @@ def validate_cli_compatibility(
     expected_account_email_sha256: str | None = None,
     *,
     trusted_binary: Mapping[str, Any] | None = None,
+    approved_linux_cli: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Perform a complete read-only CLI/account compatibility check.
 
@@ -2248,12 +2266,24 @@ def validate_cli_compatibility(
     discovery also requires exactly one native executable in the global npm
     installation.
     """
-    exe = _find_native_codex(codex_path)
     home = (codex_home or _default_codex_home()).expanduser().resolve()
-    package_version_before = _npm_package_version_for_native(exe)
-    if _is_linux() and trusted_binary is not None:
-        before = _trusted_linux_binary_info(exe, trusted_binary)
+    if _is_linux() and (approved_linux_cli is not None or trusted_binary is not None):
+        observed = observe_cli_pin(codex_path)
+        exe = Path(observed["path"])
+        package_version_before = observed["packageVersion"]
+        if trusted_binary is not None:
+            # An explicit pin is mandatory, not a cache hint.
+            before = _validated_linux_observation(observed, trusted_binary)
+        elif (approved_linux_cli is not None
+              and exe == Path(approved_linux_cli["codexExe"]).expanduser().resolve()
+              and observed["version"] == approved_linux_cli["codexVersion"]
+              and observed["sha256"] == approved_linux_cli["codexSha256"]):
+            before = _validated_linux_observation(observed, approved_linux_cli)
+        else:
+            before = _binary_info(exe)  # Changed pin: full provenance audit.
     else:
+        exe = _find_native_codex(codex_path)
+        package_version_before = _npm_package_version_for_native(exe)
         before = _binary_info(exe)
     _stable_codex_version(before.version)
     if before.version != f"codex-cli {package_version_before}":
@@ -2270,6 +2300,7 @@ def validate_cli_compatibility(
         rows = _safe_compatibility_rows(rates)
     if _is_linux():
         after_observed = observe_cli_pin(str(exe))
+        package_version_after = after_observed["packageVersion"]
         after = BinaryInfo(
             path=after_observed["path"],
             version=after_observed["version"],
@@ -2278,7 +2309,7 @@ def validate_cli_compatibility(
         )
     else:
         after = _binary_info(exe)
-    package_version_after = _npm_package_version_for_native(exe)
+        package_version_after = _npm_package_version_for_native(exe)
     _stable_codex_version(after.version)
     if package_version_after != package_version_before:
         raise GuardError("Codex npm package version changed during validation")
@@ -2926,6 +2957,8 @@ def _validate_live_context(
         raise SafetyCheckError("account", str(error)) from error
     try:
         return resolve_pinned_credit(rate_response, manifest["target"])
+    except MissingPinnedCredit as error:
+        raise SafetyCheckError("removed", str(error)) from error
     except GuardError as error:
         raise SafetyCheckError("inventory", str(error)) from error
 
@@ -2941,6 +2974,8 @@ def _guard_failure_code(error: GuardError, *, post_dispatch: bool) -> str:
             ("account", True): FAILURE_POST_DISPATCH_ACCOUNT,
             ("inventory", False): FAILURE_PRE_DISPATCH_INVENTORY,
             ("inventory", True): FAILURE_POST_DISPATCH_INVENTORY,
+            ("removed", False): "REMOVED_BEFORE_DISPATCH",
+            ("removed", True): FAILURE_POST_DISPATCH_INVENTORY,
         }
         return codes.get(
             (error.check, post_dispatch),
@@ -2969,12 +3004,25 @@ def _guard_failure_code(error: GuardError, *, post_dispatch: bool) -> str:
     )
 
 
-def _check_manager_binding(path: Path, manifest: Mapping[str, Any], *, committed: bool) -> None:
+def _check_manager_binding(
+    path: Path, manifest: Mapping[str, Any], *, committed: bool,
+    rates: Mapping[str, Any] | None = None,
+) -> None:
     """A child cannot authorize its own live dispatch, even if its parent dies."""
     if not path.name.startswith("managed-") and manifest["schemaVersion"] != 3:
         return
     state = path.parent.parent / "state"
     policy = _load_json(state / "policy.json")
+    if rates is not None:
+        entries = policy.get("quarantine", [])
+        if not isinstance(entries, list):
+            raise GuardError("invalid manager quarantine")
+        ids = {row.id_sha256 for row in _credit_records(rates)}
+        for entry in entries:
+            if (not isinstance(entry, Mapping)
+                    or not re.fullmatch(r"[0-9a-f]{64}", str(entry.get("creditIdSha256")))
+                    or entry["creditIdSha256"] in ids):
+                raise SafetyCheckError("inventory", "manager quarantine conflict")
     job_id = manifest["jobId"]
     if (path.name != f"managed-{uuid.UUID(job_id).hex}.json"
             or policy.get("enabled") is not True
@@ -3135,6 +3183,7 @@ def _run_guard_impl(
             transport.start()
             account = _read_account(transport)
             rate_limits = _read_rate_limits(transport)
+            _check_manager_binding(manifest_path, manifest, committed=True, rates=rate_limits)
             raw_credit_id = _validate_live_context(manifest, account, rate_limits)
             if not live:
                 _log_event(
@@ -3166,6 +3215,7 @@ def _run_guard_impl(
 
                 account = _read_account(transport)
                 rate_limits = _read_rate_limits(transport)
+                _check_manager_binding(manifest_path, manifest, committed=True, rates=rate_limits)
                 raw_credit_id = _validate_live_context(manifest, account, rate_limits)
                 verify_live_clock()
                 if now_func() < process_at:
@@ -3253,6 +3303,7 @@ def _run_guard_impl(
                                 raise SafetyCheckError("account", str(error)) from error
                             replay_rates = _read_rate_limits(transport)
                             try:
+                                _check_manager_binding(manifest_path, manifest, committed=True, rates=replay_rates)
                                 _validate_replay_inventory(
                                     replay_rates, manifest["target"], raw_credit_id
                                 )
@@ -3567,7 +3618,7 @@ def _enroll_unlocked(
     }
     _validate_manifest(manifest)
     if managed_id:
-        _check_manager_binding(manifest_path, manifest, committed=False)
+        _check_manager_binding(manifest_path, manifest, committed=False, rates=rates)
     _atomic_write_json(manifest_path, manifest)
     _log_event(
         manifest_path,
@@ -3653,7 +3704,7 @@ def _arm_unlocked(manifest_path: Path, task_name: str) -> dict[str, Any]:
         account = _read_account(transport)
         rates = _read_rate_limits(transport)
         _validate_live_context(manifest, account, rates)
-    _check_manager_binding(manifest_path, manifest, committed=False)
+    _check_manager_binding(manifest_path, manifest, committed=False, rates=rates)
     manifest["task"]["name"] = task_name
     _update_manifest_state(manifest_path, manifest, "ARMED", armed=True)
     _log_event(manifest_path, manifest, "armed", taskName=task_name)

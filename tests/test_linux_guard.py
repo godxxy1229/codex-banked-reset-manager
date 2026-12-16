@@ -253,6 +253,16 @@ class LinuxNativeDiscoveryTests(unittest.TestCase):
             self.assertEqual(found, native.resolve())
             self.assertEqual(guard._npm_package_version_for_native(found), VERSION)
 
+    def test_each_observation_discovers_the_global_root_once(self) -> None:
+        exe = self.native()
+        patches = self.linux_patches()
+        with (patches[0], patches[1], patches[2] as root, patches[3], patches[4],
+              mock.patch.object(guard, "_codex_version", return_value=f"codex-cli {VERSION}") as version,
+              mock.patch.object(guard, "_sha256_file", return_value="a" * 64) as digest):
+            before = guard.observe_cli_pin()
+            self.assertEqual(before, guard.observe_cli_pin(str(exe)))
+            self.assertEqual((root.call_count, version.call_count, digest.call_count), (2, 2, 2))
+
     def test_rejects_wrong_vendor_target_and_multiple_native_binaries(self) -> None:
         self.native(target="x86_64-unknown-linux-gnu")
         patches = self.linux_patches()
@@ -442,18 +452,35 @@ class NpmProvenanceTests(unittest.TestCase):
             mock.patch.object(
                 guard, "_npm_package_version_for_native", return_value=VERSION
             ),
-            mock.patch.object(guard, "observe_cli_pin", return_value=observed),
+            mock.patch.object(guard, "observe_cli_pin", return_value=observed) as local,
             mock.patch.object(guard, "_validate_cli_schema", schema),
             mock.patch.object(guard, "AppServerTransport", return_value=ReadOnlyTransport()),
             mock.patch.object(guard, "validate_linux_cli_trust", full_audit),
         ):
-            result = guard.validate_cli_compatibility(
-                trusted_binary=approved,
-                codex_home=Path("/codex-home"),
-            )
+            result = guard.validate_cli_compatibility(approved_linux_cli=approved)
+            self.assertEqual(local.call_count, 2)
+            schema.assert_called_once()
+            local.side_effect = [observed, dict(observed, sha256="b" * 64)]
+            with self.assertRaises(guard.GuardError):
+                guard.validate_cli_compatibility(approved_linux_cli=approved)
         self.assertTrue(result["compatible"])
-        schema.assert_called_once()
         full_audit.assert_not_called()
+
+    def test_approval_hint_change_requires_provenance_but_strict_pin_never_falls_back(self) -> None:
+        observed = {"path": str(Path("/global/codex").resolve()), "sha256": "a" * 64,
+                    "version": f"codex-cli {VERSION}", "packageVersion": VERSION}
+        approved = {"codexExe": observed["path"], "codexSha256": "b" * 64,
+                    "codexVersion": observed["version"], "signerSubject": "old"}
+        with (mock.patch.object(guard, "_is_linux", return_value=True),
+              mock.patch.object(guard, "observe_cli_pin", return_value=observed),
+              mock.patch.object(guard, "validate_linux_cli_trust",
+                                side_effect=guard.GuardError("audit required")) as audit):
+            with self.assertRaises(guard.GuardError):
+                guard.validate_cli_compatibility(trusted_binary=approved)
+            audit.assert_not_called()
+            with self.assertRaisesRegex(guard.GuardError, "audit required"):
+                guard.validate_cli_compatibility(approved_linux_cli=approved)
+            audit.assert_called_once()
 
 
 class LinuxTimeTests(unittest.TestCase):

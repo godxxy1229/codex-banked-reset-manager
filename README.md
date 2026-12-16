@@ -33,10 +33,12 @@ sh setup-linux.sh
 ~/.local/bin/codex-reset-manager status --json
 ```
 
-To stop, run `~/.local/bin/codex-reset-manager pause`.
+To stop, run `~/.local/bin/codex-reset-manager pause`. If an update conflicts with an active reservation, wait for it to finish or pause before setup and enable again afterward.
 
 </details>
 
-**Enable automation on only one computer per Codex account.** Stay signed in and online around the scheduled time. The manager checks for new resets every 30 minutes.
+**Enable automation on only one computer per Codex account.** Stay signed in and online around the scheduled time.
 
-[release]: https://github.com/godxxy1229/codex-usage-limit-auto-reset/releases/tag/v3.0.0-beta.2
+If you use a scheduled reset yourself, the next check (every 30 minutes or **Refresh schedule**) schedules the next eligible reset once the old one disappears.
+
+[release]: https://github.com/godxxy1229/codex-usage-limit-auto-reset/releases/tag/v3.0.0-beta.3

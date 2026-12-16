@@ -17,6 +17,7 @@ from typing import Any, Mapping
 from codex_reset_manager import (
     Controller,
     Job,
+    LinuxServices,
     ManagerError,
     ScheduledTask,
     _assert_npm_package_matches_binary,
@@ -210,16 +211,20 @@ class FakeServices:
         pending = json.loads((self.root / "state" / "enrollment.json").read_text(encoding="utf-8"))
         chosen = min((item for item in self.rows if item["expiresAt"] is not None), key=lambda item: item["expiresAt"])
         job_id = pending["jobId"]
+        linux = isinstance(self, LinuxServices)
         path = write_manifest(
             self.root,
             chosen,
-            schema=3,
+            schema=2 if linux else 3,
             job_id=job_id,
             suffix=f"managed-{uuid.UUID(job_id).hex}",
         )
         manifest = json.loads(path.read_text(encoding="utf-8"))
         suffix = f"{pending['target']['creditIdSha256'][:12]}-{uuid.UUID(job_id).hex[:8]}"
-        manifest["task"]["name"] = rf"\CodexResetCredit\Consume-{suffix}"
+        manifest["task"]["name"] = (
+            f"codex-reset-consume-{suffix}.timer" if linux
+            else rf"\CodexResetCredit\Consume-{suffix}"
+        )
         manifest["runtime"].update({key: value for key, value in policy["approvedCli"].items() if key != "approvedAtUtc"})
         path.write_text(json.dumps(manifest), encoding="utf-8")
         return {"manifestPath": str(path), "taskName": manifest["task"]["name"], "jobId": manifest["jobId"]}
@@ -486,7 +491,77 @@ class ManagerControllerTests(unittest.TestCase):
         self.assertEqual(len(self.services.disarmed), 1)
         self.assertTrue(_read_job(path).terminal)
 
-    def test_missing_active_target_waits_until_expiry_before_later_child(self) -> None:
+    def test_removed_before_dispatch_rebooks_once_in_same_sync(self) -> None:
+        self.controller.enable()
+        first = Path(self.policy()["currentJob"]["manifestPath"])
+        self.services.rows = [self.second]
+        self.assertEqual(self.controller.sync()["reservationStatus"], "scheduled")
+        policy = self.policy()
+        self.assertEqual(_read_job(first).state, "DISARMED")
+        self.assertEqual(_read_job(Path(policy["currentJob"]["manifestPath"])).credit_sha256,
+                         self.second["creditIdSha256"])
+        self.assertEqual(policy["lastResult"]["state"], "DISARMED")
+        entry, = policy["quarantine"]
+        self.assertEqual(entry["reason"], "REMOVED_BEFORE_DISPATCH")
+        self.assertTrue(entry["absentObservedAtUtc"])
+        self.assertNotIn("first-secret-id", json.dumps(policy))
+        self.controller.sync()
+        self.assertEqual(self.services.created, 2)
+        self.services.rows.append(self.first)
+        self.assertEqual(self.controller.sync()["blockedCode"], "QUARANTINED_CREDIT_REAPPEARED")
+        self.assertEqual(self.services.created, 2)
+
+    def test_linux_rebooks_v2_timer_and_reuses_only_matching_verified_pin(self) -> None:
+        class LinuxFake(FakeServices, LinuxServices):
+            supports_approved_cli_cache = False
+
+            def verify_retired(self, job: Job) -> None:
+                if not _read_job(job.path).terminal:
+                    raise AssertionError("old timer was not retired")
+                self.retired = job.task_name
+
+            def binary_pin_available(self, job: Job) -> bool:
+                raise AssertionError("duplicate pin observation")
+
+        services = LinuxFake(self.root, [self.first, self.second])
+        controller = Controller(self.root, services=services, now=lambda: self.clock[0])
+        self.assertEqual(controller.enable()["reservationStatus"], "scheduled")
+        first = _read_job(Path(self.policy()["currentJob"]["manifestPath"]))
+        services.rows = [self.second]
+        self.assertEqual(controller.sync()["reservationStatus"], "scheduled")
+        second = _read_job(Path(self.policy()["currentJob"]["manifestPath"]))
+        self.assertEqual(services.retired, first.task_name)
+        self.assertEqual(second.credit_sha256, self.second["creditIdSha256"])
+        self.assertTrue(second.task_name.endswith(".timer"))
+        self.assertEqual(controller.sync()["reservationStatus"], "scheduled")
+        self.assertEqual(services.created, 2)
+
+    def test_guard_observed_absence_survives_restart_and_empty_list(self) -> None:
+        self.controller.enable()
+        first = Path(self.policy()["currentJob"]["manifestPath"])
+        set_terminal(first, "FAILED", failure_code="REMOVED_BEFORE_DISPATCH")
+        self.services.rows = []
+        self.assertEqual(self.controller.sync()["reservationStatus"], "none")
+        self.services.rows = [self.second]
+        self.assertEqual(self.controller.sync()["reservationStatus"], "scheduled")
+        self.assertEqual(self.services.created, 2)
+
+    def test_removed_job_must_actually_be_disabled_before_creating_successor(self) -> None:
+        first = write_manifest(self.root, self.first, schema=2)
+        self.services.rows = [self.second]
+        self.services.task_inventory_override = [ScheduledTask(_read_job(first).task_name, True)]
+        self.assertEqual(self.controller.enable()["blockedCode"], "TASK_INVENTORY_MISMATCH")
+        self.assertEqual(self.services.created, 0)
+
+    def test_cancelled_job_does_not_relax_absence_barrier(self) -> None:
+        first = write_manifest(self.root, self.first, schema=2)
+        first.with_suffix(".json.cancel").touch()
+        self.services.rows = [self.second]
+        self.assertEqual(self.controller.enable()["reservationStatus"], "waiting")
+        self.assertEqual(self.policy()["quarantine"][0]["reason"], "TARGET_MISSING")
+        self.assertEqual(self.services.created, 0)
+
+    def test_missing_legacy_target_waits_until_expiry_before_later_child(self) -> None:
         path = write_manifest(self.root, self.first, suffix="missing-target")
         self.services.rows = [self.second]
 

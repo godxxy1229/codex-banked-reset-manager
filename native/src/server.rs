@@ -121,12 +121,13 @@ impl Server {
 
     // A session lasts one controller operation. Never reuse the first
     // account or limits response when deciding whether to arm a new job.
-    pub fn confirm(&mut self, account: &str, target: &Value) -> R<()> {
+    pub fn confirm(&mut self, account: &str, target: &Value) -> R<Vec<Credit>> {
         let (_, rows) = self.list(Some(account))?;
         check(
             earliest(&rows)?.is_some_and(|v| v.target == *target),
             "TARGET",
-        )
+        )?;
+        Ok(rows)
     }
     fn start(cmd: &mut Command, home: &Path) -> R<Self> {
         let mut child = cmd
@@ -305,16 +306,19 @@ mod tests {
         let start = session.id;
         session.confirm(&account, target).unwrap();
         assert_eq!(session.id, start + 2);
-        assert_eq!(session.confirm("different", target), Err("ACCOUNT"));
+        assert_eq!(session.confirm("different", target).err(), Some("ACCOUNT"));
         assert_eq!(session.id, start + 3);
         let replies = r#"[{"rateLimitResetCredits":{"availableCount":1,"credits":[{"id":"fake","status":"available","resetType":"codexRateLimits","grantedAt":1,"expiresAt":99}]}},{"rateLimitResetCredits":{"availableCount":0,"credits":[]}}]"#;
         let mut session = fake(&[("FAKE_RATE_LIMITS_RESPONSES", replies)]);
         let (account, rows) = session.list(None).unwrap();
-        assert_eq!(session.confirm(&account, &rows[0].target), Err("TARGET"));
+        assert_eq!(
+            session.confirm(&account, &rows[0].target).err(),
+            Some("TARGET")
+        );
         let mut session = fake(&[]);
         drop(session.child.stdin.take());
         session.child.wait().unwrap();
-        assert_eq!(session.confirm(&account, target), Err("LOST"));
+        assert_eq!(session.confirm(&account, target).err(), Some("LOST"));
     }
     #[test]
     fn lists() {

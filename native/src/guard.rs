@@ -1,7 +1,7 @@
 use crate::{
     clock::Clock,
     common::*,
-    controller::barrier,
+    controller::{REMOVED, barrier},
     model::*,
     server::{self, Outcome, earliest},
     tasks::{SYNC, Tasks},
@@ -86,11 +86,13 @@ fn dispatch(j: &mut Job, tasks: &Tasks, live: bool) -> R<()> {
             !barrier(&mut policy.clone(), &final_rows, clock.current()?)?,
             "QUARANTINE",
         )?;
-        if retries == 0
-            || final_rows
-                .iter()
-                .any(|v| v.target["creditIdSha256"] == target["creditIdSha256"])
-        {
+        let present = final_rows
+            .iter()
+            .any(|v| v.target["creditIdSha256"] == target["creditIdSha256"]);
+        if !sent && !present {
+            return Err(REMOVED);
+        }
+        if retries == 0 || present {
             check(
                 earliest(&final_rows)?.is_some_and(|v| v.target == target),
                 "TARGET",

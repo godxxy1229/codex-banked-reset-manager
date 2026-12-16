@@ -18,6 +18,28 @@ UTC = timezone.utc
 
 
 class LinuxInstallerUnitTests(unittest.TestCase):
+    def test_update_cannot_strand_a_timer_pinned_to_an_older_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            timer = "codex-reset-consume-aaaaaaaaaaaa-bbbbbbbb.timer"
+            service = root / timer.replace(".timer", ".service")
+            manifest = root / "job.json"
+            manifest.write_text(json.dumps({"state": "ARMED", "task": {"name": timer}}))
+            (root / timer).write_text("timer")
+            layout = types.SimpleNamespace(root=root, manifests=root, unit_dir=root)
+            runtime = types.SimpleNamespace(python=root / "python", guard=root / "new.py")
+            old = types.SimpleNamespace(python=runtime.python, guard=root / "old.py")
+            with (mock.patch.object(installer, "_unit_scalar_path", return_value="/test"),
+                  mock.patch.object(installer, "_unit_state", return_value=installer.UnitState(True, True))):
+                service.write_bytes(installer._consume_service(old, layout, manifest.resolve()))
+                before = service.read_bytes()
+                with self.assertRaisesRegex(installer.InstallError, "pause automatic use"):
+                    installer._active_manifest_snapshot(layout, runtime)
+                self.assertEqual(service.read_bytes(), before)
+                files, states = installer._active_manifest_snapshot(layout, old)
+                self.assertEqual(len(files), 3)
+                self.assertTrue(states[timer].active)
+
     def test_unit_directory_is_stable_and_ignores_xdg_config_home(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             home = Path(temporary) / "home"
