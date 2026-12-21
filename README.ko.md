@@ -4,7 +4,7 @@ Codex에 저장된 [사용 한도 초기화 항목(banked reset)](https://help.o
 
 **Usage limit resets**에서 가장 먼저 만료되는 항목을 예약합니다. 새로 구매하지 않습니다.
 
-[Windows x64 다운로드 · v3.0.0-beta.4][release] · [English](README.md)
+[Windows x64 다운로드 · v3.0.0-beta.5][release] · [English](README.md)
 
 ![10시 만료 항목을 9시 55분에 사용하도록 예약한 Windows 관리창 예시](docs/images/manager-native-ko.png)
 
@@ -18,8 +18,10 @@ Codex에 저장된 [사용 한도 초기화 항목(banked reset)](https://help.o
 - **자동 사용 일시정지**는 예약만 취소합니다. 초기화 항목은 계정에 남습니다.
 - **X**를 누르면 창이 트레이로 숨겨집니다. 관리창을 종료해도 예약 작업은 계속되며, 시작 메뉴에서 다시 열 수 있습니다.
 
+**베타 5부터 알림을 줄였습니다.** 예약, 30분 주기 동기화, 일시적인 시간·통신 오류, 정상 복구, 사용 성공 시에는 알림이 뜨지 않습니다. 창을 숨기거나 최소화한 동안 처리 실패, 결과 불명, 자동 사용을 막는 문제만 소리 없이 알립니다. 같은 차단 오류는 관리창이 실행 중인 동안 24시간에 한 번만 알립니다. 현재 상태는 **상세 정보**에서 확인하세요.
+
 <details>
-<summary>Windows 베타 4 · 일시정지, 상세 정보 및 로그 보기</summary>
+<summary>Windows 베타 5 · 일시정지, 상세 정보 및 로그 보기</summary>
 
 Windows 기본 제목 표시줄과 무채색 초기화 시계 아이콘을 사용합니다. 일시정지 상태에서 **자동 사용 시작**을 누르면 예약할 항목을 확인합니다.
 
@@ -33,22 +35,26 @@ Windows 기본 제목 표시줄과 무채색 초기화 시계 아이콘을 사�
 
 </details>
 
-업데이트할 때는 트레이에서 **관리창 종료**를 누른 뒤 새 EXE를 실행하세요. [업데이트 및 복구 안내](native/README.md#한국어-복구-안내)
+**Windows 업데이트** — 트레이에서 **관리창 종료**를 누른 뒤 새 EXE를 실행하고 **업데이트**를 선택하세요. 기존 예약을 유지하려면 자동 사용을 켜 둔 상태로 진행하고, 업데이트 후 사용 예정 시각을 확인하세요. [업데이트 및 복구 안내](native/README.md#한국어-복구-안내)
 
 <details>
 <summary>Linux (systemd, 명령줄)</summary>
 
 시스템 시간 동기화와 systemd 사용자 세션이 필요합니다. 가상 환경이 아닌 CPython 3.11 이상을 사용하고, npm으로 전역 설치한 Codex CLI 0.144.1 이상에 로그인하세요. WSL과 사용자 lingering은 지원하지 않습니다.
 
-프로젝트 폴더에서 `sudo` 없이 실행합니다.
+[베타 5 소스 압축 파일][source]을 받아 압축을 풉니다. 처음 설치할 때는 프로젝트 폴더에서 `sudo` 없이 다음 명령을 실행하세요.
 
 ```sh
 sh setup-linux.sh
 ~/.local/bin/codex-reset-manager enable
-~/.local/bin/codex-reset-manager status --json
+~/.local/bin/codex-reset-manager status
 ```
 
-중지하려면 `~/.local/bin/codex-reset-manager pause`를 실행하세요. 기존 예약 때문에 업데이트가 중단되면 예약이 끝날 때까지 기다리거나, 일시정지 후 설치하고 다시 `enable`을 실행하세요.
+`status`에서 예약 상태와 시각, 최근 처리 결과를 확인하세요. 점검이 필요하면 `doctor`를 실행하세요. 스크립트에서는 `status --json`을 그대로 사용할 수 있습니다. 정기 동기화가 정상적으로 끝나면 상태 문구를 저널에 반복 출력하지 않습니다. 오류는 계속 표시됩니다.
+
+**베타 5 로그 보관 기준** — 관리 앱과 개별 예약의 JSONL 로그를 합쳐 최근 90일, 최대 2MB(2,000,000바이트)까지 보관합니다. 기록을 추가할 때와 정기 동기화 때 오래된 항목부터 정리합니다. 예약 파일과 systemd 저널은 이 한도에 포함되지 않습니다. 더 오래 보관할 기록은 업데이트 전에 로그 폴더 밖으로 복사하세요.
+
+업데이트하려면 새 소스 폴더에서 `sh setup-linux.sh`를 실행하세요. 기존 예약 때문에 업데이트가 중단되면 예약이 끝난 뒤 다시 실행하세요. 자동 사용을 중지하고 현재 예약을 취소하려면 `~/.local/bin/codex-reset-manager pause`를 실행하세요.
 
 </details>
 
@@ -56,6 +62,7 @@ sh setup-linux.sh
 
 예약한 항목을 미리 직접 사용하면 30분마다 또는 **예약 새로고침**을 누를 때 목록에서 사라진 것을 확인하고 다음 사용 가능한 항목을 예약합니다.
 
-[release]: https://github.com/godxxy1229/codex-banked-reset-manager/releases/tag/v3.0.0-beta.4
-[exe]: https://github.com/godxxy1229/codex-banked-reset-manager/releases/download/v3.0.0-beta.4/CodexResetManager-x64.exe
-[checksums]: https://github.com/godxxy1229/codex-banked-reset-manager/releases/download/v3.0.0-beta.4/SHA256SUMS.txt
+[release]: https://github.com/godxxy1229/codex-banked-reset-manager/releases/tag/v3.0.0-beta.5
+[source]: https://github.com/godxxy1229/codex-banked-reset-manager/archive/refs/tags/v3.0.0-beta.5.tar.gz
+[exe]: https://github.com/godxxy1229/codex-banked-reset-manager/releases/download/v3.0.0-beta.5/CodexResetManager-x64.exe
+[checksums]: https://github.com/godxxy1229/codex-banked-reset-manager/releases/download/v3.0.0-beta.5/SHA256SUMS.txt

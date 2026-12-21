@@ -92,13 +92,6 @@ pub fn tr(l: usize, k: &str) -> &'static str {
             "在详情中查看错误代码。",
             "在詳細資料中查看錯誤代碼。",
         ],
-        "trayNotice" => [
-            "Hidden in the tray. Automatic use stays on.",
-            "트레이로 숨겼습니다. 자동 사용은 계속됩니다.",
-            "トレイに格納しました。自動使用は継続します。",
-            "已隐藏到托盘，自动使用仍开启。",
-            "已隱藏至系統匣，自動使用仍開啟。",
-        ],
         "BLOCKED" => [
             "Check the schedule in Details",
             "상세 정보에서 예약 상태 확인",

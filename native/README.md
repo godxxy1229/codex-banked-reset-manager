@@ -1,4 +1,4 @@
-# Windows native manager · v3.0.0-beta.4
+# Windows native manager · v3.0.0-beta.5
 
 The same x64 executable is the installer, manager, tray and scheduled guard.
 The window is optional. There is no UI startup task, permanent Codex process,
@@ -84,6 +84,11 @@ Do not share local state files or backups.
 
 ## Upgrade and recovery
 
+- In beta 5, the tray stays quiet during scheduling, routine
+  sync, recovery and successful use. While hidden or minimized, the manager
+  requests silent alerts for failed or unconfirmed use and blocking errors
+  that require attention. Each blocking error code can alert once per 24 hours
+  per running manager. Open **Details** for status, including transient errors.
 - Exit the old UI from the tray before updating. Close does not exit it.
   A Python managed v3 reservation is adopted only after checking its binding,
   clock, pinned CLI, trigger margin and complete account inventory. Older or
@@ -110,6 +115,11 @@ Do not share local state files or backups.
   is never retried by a new process.
 
 ## 한국어 복구 안내
+
+베타 5에서는 예약, 일반 동기화, 복구, 사용 성공 시 알림이 뜨지 않습니다.
+창을 숨기거나 최소화한 동안 처리 실패, 결과 불명, 조치가 필요한 오류만 소리 없이 알립니다.
+같은 차단 오류는 앱이 실행 중인 동안 24시간에 한 번만 알립니다. 일시적인 오류를 포함한
+상태는 **상세 정보**에서 확인하세요.
 
 기존 트레이 앱의 **관리창 종료**를 선택한 뒤 새 EXE를 실행하세요. 설치 중 중단되어
 `state\migration.json`이 남았다면 관리창을 모두 종료하고 다운로드 폴더에서

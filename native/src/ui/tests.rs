@@ -508,16 +508,62 @@ fn provisional_result_does_not_announce_failure() {
     };
     assert_eq!(pending.effective(), "pending");
     assert!(pending.notice(&previous).is_none());
-    for result in ["SUCCEEDED", "INDETERMINATE", "NO_ACTION"] {
+    for result in [
+        "SUCCEEDED",
+        "INDETERMINATE",
+        "FAILED",
+        "NO_ACTION",
+        "DISARMED",
+    ] {
         let resolved = View {
             data: json!({"enabled":true,"lastResult":result}),
             ..View::default()
         };
-        assert_eq!(
-            resolved.notice(&pending).as_deref(),
-            Some(resolved.t(result))
-        );
+        let urgent = matches!(result, "FAILED" | "INDETERMINATE");
+        assert_eq!(resolved.notice(&pending), urgent.then_some(result));
+        assert!(resolved.notice(&resolved).is_none());
     }
+}
+
+#[test]
+fn sync_and_recovery_are_quiet() {
+    let ready = View {
+        data: json!({"enabled":true,"schedule":{"processAtUtc":"2030-01-01T00:55:00Z"}}),
+        ..View::default()
+    };
+    let mut changed = ready.clone();
+    changed.data["schedule"] = Value::Null;
+    assert!(changed.notice(&ready).is_none());
+    assert!(ready.notice(&changed).is_none());
+    for code in ["TIME", "RPC", "LOST", "COMMAND"] {
+        let mut failed = ready.clone();
+        failed.data["blocked"] = json!(code);
+        assert!(failed.notice(&ready).is_none());
+        assert!(ready.notice(&failed).is_none());
+    }
+    let mut blocked = ready.clone();
+    blocked.data["blocked"] = json!("ACCOUNT");
+    assert_eq!(blocked.notice(&ready), Some("ACCOUNT"));
+    assert!(blocked.notice(&blocked).is_none());
+    assert!(ready.notice(&blocked).is_none());
+    blocked
+        .block_notices
+        .insert("ACCOUNT".into(), Instant::now());
+    assert!(blocked.notice(&ready).is_none());
+    blocked.data["blocked"] = json!("CLI_CHANGED");
+    assert_eq!(blocked.notice(&ready), Some("CLI_CHANGED"));
+    blocked
+        .block_notices
+        .insert("CLI_CHANGED".into(), Instant::now());
+    blocked.data["blocked"] = json!("ACCOUNT");
+    assert!(blocked.notice(&ready).is_none());
+    if let Some(yesterday) = Instant::now().checked_sub(std::time::Duration::from_secs(86400)) {
+        blocked.block_notices.insert("ACCOUNT".into(), yesterday);
+        assert_eq!(blocked.notice(&ready), Some("ACCOUNT"));
+    }
+    blocked.block_notices.clear();
+    blocked.data["enabled"] = json!(false);
+    assert!(blocked.notice(&ready).is_none());
 }
 
 #[test]

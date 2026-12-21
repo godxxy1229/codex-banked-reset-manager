@@ -78,7 +78,7 @@ struct View {
     starting: bool,
     stage: &'static str,
     moving: bool,
-    notified: bool,
+    block_notices: std::collections::HashMap<String, Instant>,
     icon: bool,
     msg: &'static str,
     taskbar: u32,
@@ -168,19 +168,26 @@ impl View {
     fn provisional(&self) -> bool {
         self.data["state"] == "INDETERMINATE" && self.data["lastResult"] == "INDETERMINATE"
     }
-    fn notice(&self, old: &View) -> Option<String> {
-        if !self.provisional()
-            && (old.provisional() || old.data["lastResult"] != self.data["lastResult"])
-            && let Some(result) = self.data["lastResult"].as_str()
-        {
-            return Some(self.t(result).into());
+    fn notice(&self, old: &View) -> Option<&str> {
+        if !self.on() || !old.on() || self.provisional() {
+            return None;
         }
-        if old.data["blocked"] != self.data["blocked"]
-            || (!self.provisional() && old.data["schedule"] != self.data["schedule"])
+        if (old.provisional() || old.data["lastResult"] != self.data["lastResult"])
+            && let Some(result @ ("FAILED" | "INDETERMINATE")) = self.data["lastResult"].as_str()
         {
-            return Some(self.tooltip());
+            return Some(result);
         }
-        None
+        let code = self.data["blocked"].as_str()?;
+        if old.data["blocked"] == code
+            || crate::guard::transient_sync_error(code)
+            || self
+                .block_notices
+                .get(code)
+                .is_some_and(|when| when.elapsed().as_secs() < 24 * 60 * 60)
+        {
+            return None;
+        }
+        Some(code)
     }
     fn status_line(&self) -> String {
         match self.effective() {
@@ -884,7 +891,7 @@ unsafe fn tray(h: HWND, remove: bool, notice: Option<&str>) -> bool {
     copy_wide(&mut n.szTip, &s.tooltip());
     if let Some(msg) = notice {
         n.uFlags |= NIF_INFO;
-        n.dwInfoFlags = NIIF_INFO;
+        n.dwInfoFlags = NIIF_WARNING | NIIF_NOSOUND;
         copy_wide(&mut n.szInfoTitle, TITLE);
         copy_wide(&mut n.szInfo, msg)
     }
@@ -1034,7 +1041,19 @@ unsafe fn refresh(h: HWND) {
             v.msg = ""
         });
         let new = view();
-        tray(h, false, new.notice(&s).as_deref());
+        let notice = if IsWindowVisible(h) == 0 || IsIconic(h) != 0 {
+            new.notice(&s)
+        } else {
+            None
+        };
+        if tray(h, false, notice.map(|code| new.t(code)))
+            && let Some(code) = notice
+            && new.data["blocked"] == code
+        {
+            edit(|v| {
+                v.block_notices.insert(code.into(), Instant::now());
+            });
+        }
         layout(h)
     }
 }
@@ -1280,11 +1299,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
             if s.preview || s.setup && !s.busy {
                 DestroyWindow(h);
             } else if !s.setup {
-                let notice = (!s.notified && s.on() && !s.busy).then(|| s.t("trayNotice"));
-                if tray(h, false, notice) {
-                    if notice.is_some() {
-                        edit(|v| v.notified = true);
-                    }
+                if tray(h, false, None) {
                     ShowWindow(h, SW_HIDE);
                 } else if !s.busy {
                     DestroyWindow(h);

@@ -12,6 +12,7 @@ import base64
 import contextlib
 import copy
 import hashlib
+import heapq
 import json
 from concurrent.futures import ThreadPoolExecutor
 import math
@@ -36,7 +37,7 @@ from typing import Any, Callable, Iterable, Mapping, Sequence
 
 
 UTC = timezone.utc
-APP_VERSION = "2.4.0"
+APP_VERSION = "3.0.0-beta.5"
 LEGACY_MANIFEST_SCHEMA_VERSION = 1
 MANIFEST_SCHEMA_VERSION = 2
 WINDOWS_MANIFEST_VERSION = 3
@@ -801,15 +802,169 @@ def _cancellation_requested(manifest_path: Path, manifest: Mapping[str, Any]) ->
     return marker.get("jobId") == manifest.get("jobId")
 
 
+LOG_MAX_BYTES = 2_000_000
+LOG_MAX_AGE = 90 * 86400
+_JOB_LOG = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.jsonl", re.ASCII | re.I)
+
+
+def _log_timestamp(row: bytes, fallback: int) -> int:
+    try:
+        value = json.loads(row)
+        stamp = value.get("atUtc") if isinstance(value, dict) else None
+        if isinstance(stamp, str) and stamp.endswith("Z"):
+            return int(datetime.fromisoformat(stamp).timestamp())
+    except (ValueError, OverflowError, OSError, RecursionError):
+        pass
+    return fallback
+
+
+def _linux_logs(directory: Path) -> Iterable[tuple[Path, os.stat_result]]:
+    for path in directory.iterdir():
+        if path.name != "manager.jsonl" and not _JOB_LOG.fullmatch(path.name):
+            continue
+        meta = path.lstat()
+        if stat.S_ISREG(meta.st_mode) and meta.st_nlink == 1:
+            yield path, meta
+
+
+def _trim_linux_logs(directory: Path, now: int, limit: int = LOG_MAX_BYTES) -> int:
+    """Keep complete records across both writers and return the next expiry check."""
+    files: list[tuple[Path, os.stat_result, bytearray]] = []
+    newest: list[tuple[int, int, int, bytes]] = []
+    size = seq = 0
+    cutoff = now - LOG_MAX_AGE
+    for path, meta in _linux_logs(directory):
+        with path.open("rb") as stream:
+            while row := stream.readline(limit + 1):
+                if len(row) > limit:
+                    while row and not row.endswith(b"\n"):
+                        row = stream.readline(65536)
+                    continue
+                if not row.strip():
+                    continue
+                stamp = _log_timestamp(row, int(meta.st_mtime))
+                if stamp < cutoff:
+                    continue
+                size += len(row)
+                heapq.heappush(newest, (stamp, seq, len(files), row))
+                seq += 1
+                while size > limit:
+                    # A shorter, older row from another file must not fill the
+                    # gap left by a newer record that already exceeded the cap.
+                    cutoff, _, _, removed = heapq.heappop(newest)
+                    size -= len(removed)
+        files.append((path, meta, bytearray()))
+
+    deadline = now + 86400
+    if newest:
+        deadline = min(deadline, newest[0][0] + LOG_MAX_AGE + 1)
+    newest.sort(key=lambda item: item[1])
+    for _, _, index, row in newest:
+        files[index][2].extend(row)
+    for path, before, data in files:
+        if len(data) == before.st_size:
+            continue
+        current = path.lstat()
+        if (
+            not os.path.samestat(before, current) or current.st_nlink != 1
+            or current.st_size != before.st_size or current.st_mtime_ns != before.st_mtime_ns
+        ):
+            return now  # Recheck on the next pass if an external writer intervened.
+        if not data:
+            path.unlink()
+            continue
+        descriptor, temporary = tempfile.mkstemp(dir=directory, suffix=".tmp")
+        try:
+            with os.fdopen(descriptor, "wb") as stream:
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, path)
+        finally:
+            Path(temporary).unlink(missing_ok=True)
+    return deadline
+
+
+def _write_linux_log(path: Path, now: int, rendered: str | None, marker: Any) -> None:
+    # The lock file stores just the next sweep time. Check actual sizes on writes
+    # so a new record can never rely on an outdated byte count.
+    meta = os.fstat(marker.fileno())
+    if meta.st_nlink != 1:
+        return
+    marker.seek(1)
+    saved = marker.read(32)
+    deadline = int(saved) if saved.isdigit() else 0
+    sweep = not now < deadline <= now + 86400
+    if rendered is None and not sweep:
+        return
+    if rendered is not None:
+        if path.is_symlink() or (path.exists() and not path.is_file()):
+            return
+        data = (rendered + "\n").encode("utf-8")
+        flags = os.O_APPEND | os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+        with os.fdopen(os.open(path, flags, 0o600), "a+b") as stream:
+            info = os.fstat(stream.fileno())
+            if info.st_nlink != 1 or not stat.S_ISREG(info.st_mode):
+                return
+            if info.st_size:
+                stream.seek(-1, os.SEEK_END)
+                if stream.read(1) != b"\n":
+                    data = b"\n" + data
+            if path.parent.stat().st_mtime_ns > meta.st_mtime_ns:
+                sweep = True
+            if not sweep:
+                size = len(data)
+                for _, entry in _linux_logs(path.parent):
+                    size += entry.st_size
+                    if entry.st_mtime_ns > meta.st_mtime_ns or size > LOG_MAX_BYTES:
+                        sweep = True
+                        break
+            stream.write(data)
+    if sweep:
+        deadline = _trim_linux_logs(path.parent, now)
+    # ManifestLock reserves the leading zero for its one-byte Windows lock.
+    marker.truncate(1)
+    marker.write(str(deadline).encode("ascii"))
+    marker.flush()
+
+
+def maintain_linux_logs(path: Path, now: int, rendered: str | None = None) -> None:
+    """Serialize both writers. On quiet days the scheduled sync handles expiry."""
+    directory = path.parent
+    lock = ManifestLock(directory.parent / "state" / "logs")
+    try:
+        if rendered is None and not directory.exists():
+            return
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if not stat.S_ISDIR(directory.lstat().st_mode) or lock.path.is_symlink():
+            return
+        for attempt in range(21):
+            try:
+                with lock:
+                    _write_linux_log(path, now, rendered, lock.stream)
+                    return
+            except GuardError:
+                if rendered is None or attempt == 20:
+                    return
+                time.sleep(0.01)
+    except OSError:
+        # Logging is best effort and must never affect the dispatch result.
+        return
+
+
 def _log_event(manifest_path: Path, manifest: Mapping[str, Any], event: str, **fields: Any) -> None:
+    now = int(time.time())
     payload = {
-        "atUtc": _iso_utc(int(time.time())),
+        "atUtc": _iso_utc(now),
         "jobId": manifest.get("jobId"),
         "event": event,
         **fields,
     }
     rendered = redact_for_log(payload, secrets=(str(manifest.get("idempotencyKey", "")),))
     path = _log_path(manifest_path, manifest)
+    if _is_linux():
+        maintain_linux_logs(path, now, rendered)
+        return
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8", newline="\n") as stream:
         stream.write(rendered + "\n")

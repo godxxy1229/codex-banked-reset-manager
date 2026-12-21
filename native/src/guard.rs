@@ -10,15 +10,19 @@ use serde_json::Value;
 use std::path::Path;
 use uuid::Uuid;
 
+// A transient sync error does not invalidate an existing reservation.
+pub(crate) fn transient_sync_error(code: &str) -> bool {
+    matches!(code, "TIME" | "RPC" | "LOST" | "COMMAND")
+}
+
 fn allowed(j: &Job, tasks: &Tasks, live: bool) -> R<Value> {
     let p = load()?;
     check(p["enabled"] == true && !j.cancelled(), "CANCELLED")?;
     check(
         p["blocked"].is_null()
-            || matches!(
-                p["blocked"]["code"].as_str(),
-                Some("TIME" | "RPC" | "LOST" | "COMMAND")
-            ),
+            || p["blocked"]["code"]
+                .as_str()
+                .is_some_and(transient_sync_error),
         "BLOCKED",
     )?;
     check(

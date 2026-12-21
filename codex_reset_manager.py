@@ -33,7 +33,7 @@ from typing import Any, Callable, Mapping, Protocol, Sequence
 
 
 UTC = timezone.utc
-APP_VERSION = "2.7.0"
+APP_VERSION = "3.0.0-beta.5"
 REMOVED_BEFORE_DISPATCH = "REMOVED_BEFORE_DISPATCH"
 POLICY_SCHEMA_VERSION = 1
 MINIMUM_SCHEDULE_MARGIN_SECONDS = 600
@@ -711,9 +711,10 @@ class Services(Protocol):
 
 
 class RealServices:
+    _guard: ModuleType | None = None
+
     def __init__(self, root: Path) -> None:
         self.root = root
-        self._guard: ModuleType | None = None
 
     def _policy_runtime_guard(self) -> Path | None:
         explicit = os.environ.get("CODEX_RESET_MANAGER_RUNTIME_GUARD")
@@ -1062,6 +1063,17 @@ class LinuxServices(RealServices):
 
     supports_approved_cli_cache = True
     _TASK_PATTERN = r"codex-reset-consume-[0-9a-f]{12}-[0-9a-f]{8}\.timer"
+
+    def maintain_logs(self, path: Path, now: int, rendered: str | None = None) -> bool:
+        # Use the same pinned guard and lock as the one-shot jobs.
+        if rendered is None and not path.parent.is_dir():
+            return False
+        with contextlib.suppress(ManagerError):
+            maintain = getattr(self._guard_module(), "maintain_linux_logs", None)
+            if callable(maintain):
+                maintain(path, now, rendered)
+                return True
+        return False
 
     @staticmethod
     def _systemctl_environment() -> dict[str, str]:
@@ -2112,10 +2124,14 @@ class Controller:
 
     def _log(self, event: str, **fields: Any) -> None:
         allowed = {key: value for key, value in fields.items() if key in {"code", "state", "expiresAtUtc"}}
-        payload = {"atUtc": _utc_text(self.now()), "event": event, **allowed}
+        now = int(self.now())
+        payload = {"atUtc": _utc_text(now), "event": event, **allowed}
+        rendered = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+        if isinstance(self.services, LinuxServices) and self.services.maintain_logs(self.log_path, now, rendered):
+            return
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
         with self.log_path.open("a", encoding="utf-8", newline="\n") as stream:
-            stream.write(json.dumps(payload, ensure_ascii=False, sort_keys=True) + "\n")
+            stream.write(rendered + "\n")
 
     @staticmethod
     def _credit_matches_job(credit: Credit, job: Job) -> bool:
@@ -2666,11 +2682,14 @@ class Controller:
             return self._sync_locked(policy, jobs)
 
         try:
-            return self._mutating_operation(action)
+            result = self._mutating_operation(action)
         except ManagerError as error:
             if scheduled and error.code in {"CONTROLLER_BUSY", "LIVE_DISPATCH_ACTIVE"}:
                 return self.bootstrap_status()
             raise
+        if scheduled and isinstance(self.services, LinuxServices):
+            self.services.maintain_logs(self.log_path, int(self.now()))
+        return result
 
     def doctor(self) -> dict[str, Any]:
         issues: list[str] = []
@@ -2794,12 +2813,35 @@ def _human_status(status: Mapping[str, Any]) -> str:
         status.get("automation"), "Needs attention"
     )
     lines = [f"Automatic use: {automation}"]
+    linux = sys.platform.startswith("linux")
+    if linux:
+        reservation = {
+            "scheduled": "Scheduled",
+            "preparing": "Preparing",
+            "waiting": "Waiting for the next eligible reset",
+            "none": "No reservation",
+            "attention": "Needs attention",
+        }.get(status.get("reservationStatus"))
+        if reservation:
+            lines.append(f"Reservation: {reservation}")
     expires = status.get("nextExpiresAtUtc")
     process = status.get("nextProcessAtUtc")
     if isinstance(expires, str):
         lines.append(f"Next reset expires: {_local_time(_utc_epoch(expires))}")
     if isinstance(process, str):
-        lines.append(f"Automatic use scheduled: {_local_time(_utc_epoch(process))}")
+        scheduled = not linux or status.get("reservationStatus") == "scheduled"
+        label = "Automatic use scheduled" if scheduled else "Planned use"
+        lines.append(f"{label}: {_local_time(_utc_epoch(process))}")
+    if linux and isinstance(status.get("lastResult"), Mapping):
+        last = {
+            "SUCCEEDED": "Used successfully",
+            "NO_ACTION": "No action taken",
+            "INDETERMINATE": "Outcome unknown",
+            "FAILED": "Failed",
+            "DISARMED": "Cancelled",
+        }.get(status["lastResult"].get("state"))
+        if last:
+            lines.append(f"Last result: {last}")
     cli_text = {
         "compatible": "Compatible",
         "pending": "Not checked",
@@ -2815,6 +2857,8 @@ def _human_status(status: Mapping[str, Any]) -> str:
     lines.append(f"{_system_time_label()}: {time_text}")
     if status.get("blockedCode"):
         lines.append(ERROR_MESSAGES.get(str(status["blockedCode"]), "A safety check needs attention."))
+    if linux and status.get("automation") == "attention":
+        lines.append("Run 'codex-reset-manager doctor' for details.")
     return "\n".join(lines)
 
 
@@ -3284,7 +3328,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             raise ManagerError("UNKNOWN_COMMAND")
         if args.command == "status" and args.json:
             _console_print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
-        else:
+        elif not (sys.platform.startswith("linux") and args.command == "sync"
+                  and args.scheduled and result.get("automation") in {"on", "paused"}):
             _console_print(_human_status(result))
         if args.command == "status" and args.install_bootstrap:
             return 0

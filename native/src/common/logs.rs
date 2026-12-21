@@ -71,6 +71,7 @@ fn trim(dir: &Path, at: i64, limit: usize) -> R<()> {
     let mut files = Vec::new();
     let mut newest = BinaryHeap::new();
     let mut total = 0;
+    let mut cutoff = at - KEEP_SECONDS;
     let mut seq = 0_u64;
     for entry in fs::read_dir(dir).map_err(|_| "LOG")? {
         let path = entry.map_err(|_| "LOG")?.path();
@@ -107,14 +108,16 @@ fn trim(dir: &Path, at: i64, limit: usize) -> R<()> {
                 .ok()
                 .and_then(|v| epoch(v["atUtc"].as_str()?).ok())
                 .unwrap_or(fallback);
-            if stamp < at - KEEP_SECONDS {
+            if stamp < cutoff {
                 continue;
             }
             total += count;
             newest.push(Reverse((stamp, seq, files.len(), line)));
             seq += 1;
             while total > limit {
-                let Reverse((_, _, _, old)) = newest.pop().unwrap();
+                // Older, shorter rows must not fill a gap left by a newer eviction.
+                let Reverse((removed, _, _, old)) = newest.pop().unwrap();
+                cutoff = removed;
                 total -= old.len();
             }
         }
@@ -188,6 +191,18 @@ mod tests {
         trim(dir, NOW, row(NOW).len() * 2 - 1).unwrap();
         assert!(!a.exists());
         assert_eq!(fs::read_to_string(b).unwrap(), row(NOW));
+    }
+
+    #[test]
+    fn smaller_older_rows_do_not_backfill_evictions() {
+        let root = tempfile::tempdir().unwrap();
+        let log = root.path().join(NATIVE);
+        let newest = row(NOW);
+        let older = row(NOW - 1).replace("테스트", "a longer message");
+        let oldest = row(NOW - 2);
+        fs::write(&log, format!("{older}{newest}{oldest}")).unwrap();
+        trim(root.path(), NOW, newest.len() + oldest.len()).unwrap();
+        assert_eq!(fs::read_to_string(log).unwrap(), newest);
     }
 
     #[test]

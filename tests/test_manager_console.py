@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -78,7 +79,9 @@ class ManagerConsoleOutputTests(unittest.TestCase):
         self.assertEqual(exit_code, 0)
         self.assertEqual(
             output.getvalue(),
-            "Automatic use: On\nCodex CLI: Needs attention\nWindows time: Needs attention\n",
+            "Automatic use: On\nCodex CLI: Needs attention\n"
+            + ("System time" if manager.sys.platform.startswith("linux") else "Windows time")
+            + ": Needs attention\n",
         )
 
     def test_console_status_uses_reset_terminology(self) -> None:
@@ -96,8 +99,16 @@ class ManagerConsoleOutputTests(unittest.TestCase):
         self.assertIn(f"Next reset expires: {expected_time}", output.getvalue())
         self.assertNotIn("credit", output.getvalue().casefold())
 
+    def test_release_versions_match_across_platforms(self) -> None:
+        import codex_reset_guard as guard
+        import install_linux
+
+        manifest = Path(__file__).resolve().parents[1] / "native" / "Cargo.toml"
+        version = tomllib.loads(manifest.read_text(encoding="utf-8"))["package"]["version"]
+        for module in (manager, guard, install_linux):
+            self.assertEqual(module.APP_VERSION, version, module.__name__)
+
     def test_cli_help_uses_usage_limit_reset_product_name(self) -> None:
-        self.assertEqual(manager.APP_VERSION, "2.7.0")
         self.assertEqual(
             manager._build_parser().description,
             "Manage automatic use of Codex usage limit resets",
