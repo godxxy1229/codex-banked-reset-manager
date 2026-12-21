@@ -100,6 +100,15 @@ jobs:
         with: { persist-credentials: false }
       - uses: actions/setup-python@v6
         with: { python-version: "${{ matrix.python }}", architecture: "${{ matrix.arch }}" }
+      - name: Use the same full temporary path in Python and PowerShell
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          # Hosted Windows TEMP can contain an 8.3 alias such as RUNNER~1.
+          # Use the runner's job directory for all path-sensitive fixtures.
+          "TEMP=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
+          "TMP=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
+          "TMPDIR=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
       - name: Python test suite
         shell: bash
         env:
