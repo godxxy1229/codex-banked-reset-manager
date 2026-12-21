@@ -12,6 +12,9 @@ use std::{
 };
 use uuid::Uuid;
 
+mod recovery;
+pub use recovery::{check_recovery, recover};
+
 pub fn shortcut() -> R<PathBuf> {
     #[cfg(test)]
     if TEST_ROOT.with_borrow(|p| p.is_some()) {
@@ -35,7 +38,7 @@ fn copy(src: &Path, dst: &Path) -> R<()> {
 fn backup(tasks: &Tasks, j: Option<&Job>) -> R<Value> {
     let dir = root()?.join("backups").join(Uuid::new_v4().to_string());
     fs::create_dir_all(&dir).map_err(|_| "BACKUP")?;
-    let mut data = json!({"dir":dir,"tasks":[],"files":[]});
+    let mut data = json!({"format":2,"dir":dir,"tasks":[],"files":[]});
     let mut paths = vec![policy()?, shortcut()?];
     let mut names = vec![SYNC];
     if let Some(job) = j {
@@ -43,13 +46,17 @@ fn backup(tasks: &Tasks, j: Option<&Job>) -> R<Value> {
         names.push(&job.name)
     }
     for (i, path) in paths.iter().enumerate() {
-        if path.exists() {
-            copy(path, &dir.join(i.to_string()))?;
-        }
+        let sha = if path.try_exists().map_err(|_| "BACKUP")? {
+            let file = dir.join(i.to_string());
+            copy(path, &file)?;
+            Some(hash(&file)?)
+        } else {
+            None
+        };
         data["files"]
             .as_array_mut()
             .unwrap()
-            .push(json!({"path":path,"existed":path.exists()}));
+            .push(json!({"path":path,"existed":sha.is_some(),"sha256":sha}));
     }
     let all = tasks.list()?;
     for name in names {
@@ -68,12 +75,18 @@ fn finish() -> R<()> {
     fs::remove_file(marker()?).map_err(|_| "MIGRATION")
 }
 fn restore(tasks: &Tasks, data: &Value) -> R<()> {
+    restore_snapshot(tasks, data)?;
+    finish()
+}
+fn restore_snapshot(tasks: &Tasks, data: &Value) -> R<()> {
     let dir = Path::new(text(data, "dir")?);
     check(
         dir.parent() == Some(&root()?.join("backups"))
             && read(&dir.join("snapshot.json"))? == *data,
         "BACKUP",
     )?;
+    // Read all files before replacing any of them, including during automatic rollback.
+    let mut files = Vec::new();
     for (i, e) in data["files"].as_array().ok_or("BACKUP")?.iter().enumerate() {
         let path = Path::new(text(e, "path")?);
         check(
@@ -82,9 +95,22 @@ fn restore(tasks: &Tasks, data: &Value) -> R<()> {
                 || path.parent() == Some(&root()?.join("manifests")),
             "BACKUP",
         )?;
-        if e["existed"] == true {
-            copy(&dir.join(i.to_string()), path)?
-        } else if path.exists() {
+        let content = if e["existed"].as_bool().ok_or("BACKUP")? {
+            let bytes = fs::read(dir.join(i.to_string())).map_err(|_| "BACKUP")?;
+            check(
+                data.get("format").is_none() || e["sha256"] == digest(&bytes),
+                "BACKUP",
+            )?;
+            Some(bytes)
+        } else {
+            None
+        };
+        files.push((path, content));
+    }
+    for (path, content) in files {
+        if let Some(bytes) = content {
+            atomic(path, &bytes)?
+        } else if path.try_exists().map_err(|_| "RESTORE")? {
             fs::remove_file(path).map_err(|_| "RESTORE")?
         }
     }
@@ -97,12 +123,7 @@ fn restore(tasks: &Tasks, data: &Value) -> R<()> {
             tasks.delete(name)?
         }
     }
-    finish()
-}
-pub fn recover() -> R<()> {
-    let _c = lock(&state("controller.lock")?)?;
-    let _d = lock(&state("dispatch.lock")?)?;
-    restore(&Tasks::open(false)?, &read(&marker()?)?)
+    Ok(())
 }
 fn previous() -> R<Value> {
     if policy()?.exists() {

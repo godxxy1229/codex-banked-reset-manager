@@ -29,7 +29,9 @@ class AppServerTransportTests(unittest.TestCase):
     def transport(
         self,
         *,
-        timeout: float = 1.0,
+        # Includes starting Python under CPU emulation. The dropped-response
+        # test sets its own short deadline on the individual request.
+        timeout: float = 5.0,
         env: dict[str, str] | None = None,
     ) -> AppServerTransport:
         instance = AppServerTransport(
@@ -92,14 +94,11 @@ class AppServerTransportTests(unittest.TestCase):
         self.assertEqual(result, {"outcome": "reset"})
 
     def test_eof_during_consume_is_an_after_write_transport_error(self) -> None:
-        transport = self.transport(
-            timeout=1.0,
-            env={"FAKE_EOF_ON_CONSUME": "1"},
-        )
+        transport = self.transport(env={"FAKE_EOF_ON_CONSUME": "1"})
         transport.start()
         params = build_consume_params("fake-credit-id", IDEMPOTENCY_KEY)
 
-        with self.assertRaises(TransportError) as raised:
+        with self.assertRaisesRegex(TransportError, "stdout closed") as raised:
             transport.request(CONSUME_METHOD, params)
 
         self.assertTrue(raised.exception.after_write)
@@ -121,7 +120,6 @@ class AppServerTransportTests(unittest.TestCase):
 
     def test_large_stderr_is_drained_without_deadlock(self) -> None:
         transport = self.transport(
-            timeout=2.0,
             env={"FAKE_STDERR_BYTES": str(2 * 1024 * 1024)},
         )
 
@@ -129,6 +127,18 @@ class AppServerTransportTests(unittest.TestCase):
         account = transport.request("account/read", {"refreshToken": False})
 
         self.assertEqual(account["account"]["type"], "chatgpt")
+
+    def test_restart_drains_previous_readers_and_uses_fresh_pipes(self) -> None:
+        transport = self.transport(env={"FAKE_STDERR_BYTES": "32768"})
+        transport.start()
+        readers = tuple(transport._readers)
+        self.assertEqual(len(readers), 2)
+        transport.restart()
+        self.assertFalse(any(reader.is_alive() for reader in readers))
+        self.assertEqual(transport.request("account/read")["account"]["type"], "chatgpt")
+        readers = tuple(transport._readers)
+        transport.close()
+        self.assertFalse(any(reader.is_alive() for reader in readers))
 
 
 if __name__ == "__main__":

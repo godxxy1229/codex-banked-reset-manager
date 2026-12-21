@@ -676,12 +676,15 @@ class LinuxInstallerUnitTests(unittest.TestCase):
         self.assertNotIn('["sudo"', source)
         self.assertIn('["systemctl", "--user", *arguments]', source)
 
+    def test_unknown_sync_state_blocks_update(self) -> None:
+        for value in ("activating", "active", "unknown", ""):
+            with self.subTest(value=value), mock.patch.object(
+                installer, "_systemctl", return_value=types.SimpleNamespace(stdout=value)
+            ), self.assertRaises(installer.InstallError):
+                installer._wait_manager_inactive(timeout=0)
+
     def test_update_waits_for_manager_without_stopping_service(self) -> None:
-        responses = [
-            types.SimpleNamespace(returncode=0),
-            types.SimpleNamespace(returncode=0),
-            types.SimpleNamespace(returncode=3),
-        ]
+        responses = [types.SimpleNamespace(stdout=s) for s in ("activating", "deactivating", "inactive")]
         calls: list[tuple[object, ...]] = []
 
         def systemctl(*arguments: str, check: bool = True) -> object:
@@ -694,11 +697,7 @@ class LinuxInstallerUnitTests(unittest.TestCase):
             installer._wait_manager_inactive(now=lambda: next(clock), sleeper=lambda _: None)
         self.assertEqual(
             calls,
-            [
-                ("is-active", "--quiet", installer.MANAGER_SERVICE),
-                ("is-active", "--quiet", installer.MANAGER_SERVICE),
-                ("is-active", "--quiet", installer.MANAGER_SERVICE),
-            ],
+            [("show", "--property=ActiveState", "--value", installer.MANAGER_SERVICE)] * 3,
         )
         self.assertFalse(any(call and call[0] == "stop" for call in calls))
 

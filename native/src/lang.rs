@@ -107,11 +107,26 @@ pub fn tr(l: usize, k: &str) -> &'static str {
             "重設管理員安裝",
         ],
         "last" => [
-            "Last sync",
-            "최근 동기화",
-            "最終同期",
-            "上次同步",
-            "上次同步",
+            "Last successful sync",
+            "마지막 성공 동기화",
+            "前回の同期成功",
+            "上次成功同步",
+            "上次成功同步",
+        ],
+        "never" => [
+            "No successful sync yet",
+            "성공한 동기화 없음",
+            "同期成功の記録なし",
+            "尚无成功同步",
+            "尚無成功同步",
+        ],
+        "unknown" => ["Not verified", "확인 안 됨", "未確認", "未验证", "未驗證"],
+        "TIME_KEPT" => [
+            "Reservation kept · check clock",
+            "기존 예약 유지 · 시간 확인 필요",
+            "予約は維持・時計を確認",
+            "预约保留 · 请检查时间",
+            "預約保留 · 請檢查時間",
         ],
         "checkTip" => [
             "Checks your account and resets without using a reset. (F5)",
@@ -371,12 +386,33 @@ pub fn tr(l: usize, k: &str) -> &'static str {
             "检查 Codex 账户",
             "檢查 Codex 帳戶",
         ],
-        "NO_CLI" | "CLI_VERSION" | "CLI_PATH" => [
-            "Install Codex CLI via npm",
-            "npm으로 Codex CLI 설치 필요",
-            "npm で Codex CLI をインストール",
-            "请用 npm 安装 Codex CLI",
-            "請用 npm 安裝 Codex CLI",
+        "NO_CLI" => [
+            "Codex CLI not found",
+            "Codex CLI를 찾을 수 없습니다",
+            "Codex CLI が見つかりません",
+            "找不到 Codex CLI",
+            "找不到 Codex CLI",
+        ],
+        "CLI_VERSION" => [
+            "Codex CLI version not supported",
+            "지원하지 않는 Codex CLI 버전",
+            "未対応の Codex CLI バージョン",
+            "Codex CLI 版本不受支持",
+            "Codex CLI 版本不受支援",
+        ],
+        "NO_CLI.next" => [
+            "Install with npm i -g @openai/codex, then retry.",
+            "npm i -g @openai/codex로 설치한 뒤 다시 확인하세요.",
+            "npm i -g @openai/codex で導入して再確認",
+            "运行 npm i -g @openai/codex 安装后重试。",
+            "執行 npm i -g @openai/codex 安裝後重試。",
+        ],
+        "CLI_VERSION.next" => [
+            "Update with npm i -g @openai/codex@latest, then retry.",
+            "npm i -g @openai/codex@latest로 정식 버전을 설치하세요.",
+            "npm i -g @openai/codex@latest で安定版に更新",
+            "运行 npm i -g @openai/codex@latest 更新到正式版。",
+            "執行 npm i -g @openai/codex@latest 更新為正式版。",
         ],
         "CLOSE_UI" => [
             "Exit the old tray app first",
@@ -428,11 +464,104 @@ pub fn tr(l: usize, k: &str) -> &'static str {
             "請等待目前預約完成",
         ],
         "MIGRATION" => [
-            "Run recover before setup",
-            "설치 전 recover 실행 필요",
-            "先に recover を実行",
-            "请先运行 recover",
-            "請先執行 recover",
+            "Setup was interrupted",
+            "설치가 중단되었습니다",
+            "セットアップが中断されました",
+            "安装已中断",
+            "安裝已中斷",
+        ],
+        "migrationHint" => [
+            "Check the backup before restoring.",
+            "복구 전에 백업과 예약 상태를 확인하세요.",
+            "復元前にバックアップと予約を確認します。",
+            "恢复前请检查备份和预约。",
+            "復原前請檢查備份與預約。",
+        ],
+        "checkRecovery" => [
+            "Check recovery",
+            "복구 점검",
+            "復元の確認",
+            "检查恢复条件",
+            "檢查復原條件",
+        ],
+        "recoverReady" => [
+            "Ready to restore",
+            "복구할 수 있습니다",
+            "復元できます",
+            "可以恢复",
+            "可以復原",
+        ],
+        "recover" => ["Restore", "복구", "復元", "恢复", "復原"],
+        "recoverJob" => [
+            "Restore previous settings and the scheduled time.",
+            "기존 설정과 예약 시각을 복원합니다.",
+            "以前の設定と予約時刻を復元します。",
+            "恢复原来的设置和预约时间。",
+            "復原原有設定與預約時間。",
+        ],
+        "recoverSettings" => [
+            "Restore the state before setup.",
+            "설치 전 상태로 되돌립니다.",
+            "セットアップ前の状態に戻します。",
+            "恢复安装前的状态。",
+            "復原安裝前的狀態。",
+        ],
+        "confirmRecovery" => [
+            "Restore the state before setup?",
+            "설치 전 상태로 복구하시겠습니까?",
+            "セットアップ前の状態に戻しますか？",
+            "要恢复安装前的状态吗？",
+            "要復原安裝前的狀態嗎？",
+        ],
+        "recovered" => ["Restored", "복구 완료", "復元しました", "已恢复", "已復原"],
+        "recoveredHint" => [
+            "Close this window or check again to continue setup.",
+            "창을 닫거나 다시 확인을 눌러 설치를 계속하세요.",
+            "閉じるか再確認してセットアップを続けます。",
+            "关闭窗口或重新检查以继续安装。",
+            "關閉視窗或重新檢查以繼續安裝。",
+        ],
+        "NO_MIGRATION" => [
+            "No interrupted setup found",
+            "복구할 설치 기록이 없습니다",
+            "復元対象はありません",
+            "没有需要恢复的安装",
+            "沒有需要復原的安裝",
+        ],
+        "RECOVERY_CHANGED" => [
+            "Reservation changed. Restore stopped.",
+            "예약 상태가 달라 복구를 중단했습니다",
+            "予約状態が変わったため復元を中止しました",
+            "预约状态已改变，恢复已停止",
+            "預約狀態已變更，已停止復原",
+        ],
+        "RECOVERY_TIME" => [
+            "Too close to expiry to restore",
+            "만료가 임박했거나 지난 예약입니다",
+            "期限切れまたは期限間近のため復元できません",
+            "预约已过期或即将过期",
+            "預約已過期或即將到期",
+        ],
+        "BACKUP" => [
+            "Backup could not be verified",
+            "백업을 확인할 수 없습니다",
+            "バックアップを確認できません",
+            "无法验证备份",
+            "無法驗證備份",
+        ],
+        "CLI_PATH" => [
+            "Check the Codex CLI location",
+            "Codex CLI 실행 경로 확인 필요",
+            "Codex CLI の場所を確認",
+            "请检查 Codex CLI 路径",
+            "請檢查 Codex CLI 路徑",
+        ],
+        "CLI_PATH.next" => [
+            "Check for missing or duplicate files in npm root -g.",
+            "npm root -g에서 실행 파일 누락이나 중복을 확인하세요.",
+            "npm root -g で実行ファイルの不足や重複を確認",
+            "用 npm root -g 检查缺失或重复的程序文件。",
+            "用 npm root -g 檢查遺失或重複的程式檔案。",
         ],
         "remove" => [
             "Uninstall app…",
@@ -458,6 +587,17 @@ pub fn tr(l: usize, k: &str) -> &'static str {
     };
     row[l]
 }
+/// A concrete next step for errors the user can fix locally. Other codes keep
+/// the generic "open Details" hint.
+pub fn next_step(l: usize, code: &str) -> Option<&'static str> {
+    match code {
+        "MIGRATION" => Some(tr(l, "migrationHint")),
+        "NO_CLI" => Some(tr(l, "NO_CLI.next")),
+        "CLI_VERSION" => Some(tr(l, "CLI_VERSION.next")),
+        "CLI_PATH" => Some(tr(l, "CLI_PATH.next")),
+        _ => None,
+    }
+}
 #[test]
 fn locales() {
     for (tag, n) in [
@@ -470,4 +610,25 @@ fn locales() {
     ] {
         assert_eq!(choose(tag), n)
     }
+}
+#[test]
+fn cli_errors_are_distinct() {
+    for l in 0..5 {
+        let codes = ["NO_CLI", "CLI_VERSION", "CLI_PATH"];
+        let titles = codes.map(|c| tr(l, c));
+        let steps = codes.map(|c| next_step(l, c).unwrap());
+        for i in 0..3 {
+            assert_ne!(titles[i], tr(l, "unmapped"), "{l} {}", codes[i]);
+            assert!(steps[i].contains("npm "), "{l} {}", codes[i]);
+            for j in i + 1..3 {
+                assert_ne!(titles[i], titles[j], "{l}");
+                assert_ne!(steps[i], steps[j], "{l}");
+            }
+        }
+        assert!(steps[1].contains("@latest") && steps[2].contains("npm root -g"));
+        for k in ["TIME_KEPT", "never", "unknown", "last"] {
+            assert_ne!(tr(l, k), tr(l, "unmapped"), "{l} {k}");
+        }
+    }
+    assert!(next_step(0, "TIME").is_none() && next_step(0, "ACCOUNT").is_none());
 }

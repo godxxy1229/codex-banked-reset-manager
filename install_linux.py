@@ -31,7 +31,7 @@ from types import ModuleType
 from typing import Any, Iterator, Mapping, Sequence
 
 
-APP_VERSION = "3.0.0-beta.5"
+APP_VERSION = "3.0.0-beta.6"
 MINIMUM_CODEX_VERSION = (0, 144, 1)
 MANAGER_SERVICE = "codex-reset-manager-sync.service"
 MANAGER_TIMER = "codex-reset-manager-sync.timer"
@@ -587,6 +587,11 @@ def _discover_codex(requested: Path | None, npm: Path) -> Path:
     root_package = root / "@openai" / "codex"
     platform_package = root_package / "node_modules" / "@openai" / package
     expected = platform_package / "vendor" / triple / "bin" / "codex"
+    if not expected.is_file():
+        raise InstallError(
+            f"Missing {package} for this Linux host ({machine}). "
+            "Install the global Codex CLI with npm for this architecture."
+        )
     expected = _canonical_file(expected, "npm-native Codex executable")
     supported: list[Path] = []
     for candidate in root_package.rglob("codex"):
@@ -898,7 +903,14 @@ def _wait_manager_inactive(
     sleeper: Any = time.sleep,
 ) -> None:
     deadline = now() + timeout
-    while _systemctl("is-active", "--quiet", MANAGER_SERVICE, check=False).returncode == 0:
+    # A Type=oneshot service is "activating" while ExecStart is running.
+    # is-active --quiet alone reports that state as inactive.
+    while True:
+        active = _systemctl("show", "--property=ActiveState", "--value", MANAGER_SERVICE).stdout.strip()
+        if active in {"inactive", "failed"}:
+            return
+        if not active:
+            raise InstallError("Cannot confirm the ManagerSync service state.")
         if now() >= deadline:
             raise InstallError(
                 "ManagerSync is still running; retry the update after it finishes."

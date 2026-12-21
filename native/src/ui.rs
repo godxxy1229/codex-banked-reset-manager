@@ -5,7 +5,7 @@ mod tests;
 use crate::{
     common::*,
     controller,
-    lang::{NAMES, language, tr},
+    lang::{NAMES, language, next_step, tr},
     model::*,
 };
 use serde_json::{Value, json};
@@ -148,7 +148,11 @@ impl View {
         } else if let Some(s) = self.data["blocked"].as_str() {
             s
         } else if self.setup {
-            if self.data["ready"] == true {
+            if self.data["recovered"] == true {
+                "recovered"
+            } else if self.data["recovery"] == true {
+                "recoverReady"
+            } else if self.data["ready"] == true {
                 "ok"
             } else {
                 "setup"
@@ -194,18 +198,86 @@ impl View {
             "ready" => format!("{} · {}", self.t("on"), self.t("ready")),
             "off" => self.t("resumeHint").into(),
             "waiting" | "pending" => self.t("on").into(),
+            "TIME" if self.data["schedule"].is_object() => self.t("TIME_KEPT").into(),
             _ if self.warning() && !self.data["schedule"].is_object() => self.t("attention").into(),
             key => self.t(key).into(),
         }
     }
+    // A clock failure blocks new syncs, yet an armed reservation is still
+    // dispatched by its scheduled task. Say which of the two applies.
+    fn summary_key(&self) -> &str {
+        match self.effective() {
+            "TIME" if self.data["schedule"].is_object() => "TIME_KEPT",
+            key => key,
+        }
+    }
+    // lastSync is only written after a successful sync, never on failure.
+    fn last_success(&self) -> String {
+        let (time, day) = date(val(&self.data, "lastSync"));
+        if day.is_empty() {
+            self.t("never").into()
+        } else {
+            format!("{} {day} {time}", self.t("last"))
+        }
+    }
+    // Title and hint for the compact view when no reservation is shown.
+    fn message(&self) -> (&'static str, String) {
+        let key = self.effective();
+        if self.starting {
+            (self.t("starting"), self.t("startHint").into())
+        } else if self.warning() {
+            let hint = if key == "TIME" {
+                format!("{} · {}", self.t("waiting"), self.last_success())
+            } else {
+                next_step(self.l, key)
+                    .unwrap_or_else(|| self.t("trouble"))
+                    .into()
+            };
+            (self.t(key), hint)
+        } else if self.provisional() {
+            (self.t("pending"), self.t("auto").into())
+        } else if self.on() {
+            (self.t("waiting"), self.t("auto").into())
+        } else {
+            (self.t("pausedTitle"), self.t("pausedHint").into())
+        }
+    }
+    // Setup has no Details area, so an unmapped code is shown as is.
+    fn setup_hint(&self) -> &str {
+        let key = self.effective();
+        if key == "recoverReady" {
+            self.t(if self.data["schedule"].is_object() {
+                "recoverJob"
+            } else {
+                "recoverSettings"
+            })
+        } else if key == "recovered" {
+            self.t("recoveredHint")
+        } else if self.warning() {
+            next_step(self.l, key).unwrap_or(key)
+        } else if self.data["migration"] == true {
+            self.t("keep")
+        } else {
+            self.t("new")
+        }
+    }
+    fn setup_action(&self) -> &'static str {
+        if self.data["recovery"] == true && self.data["token"].is_string() {
+            "recover"
+        } else if self.data["interrupted"] == true || self.msg == "MIGRATION" {
+            "checkRecovery"
+        } else if self.data["ready"] == true {
+            "install"
+        } else {
+            "preflight"
+        }
+    }
     fn primary(&self) -> &'static str {
         self.t(if self.setup {
-            if self.data["ready"] != true {
-                "retry"
-            } else if self.data["migration"] == true {
-                "update"
-            } else {
-                "install"
+            match self.setup_action() {
+                "install" if self.data["migration"] == true => "update",
+                "preflight" => "retry",
+                key => key,
             }
         } else if self.on() {
             "pause"
@@ -226,7 +298,13 @@ impl View {
         !self.busy
             && !matches!(
                 self.effective(),
-                "ok" | "ready" | "waiting" | "off" | "setup" | "pending"
+                "ok" | "ready"
+                    | "waiting"
+                    | "off"
+                    | "setup"
+                    | "pending"
+                    | "recoverReady"
+                    | "recovered"
             )
     }
     fn emphasized(&self, id: u32) -> bool {
@@ -266,7 +344,7 @@ impl View {
         }
     }
     fn tooltip(&self) -> String {
-        let mut tip = format!("Codex · {}", self.t(self.effective()));
+        let mut tip = format!("Codex · {}", self.t(self.summary_key()));
         if self.data["schedule"].is_object() {
             let (time, day) = self.due();
             tip.push_str(&format!(" · {day} {time}"));
@@ -480,6 +558,10 @@ unsafe fn paint(hwnd: HWND, s: &View) {
         EndPaint(hwnd, &ps);
         return;
     }
+    paint_client(hwnd, s, dst, ps.rcPaint, c);
+    EndPaint(hwnd, &ps);
+}
+unsafe fn paint_client(hwnd: HWND, s: &View, dst: HDC, dirty: RECT, c: Colors) {
     let mut r: RECT = std::mem::zeroed();
     GetClientRect(hwnd, &mut r);
     let dc = CreateCompatibleDC(dst);
@@ -493,7 +575,7 @@ unsafe fn paint(hwnd: HWND, s: &View) {
     };
     let block = |x, y, w, h, col| shape(dc, s.rect(x, y, w, h), col, col, s.px(h));
     let key = s.effective();
-    let ok = matches!(key, "ok" | "ready");
+    let ok = matches!(key, "ok" | "ready" | "recovered" | "recoverReady");
     let warn = s.warning();
     let tone = if warn {
         c.warn
@@ -504,14 +586,7 @@ unsafe fn paint(hwnd: HWND, s: &View) {
     };
     if s.setup {
         txt(26, 17, 402, 25, s.t(key), 17, true, tone, 0);
-        let hint = if warn {
-            key
-        } else if s.data["migration"] == true {
-            s.t("keep")
-        } else {
-            s.t("new")
-        };
-        txt(26, 46, 402, 22, hint, 14, false, c.sub, 0);
+        txt(26, 46, 402, 22, s.setup_hint(), 14, false, c.sub, 0);
     } else {
         let scheduled = s.data["schedule"].is_object();
         if scheduled {
@@ -536,29 +611,19 @@ unsafe fn paint(hwnd: HWND, s: &View) {
                 DT_CENTER,
             );
         } else {
-            let (title, hint) = if s.starting {
-                ("starting", "startHint")
-            } else if warn {
-                (key, "trouble")
-            } else if s.provisional() {
-                ("pending", "auto")
-            } else if s.on() {
-                ("waiting", "auto")
-            } else {
-                ("pausedTitle", "pausedHint")
-            };
+            let (title, hint) = s.message();
             txt(
                 12,
                 40,
                 428,
                 35,
-                s.t(title),
+                title,
                 if warn { 18 } else { 22 },
                 true,
                 if warn { c.warn } else { c.fg },
                 DT_CENTER,
             );
-            txt(12, 81, 428, 26, s.t(hint), 14, false, c.sub, DT_CENTER);
+            txt(12, 81, 428, 26, &hint, 14, false, c.sub, DT_CENTER);
         }
         if s.showing_details() {
             block(22, 250, 408, 1, c.line);
@@ -581,6 +646,13 @@ unsafe fn paint(hwnd: HWND, s: &View) {
             ];
             for (idx, (k, v)) in rows.iter().enumerate() {
                 let y = 261 + idx as i32 * 25;
+                if scheduled
+                    && idx == 3
+                    && let Some(hint) = next_step(s.l, key)
+                {
+                    txt(26, y, 402, 24, hint, 14, false, c.fg, 0);
+                    continue;
+                }
                 txt(26, y, 142, 24, k, 14, false, c.sub, 0);
                 txt(172, y, 254, 24, v, 14, true, c.fg, DT_RIGHT);
             }
@@ -590,7 +662,6 @@ unsafe fn paint(hwnd: HWND, s: &View) {
             }
         }
     }
-    let dirty = ps.rcPaint;
     progress_strip(dc, s, &c);
     BitBlt(
         dst,
@@ -606,7 +677,6 @@ unsafe fn paint(hwnd: HWND, s: &View) {
     SelectObject(dc, prev);
     DeleteObject(bmp);
     DeleteDC(dc);
-    EndPaint(hwnd, &ps);
 }
 unsafe fn draw_control(d: &DRAWITEMSTRUCT, s: &View) {
     let c = colors();
@@ -1019,9 +1089,16 @@ unsafe fn worker(h: HWND, op: &'static str) {
     UpdateWindow(h);
     let hwnd = h as usize;
     std::thread::spawn(move || {
-        let r = crate::command(&[op], &|stage| {
-            PostMessageW(hwnd as _, STAGE, stage as usize, 0);
-        });
+        let r = match op {
+            "checkRecovery" => crate::install::check_recovery(),
+            "recover" => text(&s.data, "token").and_then(|token| {
+                crate::install::recover(Some(token))?;
+                Ok(json!({"recovered":true}))
+            }),
+            _ => crate::command(&[op], &|stage| {
+                PostMessageW(hwnd as _, STAGE, stage as usize, 0);
+            }),
+        };
         *RESULT.lock().unwrap() = Some((op, r));
         PostMessageW(hwnd as _, DONE, 0, 0);
     });
@@ -1169,14 +1246,27 @@ unsafe fn action(h: HWND, i: usize) {
                 worker(h, "check")
             }
         }
-        2 if s.setup => worker(
-            h,
-            if s.data["ready"] == true {
-                "install"
-            } else {
-                "preflight"
-            },
-        ),
+        2 if s.setup && !s.busy => {
+            let op = s.setup_action();
+            if op == "recover" {
+                let mut message = String::from(s.t("confirmRecovery"));
+                if s.data["schedule"].is_object() {
+                    let (time, day) = s.due();
+                    message.push_str(&format!("\n\n{} · {day} {time}", s.t("next")));
+                }
+                if MessageBoxW(
+                    h,
+                    wide(&message).as_ptr(),
+                    wide(TITLE).as_ptr(),
+                    MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION,
+                ) != IDYES
+                {
+                    return;
+                }
+            }
+            worker(h, op)
+        }
+        2 if s.setup => {}
         2 => worker(h, if s.on() { "pause" } else { "enable" }),
         3 if s.setup => link(h, "https://developers.openai.com/codex/cli/"),
         3 => toggle(h),
@@ -1347,8 +1437,18 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
                         return 0;
                     }
                     edit(|v| v.msg = "INSTALL")
-                } else if op == "preflight" {
-                    edit(|v| v.data = r.unwrap_or_default())
+                } else if view().setup {
+                    edit(|v| {
+                        v.data = match r {
+                            Ok(data) => data,
+                            Err("NO_MIGRATION") => Value::Null,
+                            Err("MIGRATION") => json!({"interrupted":true}),
+                            Err(_) if matches!(op, "recover" | "checkRecovery") => {
+                                json!({"interrupted":true})
+                            }
+                            Err(_) => Value::Null,
+                        };
+                    });
                 } else if !view().setup {
                     let data = read_view();
                     edit(|v| v.data = data);
@@ -1427,14 +1527,15 @@ fn sample() -> Value {
 }
 pub fn run(preview: bool) -> R<()> {
     let setup = !preview
-        && policy()
-            .and_then(|p| read(&p))
-            .and_then(|p| {
-                check(p["uninstalled"] != true, "UNINSTALLED")?;
-                binding(&p)
-            })
-            .ok()
-            != Some(exe()?);
+        && (marker()?.try_exists().map_err(|_| "READ")?
+            || policy()
+                .and_then(|p| read(&p))
+                .and_then(|p| {
+                    check(p["uninstalled"] != true, "UNINSTALLED")?;
+                    binding(&p)
+                })
+                .ok()
+                != Some(exe()?));
     let class = wide(if preview {
         "CodexReset.Preview"
     } else if setup {

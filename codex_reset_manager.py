@@ -33,7 +33,7 @@ from typing import Any, Callable, Mapping, Protocol, Sequence
 
 
 UTC = timezone.utc
-APP_VERSION = "3.0.0-beta.5"
+APP_VERSION = "3.0.0-beta.6"
 REMOVED_BEFORE_DISPATCH = "REMOVED_BEFORE_DISPATCH"
 POLICY_SCHEMA_VERSION = 1
 MINIMUM_SCHEDULE_MARGIN_SECONDS = 600

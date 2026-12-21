@@ -260,8 +260,14 @@ impl Server {
 mod tests {
     use super::*;
     fn fake(args: &[(&str, &str)]) -> Server {
-        let mut cmd = hidden(Path::new("py.exe"));
-        cmd.args(["-3.13", "-B", "../tests/fake_app_server.py"])
+        let mut cmd = if let Some(python) = std::env::var_os("CODEX_RESET_TEST_PYTHON") {
+            hidden(Path::new(&python))
+        } else {
+            let mut launcher = hidden(Path::new("py.exe"));
+            launcher.arg("-3.13");
+            launcher
+        };
+        cmd.args(["-B", "../tests/fake_app_server.py"])
             .env("FAKE_EXPECTED_CREDIT_ID", "fake-credit-id")
             .env("FAKE_REQUIRE_STABLE_REPLAY", "1")
             .env("FAKE_INTERLEAVE_NOTIFICATION", "1");

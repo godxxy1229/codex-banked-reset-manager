@@ -172,6 +172,10 @@ class ManifestV2Tests(unittest.TestCase):
 
 
 class CompatibilityTests(unittest.TestCase):
+    def setUp(self) -> None:
+        # These fixtures model a signed Windows binary, including on POSIX CI.
+        self.enterContext(mock.patch.object(guard, "_is_linux", return_value=False))
+
     def binary(self, *, sha256: str = "a" * 64) -> guard.BinaryInfo:
         return guard.BinaryInfo(
             path=r"C:\npm\@openai\codex\vendor\codex.exe",

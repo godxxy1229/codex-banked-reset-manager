@@ -4,7 +4,9 @@ Automatically use your [Codex banked reset](https://help.openai.com/en/articles/
 
 If you have several under **Usage limit resets**, the manager schedules the one that expires first. It never buys a reset.
 
-[Windows x64 · v3.0.0-beta.5][release] · [Korean](README.ko.md)
+[Windows x64 · v3.0.0-beta.6][release] · [Korean](README.ko.md)
+
+**New in beta 6** — If a Windows update stops midway, [check the backup and reservation](native/README.md#upgrade-and-recovery) before restoring. The manager now explains how to fix Codex CLI installation, path and version errors.
 
 ![Windows manager showing a sample reset scheduled for 09:55, five minutes before expiry](docs/images/manager-native.png)
 
@@ -18,31 +20,54 @@ If you have several under **Usage limit resets**, the manager schedules the one 
 - **Pause automatic use** cancels the reservation. The reset stays in your account.
 - **X** hides the window in the tray. Scheduled tasks keep running even if you exit the manager. Reopen it from Start.
 
-**Quieter notifications in beta 5.** Scheduling, the 30-minute sync, temporary clock or connection errors, recovery and successful use stay quiet. When the window is hidden or minimized, the tray can send a silent alert for failed or unconfirmed use, or a problem that blocks automation. Each blocking error code can alert at most once in 24 hours while the manager stays running. Check **Details** for the current status.
+**Notifications** — Scheduling, the 30-minute sync, temporary clock or connection errors, recovery and successful use stay quiet. When the window is hidden or minimized, the tray can send a silent alert for failed or unconfirmed use, or a problem that blocks automation. Each blocking error code can alert at most once in 24 hours while the manager stays running. Check **Details** for the current status.
 
 <details>
-<summary>Windows beta 5 · Paused view, schedule details and logs</summary>
+<summary>Windows · Pause, details and logs</summary>
 
 The manager uses the Windows title bar and a monochrome reset clock icon. When paused, choose **Start automatic use** to check for a new reservation.
 
 ![Paused manager with Check status and Start automatic use](docs/images/manager-native-paused.png)
 
-Open **Details** to see the last sync, the last result and any error code. The panel respects the Windows animation setting.
+Open **Details** to see the last successful sync, the last result and any error code. The panel respects the Windows animation setting.
 
-![Expanded schedule details with the last sync and result](docs/images/manager-native-details.png)
+![Expanded schedule details with the last successful sync and result](docs/images/manager-native-details.png)
 
 **Open log folder** shows local logs. Each new entry triggers cleanup of records older than 90 days, then the oldest remaining records if the combined logs exceed 2 MB. This includes older Windows manager logs. Reservations and installation backups are kept separately.
 
 </details>
 
-**Updating Windows** — Select **Exit UI** in the tray, run the new EXE and choose **Update**. Leave automatic use on to keep a compatible reservation. Check the scheduled time afterward. [Update and recovery guide](native/README.md#upgrade-and-recovery)
+## Updating Windows
+
+Select **Exit UI** in the tray, open the new EXE and choose **Update**. Leave automatic use on to keep a compatible reservation. Check the scheduled time afterward.
 
 <details>
-<summary>Linux (systemd, command line)</summary>
+<summary>Interrupted updates and troubleshooting</summary>
+
+If setup was interrupted, choose **Check recovery**. This checks the backup without changing settings or scheduled tasks. Choose **Restore** and confirm only if the displayed reservation matches your previous schedule. [Recovery guide](native/README.md#upgrade-and-recovery)
+
+![Windows setup offering Check recovery after an interrupted update](docs/images/manager-native-recovery.png)
+
+If a time check fails, the manager shows whether it kept the reservation. Expand **Details** to see the last successful sync and the error code.
+
+![Existing reservation and last successful sync after a time check failed](docs/images/manager-native-time.png)
+
+For Codex CLI errors, follow the instruction shown for the missing package, installation path or unsupported version.
+
+![CLI path troubleshooting while a reservation remains scheduled](docs/images/manager-native-cli.png)
+
+</details>
+
+## Linux
+
+<details>
+<summary>Installation and updates with systemd</summary>
 
 Use a logged-in systemd session with a synchronized clock, CPython 3.11+ outside a virtual environment, and a signed-in global npm installation of Codex CLI 0.144.1+. WSL and user lingering aren't supported.
 
-Download and extract the [beta 5 source archive][source]. For a new installation, run these commands from the project folder without `sudo`.
+**Beta 6 validation** — Ubuntu 24.04.5 LTS guests on emulated x64 and ARM64 ran with Python 3.12.3 and systemd 255.4. Both ran the official Codex CLI 0.144.1 binary in a temporary npm layout for version and local hash checks. User-session tests used temporary timers and stub services to check scheduling, pause and restart. Setup now waits for a running one-shot sync. Physical ARM64 hardware, signed-in use and live resets remain untested.
+
+Download and extract the [beta 6 source archive][source]. For a new installation, run these commands from the project folder without `sudo`.
 
 ```sh
 sh setup-linux.sh
@@ -52,7 +77,7 @@ sh setup-linux.sh
 
 Use `status` to check the reservation, local times and last result. Run `doctor` for diagnostics. Scripts can continue to use `status --json`. Scheduled syncs no longer print routine status reports to the journal. Errors still appear.
 
-**Log retention in beta 5** — The manager and individual jobs keep up to 90 days of JSONL logs, with a combined limit of 2 MB (2,000,000 bytes). Writes and scheduled syncs remove the oldest records first. This excludes reservations and the systemd journal. Copy any older logs you need outside the log folder before updating.
+**Log retention** — The manager and individual jobs keep up to 90 days of JSONL logs, with a combined limit of 2 MB (2,000,000 bytes). Writes and scheduled syncs remove the oldest records first. This excludes reservations and the systemd journal. Copy any older logs you need outside the log folder before updating.
 
 To update, run `sh setup-linux.sh` from the new source folder. If an active reservation blocks installation, wait for it to finish and run setup again. To stop automatic use and cancel the current reservation, run `~/.local/bin/codex-reset-manager pause`.
 
@@ -62,7 +87,7 @@ To update, run `sh setup-linux.sh` from the new source folder. If an active rese
 
 If you use a scheduled reset yourself, the next check (every 30 minutes or **Refresh schedule**) schedules the next eligible reset once the old one disappears.
 
-[release]: https://github.com/godxxy1229/codex-banked-reset-manager/releases/tag/v3.0.0-beta.5
-[source]: https://github.com/godxxy1229/codex-banked-reset-manager/archive/refs/tags/v3.0.0-beta.5.tar.gz
-[exe]: https://github.com/godxxy1229/codex-banked-reset-manager/releases/download/v3.0.0-beta.5/CodexResetManager-x64.exe
-[checksums]: https://github.com/godxxy1229/codex-banked-reset-manager/releases/download/v3.0.0-beta.5/SHA256SUMS.txt
+[release]: https://github.com/godxxy1229/codex-banked-reset-manager/releases/tag/v3.0.0-beta.6
+[source]: https://github.com/godxxy1229/codex-banked-reset-manager/archive/refs/tags/v3.0.0-beta.6.tar.gz
+[exe]: https://github.com/godxxy1229/codex-banked-reset-manager/releases/download/v3.0.0-beta.6/CodexResetManager-x64.exe
+[checksums]: https://github.com/godxxy1229/codex-banked-reset-manager/releases/download/v3.0.0-beta.6/SHA256SUMS.txt

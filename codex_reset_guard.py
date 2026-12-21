@@ -37,7 +37,7 @@ from typing import Any, Callable, Iterable, Mapping, Sequence
 
 
 UTC = timezone.utc
-APP_VERSION = "3.0.0-beta.5"
+APP_VERSION = "3.0.0-beta.6"
 LEGACY_MANIFEST_SCHEMA_VERSION = 1
 MANIFEST_SCHEMA_VERSION = 2
 WINDOWS_MANIFEST_VERSION = 3
@@ -1125,6 +1125,7 @@ class AppServerTransport:
         self._next_id = 1
         self._fatal: Exception | None = None
         self._stderr_tail: list[str] = []
+        self._readers: list[threading.Thread] = []
         self.notifications_seen = 0
 
     def start(self) -> Mapping[str, Any]:
@@ -1148,8 +1149,13 @@ class AppServerTransport:
             )
         except OSError as error:
             raise TransportError("unable to start Codex app-server", after_write=False) from error
-        threading.Thread(target=self._stdout_loop, name="codex-guard-stdout", daemon=True).start()
-        threading.Thread(target=self._stderr_loop, name="codex-guard-stderr", daemon=True).start()
+        self._readers = [
+            threading.Thread(target=loop, args=(self.process,), name=name, daemon=True)
+            for loop, name in ((self._stdout_loop, "codex-guard-stdout"),
+                               (self._stderr_loop, "codex-guard-stderr"))
+        ]
+        for reader in self._readers:
+            reader.start()
         initialized = self.request(
             "initialize",
             {
@@ -1170,10 +1176,12 @@ class AppServerTransport:
         self.notify("initialized")
         return initialized
 
-    def _stdout_loop(self) -> None:
-        assert self.process is not None and self.process.stdout is not None
+    def _stdout_loop(self, process: subprocess.Popen[str]) -> None:
+        assert process.stdout is not None
         try:
-            for line in self.process.stdout:
+            for line in process.stdout:
+                if self.process is not process:
+                    return
                 try:
                     message = json.loads(line)
                 except json.JSONDecodeError as error:
@@ -1201,18 +1209,23 @@ class AppServerTransport:
                 else:
                     self._set_fatal(ProtocolError("unexpected app-server message shape"))
                     return
-        except Exception as error:  # pragma: no cover - OS pipe failure
-            self._set_fatal(ProtocolError("app-server stdout reader failed"))
+        except Exception:  # pragma: no cover - OS pipe failure
+            if self.process is process:
+                self._set_fatal(ProtocolError("app-server stdout reader failed"))
         finally:
-            if self.process is not None and self.process.poll() is not None:
+            if self.process is process and self._fatal is None:
                 self._set_fatal(TransportError("app-server stdout closed", after_write=True))
 
-    def _stderr_loop(self) -> None:
-        assert self.process is not None and self.process.stderr is not None
-        for line in self.process.stderr:
-            self._stderr_tail.append(line.rstrip())
-            if len(self._stderr_tail) > 20:
-                del self._stderr_tail[0]
+    def _stderr_loop(self, process: subprocess.Popen[str]) -> None:
+        assert process.stderr is not None
+        try:
+            for line in process.stderr:
+                self._stderr_tail.append(line.rstrip())
+                if len(self._stderr_tail) > 20:
+                    del self._stderr_tail[0]
+        except (OSError, ValueError):
+            if self.process is process:
+                self._set_fatal(ProtocolError("app-server stderr reader failed"))
 
     def _set_fatal(self, error: Exception) -> None:
         if self._fatal is None:
@@ -1314,6 +1327,11 @@ class AppServerTransport:
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait(timeout=2)
+        # Let both readers drain their own pipes before closing the streams.
+        # A restart must never let an old reader consume the new process's output.
+        for reader in self._readers:
+            reader.join(timeout=1.0)
+        self._readers.clear()
         for stream in (process.stdout, process.stderr):
             if stream is not None:
                 with contextlib.suppress(OSError):

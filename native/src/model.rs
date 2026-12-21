@@ -77,6 +77,9 @@ pub struct Job {
 }
 impl Job {
     pub fn from(p: &Value) -> R<Option<Job>> {
+        Self::from_source(p, read)
+    }
+    pub fn from_source(p: &Value, load: impl FnOnce(&Path) -> R<Value>) -> R<Option<Job>> {
         let r = &p["currentJob"];
         if r.is_null() {
             return Ok(None);
@@ -84,7 +87,7 @@ impl Job {
         let id = Uuid::parse_str(text(r, "jobId")?).map_err(|_| "JOB")?;
         let path = manifest(id)?;
         check(Path::new(text(r, "manifestPath")?) == path, "JOB")?;
-        let j = read(&path)?;
+        let j = load(&path)?;
         let target = &j["target"];
         let t = target["expiresAt"]
             .as_i64()

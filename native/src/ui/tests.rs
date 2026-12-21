@@ -17,6 +17,7 @@ unsafe fn snapshot(h: HWND, name: &str) {
         null_mut(),
         RDW_UPDATENOW | RDW_ALLCHILDREN | RDW_INVALIDATE,
     );
+    DwmFlush();
     std::fs::create_dir_all(&dir).unwrap();
     let mut r = std::mem::zeroed();
     assert_ne!(GetWindowRect(h, &mut r), 0);
@@ -27,6 +28,41 @@ unsafe fn snapshot(h: HWND, name: &str) {
     assert_ne!(PrintWindow(h, dc, 2), 0);
     let mut origin = POINT { x: 0, y: 0 };
     ClientToScreen(h, &mut origin);
+    // PrintWindow can return an earlier client surface after rapid DPI and
+    // language changes. Keep the native frame, then ask this window and its
+    // visible child controls to paint the current state into the capture DC.
+    let mut bounds: RECT = std::mem::zeroed();
+    GetClientRect(h, &mut bounds);
+    let saved = SaveDC(dc);
+    SetViewportOrgEx(dc, origin.x - r.left, origin.y - r.top, null_mut());
+    paint_client(h, &view(), dc, bounds, colors());
+    for id in (1..=7).chain([STATUS]) {
+        let ctl = GetDlgItem(h, id);
+        if ctl.is_null() || IsWindowVisible(ctl) == 0 {
+            continue;
+        }
+        let mut drawing: DRAWITEMSTRUCT = std::mem::zeroed();
+        drawing.CtlID = id as u32;
+        drawing.hwndItem = ctl;
+        drawing.hDC = dc;
+        if IsWindowEnabled(ctl) == 0 {
+            drawing.itemState = ODS_DISABLED;
+        }
+        GetClientRect(ctl, &mut drawing.rcItem);
+        let mut pos = POINT { x: 0, y: 0 };
+        ClientToScreen(ctl, &mut pos);
+        SetViewportOrgEx(dc, pos.x - r.left, pos.y - r.top, null_mut());
+        draw_control(&drawing, &view());
+    }
+    RestoreDC(dc, saved);
+    let mut primary = POINT { x: 30, y: 16 };
+    ClientToScreen(GetDlgItem(h, 2), &mut primary);
+    if !view().busy && view().emphasized(2) {
+        assert_ne!(
+            GetPixel(dc, primary.x - r.left, primary.y - r.top),
+            colors().bg
+        );
+    }
     if matches!(name, "starting" | "refreshing") {
         let x = origin.x - r.left + 18;
         let y = origin.y - r.top + 179;
@@ -34,8 +70,6 @@ unsafe fn snapshot(h: HWND, name: &str) {
     }
     // PrintWindow includes invisible resize margins. Only export the visible frame.
     let mut visible: RECT = std::mem::zeroed();
-    let mut bounds: RECT = std::mem::zeroed();
-    GetClientRect(h, &mut bounds);
     if DwmGetWindowAttribute(
         h,
         DWMWA_EXTENDED_FRAME_BOUNDS as _,
@@ -187,6 +221,15 @@ unsafe fn measure(h: HWND) {
     );
     assert!(after.0 <= before.0 + 2 && after.1 <= before.1 + 2);
 }
+unsafe fn localized_snapshots(h: HWND, name: &str) {
+    for (language, suffix) in [(0, "-en"), (1, "")] {
+        edit(|v| v.l = language);
+        frame(h);
+        layout(h);
+        check_fits(h);
+        snapshot(h, &format!("{name}{suffix}"));
+    }
+}
 unsafe fn check_fits(h: HWND) {
     let s = view();
     let dc = GetDC(h);
@@ -322,7 +365,7 @@ pub(super) unsafe fn exercise(h: HWND) {
     layout(h);
     snapshot(h, "english-paused");
     edit(|v| v.data = sample());
-    for scale in [96, 120, 144, 192] {
+    for scale in [96, 120, 144, 168, 192] {
         for lang in 0..5 {
             edit(|v| {
                 v.l = lang;
@@ -372,6 +415,46 @@ pub(super) unsafe fn exercise(h: HWND) {
     });
     layout(h);
     snapshot(h, "error");
+    for (name, data) in [
+        (
+            "time-kept",
+            json!({"enabled":true,"blocked":"TIME","time":"unknown","lastSync":"2029-12-31T09:30:00Z","schedule":{"processAtUtc":"2030-01-01T00:55:00Z","expiresAtUtc":"2030-01-01T01:00:00Z"}}),
+        ),
+        (
+            "time-none",
+            json!({"enabled":true,"blocked":"TIME","time":"unknown","lastSync":"2029-12-31T09:30:00Z"}),
+        ),
+        ("no-cli", json!({"enabled":true,"blocked":"NO_CLI"})),
+        (
+            "cli-kept",
+            json!({"enabled":true,"blocked":"CLI_PATH","schedule":sample()["schedule"]}),
+        ),
+    ] {
+        for scale in [120, 144, 192] {
+            edit(|v| {
+                v.data = data.clone();
+                v.details = true;
+                v.scale = scale;
+            });
+            frame(h);
+            layout(h);
+            check_fits(h);
+            let mut client = std::mem::zeroed();
+            GetClientRect(h, &mut client);
+            // We can scale content in this test, but Windows still paints the
+            // non-client frame at the actual monitor DPI of the HWND.
+            let border = |dpi| {
+                let mut frame: RECT = std::mem::zeroed();
+                assert_ne!(AdjustWindowRectExForDpi(&mut frame, STYLE, 0, 0, dpi), 0);
+                frame.right - frame.left
+            };
+            let extra = border(scale as u32) - border(GetDpiForWindow(h));
+            assert_eq!(client.right - extra, view().px(W), "{name} {scale}");
+            assert!(client.right >= view().px(434), "{name} {scale} clipped");
+        }
+        edit(|v| v.scale = 96);
+        localized_snapshots(h, name);
+    }
     edit(|v| {
         v.details = false;
         v.data = json!({"enabled":false});
@@ -421,7 +504,24 @@ pub(super) unsafe fn exercise(h: HWND) {
     frame(h);
     layout(h);
     snapshot(h, "setup");
-    edit(|v| v.setup = false);
+    edit(|v| {
+        v.msg = "MIGRATION";
+        v.data = json!({"interrupted":true});
+    });
+    layout(h);
+    assert_eq!(view().setup_action(), "checkRecovery");
+    localized_snapshots(h, "recovery-check");
+    edit(|v| {
+        v.msg = "";
+        v.data = json!({"recovery":true, "token":"preview", "schedule":sample()["schedule"]});
+    });
+    layout(h);
+    assert_eq!(view().setup_action(), "recover");
+    localized_snapshots(h, "recovery-ready");
+    edit(|v| {
+        v.data = sample();
+        v.setup = false;
+    });
     frame(h);
     // Exercise X and tray restore on our own HWND. Busy suppresses disk
     // refresh so this still never opens an installed policy or account.
@@ -474,6 +574,265 @@ fn check_state() {
     s.busy = false;
     s.data["blocked"] = json!("ACCOUNT");
     assert_eq!(s.effective(), "ACCOUNT");
+}
+
+fn blocked(code: &str, extra: Value) -> View {
+    let mut data = json!({"enabled":true,"blocked":code});
+    for (k, v) in extra.as_object().unwrap() {
+        data[k] = v.clone();
+    }
+    View {
+        data,
+        ..View::default()
+    }
+}
+
+#[test]
+fn cli_errors_name_the_next_step() {
+    for l in 0..5 {
+        let mut seen = Vec::new();
+        for code in ["NO_CLI", "CLI_VERSION", "CLI_PATH"] {
+            let mut s = blocked(code, json!({}));
+            s.l = l;
+            let (title, hint) = s.message();
+            assert_eq!(title, tr(l, code));
+            assert_eq!(hint, next_step(l, code).unwrap());
+            assert_ne!(hint, tr(l, "trouble"));
+            seen.push((title, hint));
+            // Setup has no Details pane, so it shows the step directly.
+            let setup = View {
+                setup: true,
+                msg: match code {
+                    "NO_CLI" => "NO_CLI",
+                    "CLI_VERSION" => "CLI_VERSION",
+                    _ => "CLI_PATH",
+                },
+                l,
+                ..View::default()
+            };
+            assert_eq!(setup.setup_hint(), next_step(l, code).unwrap());
+        }
+        seen.dedup();
+        assert_eq!(seen.len(), 3, "language {l}");
+    }
+    let other = blocked("ACCOUNT", json!({}));
+    assert_eq!(other.message().1, tr(0, "trouble"));
+    let setup = View {
+        setup: true,
+        msg: "WRITE",
+        ..View::default()
+    };
+    assert_eq!(setup.setup_hint(), "WRITE");
+}
+
+#[test]
+fn time_failure_separates_reservation_and_last_sync() {
+    let schedule =
+        json!({"processAtUtc":"2030-01-01T00:55:00Z","expiresAtUtc":"2030-01-01T01:00:00Z"});
+    let last = "2029-12-31T09:30:00Z";
+    let (time, day) = date(last);
+    for l in 0..5 {
+        let mut kept = blocked(
+            "TIME",
+            json!({"time":"unknown","lastSync":last,"schedule":schedule}),
+        );
+        kept.l = l;
+        assert!(kept.warning());
+        assert_eq!(kept.status_line(), tr(l, "TIME_KEPT"));
+        assert!(kept.tooltip().contains(tr(l, "TIME_KEPT")));
+        assert!(kept.tooltip().contains(&kept.due().0));
+        assert_eq!(kept.t(val(&kept.data, "time")), tr(l, "unknown"));
+        assert_ne!(tr(l, "unknown"), tr(l, "attention"));
+
+        let mut none = blocked("TIME", json!({"time":"unknown","lastSync":last}));
+        none.l = l;
+        assert_eq!(none.status_line(), tr(l, "attention"));
+        let (title, hint) = none.message();
+        assert_eq!(title, tr(l, "TIME"));
+        assert_eq!(
+            hint,
+            format!("{} · {} {day} {time}", tr(l, "waiting"), tr(l, "last"))
+        );
+        assert!(!none.tooltip().contains(tr(l, "TIME_KEPT")));
+
+        let mut first = blocked("TIME", json!({"time":"unknown"}));
+        first.l = l;
+        assert_eq!(
+            first.message().1,
+            format!("{} · {}", tr(l, "waiting"), tr(l, "never"))
+        );
+        assert_ne!(tr(l, "never"), tr(l, "last"));
+    }
+    // Other sync errors keep the existing wording.
+    let rpc = blocked("RPC", json!({"schedule":schedule}));
+    assert_eq!(rpc.status_line(), tr(0, "RPC"));
+    assert_eq!(rpc.message().1, tr(0, "trouble"));
+    // A clock failure stays quiet in the tray, as before.
+    let ready = View {
+        data: json!({"enabled":true,"schedule":schedule}),
+        ..View::default()
+    };
+    let kept = blocked("TIME", json!({"schedule":schedule}));
+    assert!(kept.notice(&ready).is_none());
+    let cli = blocked("NO_CLI", json!({"schedule":schedule}));
+    assert_eq!(cli.notice(&ready), Some("NO_CLI"));
+}
+
+#[test]
+fn dpi_scaling_keeps_logical_layout() {
+    assert_eq!((W, COMPACT, EXPANDED), (452, 254, 488));
+    for (scale, width, compact, expanded) in [
+        (96, 452, 254, 488),
+        (120, 565, 318, 610),
+        (144, 678, 381, 732),
+        (168, 791, 445, 854),
+        (192, 904, 508, 976),
+        (240, 1130, 635, 1220),
+    ] {
+        let mut s = View {
+            scale,
+            data: sample(),
+            ..View::default()
+        };
+        assert_eq!(s.px(W), width, "{scale}");
+        assert_eq!(s.px(s.target()), compact, "{scale}");
+        s.details = true;
+        assert_eq!(s.px(s.target()), expanded, "{scale}");
+        s.setup = true;
+        assert_eq!(s.target(), 200);
+        // Rounding never drifts more than one physical pixel from the exact
+        // scaled size, for the boxes used by paint() and layout_controls().
+        for (x, y, w, h) in [
+            (12, 81, 428, 26),
+            (26, 46, 402, 22),
+            (21, 2, 280, 27),
+            (26, 261, 142, 24),
+            (172, 361, 254, 24),
+            (18, 390, 203, 39),
+            (231, 432, 203, 39),
+        ] {
+            let r = s.rect(x, y, w, h);
+            let exact = |v: i32| v as f64 * scale as f64 / 96.0;
+            assert!(
+                ((r.right - r.left) as f64 - exact(w)).abs() <= 1.0,
+                "{scale} {x} {y}"
+            );
+            assert!(
+                ((r.bottom - r.top) as f64 - exact(h)).abs() <= 1.0,
+                "{scale} {x} {y}"
+            );
+        }
+    }
+}
+
+unsafe fn text_width(dc: HDC, s: &str, height: i32, bold: bool) -> i32 {
+    let f = CreateFontW(
+        -height,
+        0,
+        0,
+        0,
+        if bold { 600 } else { 400 },
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+        5,
+        0,
+        wide("Segoe UI").as_ptr(),
+    );
+    let prev = SelectObject(dc, f);
+    let mut r = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    DrawTextW(
+        dc,
+        wide(s).as_ptr(),
+        -1,
+        &mut r,
+        DT_CALCRECT | DT_NOPREFIX | DT_SINGLELINE,
+    );
+    SelectObject(dc, prev);
+    DeleteObject(f);
+    r.right - r.left
+}
+
+// Measures the new texts with the same font and boxes used by paint(), in a
+// memory DC owned by this test. No window is created.
+#[test]
+fn error_texts_fit_at_common_dpi() {
+    let schedule = json!({"processAtUtc":"2030-01-01T00:55:00Z"});
+    let last = json!({"time":"unknown","lastSync":"2029-12-31T09:30:00Z"});
+    unsafe {
+        let dc = CreateCompatibleDC(null_mut());
+        assert!(!dc.is_null());
+        for scale in [96, 120, 144, 168, 192, 240] {
+            for l in 0..5 {
+                let mut checks: Vec<(String, i32, bool, i32)> = Vec::new();
+                let message = |s: &View| {
+                    let (title, hint) = s.message();
+                    [(title.to_string(), 18, true, 428), (hint, 14, false, 428)]
+                };
+                for code in ["NO_CLI", "CLI_VERSION", "CLI_PATH"] {
+                    let mut s = blocked(code, json!({}));
+                    s.l = l;
+                    checks.extend(message(&s));
+                    s.setup = true;
+                    checks.push((s.t(code).into(), 17, true, 402));
+                    checks.push((next_step(l, code).unwrap().into(), 14, false, 402));
+                    let mut kept = blocked(code, json!({"schedule":schedule}));
+                    kept.l = l;
+                    checks.push((kept.status_line(), 14, true, 280));
+                }
+                for extra in [last.clone(), json!({"time":"unknown"})] {
+                    let mut s = blocked("TIME", extra);
+                    s.l = l;
+                    checks.extend(message(&s));
+                }
+                let mut kept = blocked("TIME", json!({"schedule":schedule}));
+                kept.l = l;
+                checks.push((kept.status_line(), 14, true, 280));
+                checks.push((tr(l, "last").into(), 14, false, 142));
+                checks.push((tr(l, "unknown").into(), 14, true, 254));
+                for key in [
+                    "MIGRATION",
+                    "recoverReady",
+                    "recovered",
+                    "NO_MIGRATION",
+                    "RECOVERY_CHANGED",
+                    "RECOVERY_TIME",
+                    "BACKUP",
+                ] {
+                    checks.push((tr(l, key).into(), 17, true, 402));
+                }
+                for key in [
+                    "migrationHint",
+                    "recoverJob",
+                    "recoverSettings",
+                    "recoveredHint",
+                ] {
+                    checks.push((tr(l, key).into(), 14, false, 402));
+                }
+                let s = View {
+                    scale,
+                    ..View::default()
+                };
+                for (text, size, bold, width) in checks {
+                    let measured = text_width(dc, &text, s.px(size), bold);
+                    assert!(
+                        measured <= s.px(width),
+                        "dpi {scale} language {l}: {text:?} {measured} > {}",
+                        s.px(width)
+                    );
+                }
+            }
+        }
+        DeleteDC(dc);
+    }
 }
 
 #[test]
