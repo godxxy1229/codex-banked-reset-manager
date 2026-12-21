@@ -1,4 +1,4 @@
-# Windows native beta
+# Windows native manager · v3.0.0-beta.4
 
 The same x64 executable is the installer, manager, tray and scheduled guard.
 The window is optional. There is no UI startup task, permanent Codex process,
@@ -10,8 +10,13 @@ for two fresh account and reset reads, before and after registration. It closes
 the session when the check ends. The activity bar shows work, not a percentage,
 and stops animating while minimized or hidden. Pausing clears the scheduled
 times; it does not delete an available reset from the account.
-The header doubles as a drag handle; high contrast uses the system title bar.
-System language, theme and animation settings are respected.
+Windows manages the title bar, system menu, borders and caption buttons.
+The executable embeds a monochrome reset clock icon in 11 sizes from 16 to 256 px.
+Details expands or collapses over about 140 ms using the native window frame.
+It switches immediately with animations disabled, high contrast or no DWM composition.
+F5 refreshes the schedule or runs a status check when paused.
+Closing the manager hides it in the tray. System language,
+theme, high contrast and animation settings are respected.
 The display language can be overridden (English, Korean, Japanese, simplified or traditional Chinese).
 
 ## Build and test
@@ -32,10 +37,14 @@ The transport tests use the Python launcher and Python 3.13 to run
 The optional COM tests `scheduler_rollback` and `retire_before_selecting_successor`
 run with `cargo test --locked <test_name> -- --ignored`. Each creates and
 removes an isolated Task Scheduler folder and uses a temporary directory.
-The preview window has fixed sample data and cannot redeem anything.
+Preview uses sample data in the system language. Pause and Start switch
+between sample states in memory. No account or scheduled task is accessed.
+The Windows SDK resource compiler (`rc.exe`) must be on PATH or under the
+Windows SDK installation directory for the x64 build.
 On an interactive desktop with composition enabled and high contrast off,
 `cargo test --locked windows_preview -- --ignored --nocapture` checks the
-frame, transitions, localized buttons and DPI scaling and exports sample PNGs.
+standard frame, icon dimensions, localized buttons and DPI scaling. It measures
+100 detail toggles and exports sample PNGs under `target/ui-review/system/`.
 To package an unsigned Windows build with local paths remapped, run
 `pwsh -File .\native\package.ps1` from the repository root. The EXE
 and SHA256SUMS.txt are written to `dist/`.
@@ -93,8 +102,12 @@ Do not share local state files or backups.
   shortcut. A live dispatch is never forcibly terminated. Retry after it exits
   if busy. Disabled task records, binaries, settings and history remain on disk.
 - **Details → Open log folder** opens the local logs. The app appends events
-  to `logs/native.jsonl` without automatic rotation. Time or connection failures may clear
-  on the next check. A lost response is never retried by a new process.
+  to `logs/native.jsonl`. Each write prunes events older than 90 days, then
+  removes the oldest records above a shared 2 MB (2,000,000 bytes) limit.
+  This covers native, legacy manager and per-job JSONL logs in the Windows log
+  folder. Policy, reservations and installation backups are separate.
+  Time or connection failures may clear on the next check. A lost response
+  is never retried by a new process.
 
 ## 한국어 복구 안내
 
@@ -104,4 +117,6 @@ Do not share local state files or backups.
 돌아간 뒤 예약을 다시 확인하세요. 이미 사용 요청을 보낸 뒤에는 과거 예약을 임의로
 복원하지 마세요. **상세 정보 → 앱 제거…**는 확인 후 자동 사용을 중지하고 ManagerSync와
 바로가기를 제거하며, 기록과 설치 파일은 보존합니다. **로그 폴더 열기**에서 확인할 수
-있는 `logs/native.jsonl`은 자동으로 정리되지 않습니다.
+있는 `logs/native.jsonl`과 이전 Windows 관리 앱의 로그는 새 기록을 쓸 때마다
+최근 90일분만 보관합니다. 합계가 2MB(2,000,000바이트)를 넘으면 오래된 기록부터
+정리합니다. 설정, 예약 정보 및 설치 백업은 정리하지 않습니다.

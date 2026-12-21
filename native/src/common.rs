@@ -90,23 +90,8 @@ pub fn text<'a>(v: &'a Value, k: &str) -> R<&'a str> {
         .filter(|s| !s.trim().is_empty())
         .ok_or("SHAPE")
 }
-pub fn log(event: &str, code: &str) {
-    if let Ok(r) = root() {
-        let p = r.join("logs");
-        let _ = fs::create_dir_all(&p);
-        if let Ok(mut f) = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(p.join("native.jsonl"))
-        {
-            let _ = writeln!(
-                f,
-                "{}",
-                serde_json::json!({"atUtc":utc(now()),"event":event,"code":code})
-            );
-        }
-    }
-}
+mod logs;
+pub use logs::log;
 pub fn hidden(p: &Path) -> Command {
     let mut c = Command::new(p);
     c.creation_flags(0x08000000)
