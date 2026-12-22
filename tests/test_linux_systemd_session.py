@@ -489,23 +489,26 @@ class SystemdUserSessionTests(unittest.TestCase):
             "the fired timer never became elapsed",
         )
 
-        def assert_fired(*, monotonic_known: bool) -> None:
+        def assert_fired() -> tuple[int, str]:
             state = self._job_timer_state()
             self.assertEqual(state["SubState"], "elapsed")
             self.assertEqual(state["NextElapseUSecRealtime"], "")
             self.assertEqual(state["NextElapseUSecMonotonic"], "infinity")
-            self.assertEqual(state["LastTriggerUSecMonotonic"] != "0", monotonic_known)
             stamp = guard._parse_systemd_utc_timestamp(state["LastTriggerUSec"])
             self.assertGreaterEqual(stamp, trigger)
             with self.assertRaisesRegex(guard.GuardError, "schedule state changed"):
                 guard._validate_restarted_timer_stamp(self.job_timer, manifest)
+            return stamp, state["LastTriggerUSecMonotonic"]
 
-        assert_fired(monotonic_known=True)
+        fired = assert_fired()
+        self.assertNotIn(fired[1], ("", "0", "infinity"))
         installer._systemctl("restart", self.job_timer)
-        # Only the stamp file remembers the trigger now, as after a new login.
-        assert_fired(monotonic_known=False)
+        # A restart can retain the original monotonic timestamp or reload
+        # only the persistent wall-clock stamp. Neither may be a new firing.
+        restarted = assert_fired()
+        self.assertIn(restarted, (fired, (fired[0], "0")))
         time.sleep(2)
-        assert_fired(monotonic_known=False)
+        self.assertEqual(assert_fired(), restarted)
         self.assertEqual(self.job_marker.read_text(encoding="utf-8"), "ran\n")
 
 
