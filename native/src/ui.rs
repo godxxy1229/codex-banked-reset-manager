@@ -2,6 +2,7 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 #[cfg(test)]
 mod tests;
+mod watch;
 use crate::{
     common::*,
     controller,
@@ -18,8 +19,7 @@ use std::{
 use windows_sys::Win32::{
     Foundation::*,
     Graphics::{Dwm::*, Gdi::*},
-    Storage::FileSystem::*,
-    System::{LibraryLoader::*, Registry::*, Threading::*},
+    System::{LibraryLoader::*, Registry::*},
     UI::{
         Accessibility::*,
         Controls::{
@@ -42,6 +42,7 @@ const UPDATE: u32 = WM_APP + 4;
 const STAGE: u32 = WM_APP + 5;
 const PROGRESS_TIMER: usize = 713;
 const DETAILS_TIMER: usize = 714;
+const CUTOFF_TIMER: usize = 715;
 const SLIDE_MS: u128 = 140;
 
 #[derive(Clone, Copy)]
@@ -81,6 +82,7 @@ struct View {
     block_notices: std::collections::HashMap<String, Instant>,
     icon: bool,
     msg: &'static str,
+    pause_error: Option<&'static str>,
     taskbar: u32,
     scale: i32,
 }
@@ -107,7 +109,12 @@ fn indicators() {
     assert_eq!(mix(0xabcdef, 0x123456, 255), 0x123456)
 }
 thread_local! {static UI:RefCell<View>=RefCell::default();}
-static RESULT: Mutex<Option<(&'static str, R<Value>)>> = Mutex::new(None);
+struct Completion {
+    op: &'static str,
+    result: R<Value>,
+    data: Value,
+}
+static RESULT: Mutex<Option<Completion>> = Mutex::new(None);
 fn view() -> View {
     UI.with_borrow(Clone::clone)
 }
@@ -136,20 +143,109 @@ impl View {
     fn due(&self) -> (String, String) {
         date(val(&self.data["schedule"], "processAtUtc"))
     }
+    fn elapsed(&self) -> bool {
+        self.on() && self.data["windowClosed"] == true
+    }
+    fn scheduled(&self) -> bool {
+        self.on() && !self.elapsed() && self.data["schedule"].is_object()
+    }
+    fn held(&self) -> bool {
+        controller::reservation_status(&self.data) == "BLOCKED"
+    }
+    fn schedule_label(&self) -> &'static str {
+        self.t(if self.held() {
+            "onHold"
+        } else if self.data["blocked"].is_string() {
+            "kept"
+        } else {
+            "next"
+        })
+    }
+    fn cleanup_pending(&self) -> bool {
+        self.data["pausePending"] == true
+    }
+    fn previous_problem(&self) -> bool {
+        !self.provisional()
+            && !self.elapsed()
+            && !self.scheduled()
+            && matches!(val(&self.data, "lastResult"), "FAILED" | "INDETERMINATE")
+    }
+    fn previous_hint(&self) -> String {
+        format!("{} · {}", self.t("result"), self.result_line())
+    }
+    fn pause_status(&self) -> &'static str {
+        match self.data["enabled"].as_bool() {
+            Some(true) => "pauseFailed",
+            Some(false) => "pausePartial",
+            None => "pauseUnknown",
+        }
+    }
+    fn pause_completed(&mut self, error: Option<&'static str>) {
+        self.pause_error = error.or_else(|| (self.data["enabled"] != false).then_some("POLICY"));
+    }
+    fn result_line(&self) -> String {
+        let code = val(&self.data, "lastFailureCode");
+        let result = val(&self.data, "lastResult");
+        let (key, expiry) = if self.elapsed() {
+            ("pending", val(&self.data["schedule"], "expiresAtUtc"))
+        } else {
+            let key = match (result, code) {
+                _ if self.provisional() => "pending",
+                ("DISARMED", controller::REMOVED) => "removed",
+                ("DISARMED", "PAUSED") => "off",
+                ("NO_ACTION", "CUTOFF") => "cutoff",
+                ("MISSED", _) => "pending",
+                ("", _) => return "—".into(),
+                _ => result,
+            };
+            (key, val(&self.data, "lastResultExpiresAtUtc"))
+        };
+        let (_, day) = date(expiry);
+        if day.is_empty() {
+            self.t(key).into()
+        } else {
+            format!("{day} · {}", self.t(key))
+        }
+    }
+    fn detail_code(&self) -> Option<&str> {
+        if let Some(code) = self.pause_error {
+            Some(code)
+        } else if self.warning() {
+            Some(self.effective())
+        } else if !self.elapsed()
+            && matches!(val(&self.data, "lastResult"), "FAILED" | "INDETERMINATE")
+        {
+            self.data["lastFailureCode"]
+                .as_str()
+                .filter(|code| !self.provisional() || *code != "UNCONFIRMED")
+        } else {
+            None
+        }
+    }
     fn effective(&self) -> &str {
         if self.busy {
-            if self.progress.is_some() {
+            if self.progress.is_some() || self.stage == "pausing" {
                 self.stage
             } else {
                 "busy"
             }
-        } else if !self.msg.is_empty() {
+        } else if self.pause_error.is_some() {
+            self.pause_status()
+        } else if self.cleanup_pending() && matches!(self.msg, "" | "ok" | "PAUSE_PENDING") {
+            "PAUSE_PENDING"
+        } else if !self.msg.is_empty()
+            && !(self.msg == "ok" && (self.elapsed() || self.data["blocked"].is_string()))
+        {
             self.msg
         } else if let Some(s) = self.data["blocked"].as_str() {
             s
         } else if self.setup {
             if self.data["recovered"] == true {
-                "recovered"
+                if self.data["settingsOnly"] == true {
+                    "restoredPaused"
+                } else {
+                    "recovered"
+                }
             } else if self.data["recovery"] == true {
                 "recoverReady"
             } else if self.data["ready"] == true {
@@ -161,8 +257,12 @@ impl View {
             "off"
         } else if self.provisional() {
             "pending"
-        } else if self.data["schedule"].is_object() {
+        } else if self.elapsed() {
+            "elapsed"
+        } else if self.scheduled() {
             "ready"
+        } else if self.data["lastResult"] == "MISSED" {
+            "MISSED"
         } else {
             "waiting"
         }
@@ -197,9 +297,11 @@ impl View {
         match self.effective() {
             "ready" => format!("{} · {}", self.t("on"), self.t("ready")),
             "off" => self.t("resumeHint").into(),
+            "PAUSE_PENDING" => self.t("pausedTitle").into(),
             "waiting" | "pending" => self.t("on").into(),
-            "TIME" if self.data["schedule"].is_object() => self.t("TIME_KEPT").into(),
-            _ if self.warning() && !self.data["schedule"].is_object() => self.t("attention").into(),
+            "TIME" if self.elapsed() || self.scheduled() => self.t(self.summary_key()).into(),
+            "elapsed" | "MISSED" => self.t("on").into(),
+            _ if self.warning() && !self.scheduled() => self.t("attention").into(),
             key => self.t(key).into(),
         }
     }
@@ -207,7 +309,9 @@ impl View {
     // dispatched by its scheduled task. Say which of the two applies.
     fn summary_key(&self) -> &str {
         match self.effective() {
-            "TIME" if self.data["schedule"].is_object() => "TIME_KEPT",
+            "TIME" if self.elapsed() => "clockCheck",
+            "TIME" if self.scheduled() => "TIME_KEPT",
+            "elapsed" => "MISSED",
             key => key,
         }
     }
@@ -225,6 +329,12 @@ impl View {
         let key = self.effective();
         if self.starting {
             (self.t("starting"), self.t("startHint").into())
+        } else if key == "PAUSE_PENDING" {
+            (self.t("cleanupTitle"), self.t("cleanupHint").into())
+        } else if key == "pausing" {
+            (self.t(key), String::new())
+        } else if key == "TIME" && self.elapsed() {
+            (self.t("clockCheck"), self.last_success())
         } else if self.warning() {
             let hint = if key == "TIME" {
                 format!("{} · {}", self.t("waiting"), self.last_success())
@@ -234,8 +344,24 @@ impl View {
                     .into()
             };
             (self.t(key), hint)
+        } else if matches!(key, "elapsed" | "MISSED") {
+            let expiry = if self.elapsed() {
+                val(&self.data["schedule"], "expiresAtUtc")
+            } else {
+                val(&self.data, "lastResultExpiresAtUtc")
+            };
+            let (time, day) = date(expiry);
+            (
+                self.t("elapsed"),
+                format!("{day} {time} · {}", self.t("pending")),
+            )
         } else if self.provisional() {
             (self.t("pending"), self.t("auto").into())
+        } else if self.previous_problem() {
+            (
+                self.t(if self.on() { "waiting" } else { "pausedTitle" }),
+                self.previous_hint(),
+            )
         } else if self.on() {
             (self.t("waiting"), self.t("auto").into())
         } else {
@@ -246,12 +372,14 @@ impl View {
     fn setup_hint(&self) -> &str {
         let key = self.effective();
         if key == "recoverReady" {
-            self.t(if self.data["schedule"].is_object() {
+            self.t(if self.data["settingsOnly"] == true {
+                "recoverExpiredHint"
+            } else if self.data["schedule"].is_object() {
                 "recoverJob"
             } else {
                 "recoverSettings"
             })
-        } else if key == "recovered" {
+        } else if matches!(key, "recovered" | "restoredPaused") {
             self.t("recoveredHint")
         } else if self.warning() {
             next_step(self.l, key).unwrap_or(key)
@@ -263,7 +391,11 @@ impl View {
     }
     fn setup_action(&self) -> &'static str {
         if self.data["recovery"] == true && self.data["token"].is_string() {
-            "recover"
+            if self.data["settingsOnly"] == true {
+                "recoverPaused"
+            } else {
+                "recover"
+            }
         } else if self.data["interrupted"] == true || self.msg == "MIGRATION" {
             "checkRecovery"
         } else if self.data["ready"] == true {
@@ -292,7 +424,13 @@ impl View {
         )
     }
     fn check_label(&self) -> &'static str {
-        self.t(if self.on() { "check" } else { "statusCheck" })
+        self.t(if self.cleanup_pending() {
+            "finishPause"
+        } else if self.on() {
+            "check"
+        } else {
+            "statusCheck"
+        })
     }
     fn warning(&self) -> bool {
         !self.busy
@@ -301,16 +439,20 @@ impl View {
                 "ok" | "ready"
                     | "waiting"
                     | "off"
+                    | "PAUSE_PENDING"
                     | "setup"
                     | "pending"
+                    | "elapsed"
+                    | "MISSED"
                     | "recoverReady"
                     | "recovered"
+                    | "restoredPaused"
             )
     }
     fn emphasized(&self, id: u32) -> bool {
         if self.setup {
             id == 2
-        } else if self.warning() {
+        } else if self.warning() || self.cleanup_pending() {
             id == 1
         } else {
             !self.on() && id == 2
@@ -344,10 +486,22 @@ impl View {
         }
     }
     fn tooltip(&self) -> String {
-        let mut tip = format!("Codex · {}", self.t(self.summary_key()));
-        if self.data["schedule"].is_object() {
+        let key = self.summary_key();
+        let mut tip = if self.data["enabled"] == false
+            && !matches!(key, "off" | "pausePartial" | "PAUSE_PENDING")
+        {
+            format!("Codex · {} · {}", self.t("off"), self.t(key))
+        } else {
+            format!("Codex · {}", self.t(key))
+        };
+        if self.scheduled() {
             let (time, day) = self.due();
+            if self.data["blocked"].is_string() && key != "TIME_KEPT" {
+                tip.push_str(&format!(" · {}", self.schedule_label()));
+            }
             tip.push_str(&format!(" · {day} {time}"));
+        } else if self.previous_problem() && !self.busy {
+            tip.push_str(&format!(" · {}", self.previous_hint()));
         }
         tip
     }
@@ -575,7 +729,10 @@ unsafe fn paint_client(hwnd: HWND, s: &View, dst: HDC, dirty: RECT, c: Colors) {
     };
     let block = |x, y, w, h, col| shape(dc, s.rect(x, y, w, h), col, col, s.px(h));
     let key = s.effective();
-    let ok = matches!(key, "ok" | "ready" | "recovered" | "recoverReady");
+    let ok = matches!(
+        key,
+        "ok" | "ready" | "recovered" | "recoverReady" | "restoredPaused"
+    );
     let warn = s.warning();
     let tone = if warn {
         c.warn
@@ -588,14 +745,26 @@ unsafe fn paint_client(hwnd: HWND, s: &View, dst: HDC, dirty: RECT, c: Colors) {
         txt(26, 17, 402, 25, s.t(key), 17, true, tone, 0);
         txt(26, 46, 402, 22, s.setup_hint(), 14, false, c.sub, 0);
     } else {
-        let scheduled = s.data["schedule"].is_object();
+        let scheduled = s.scheduled();
         if scheduled {
             let (start, day) = s.due();
             let (end, expires) = date(val(&s.data["schedule"], "expiresAtUtc"));
-            txt(26, 23, 157, 22, s.t("next"), 14, false, c.sub, 0);
+            let held = s.held();
+            let ink = if held { c.sub } else { c.fg };
+            txt(
+                26,
+                23,
+                157,
+                22,
+                s.schedule_label(),
+                14,
+                held,
+                if held { c.warn } else { c.sub },
+                0,
+            );
             txt(268, 23, 158, 22, s.t("expires"), 14, false, c.sub, DT_RIGHT);
-            txt(24, 44, 151, 53, &start, 41, true, c.fg, 0);
-            txt(278, 51, 149, 46, &end, 31, true, c.fg, DT_RIGHT);
+            txt(24, 44, 151, 53, &start, 41, true, ink, 0);
+            txt(278, 51, 149, 46, &end, 31, true, ink, DT_RIGHT);
             txt(27, 102, 159, 21, &day, 14, false, c.sub, 0);
             txt(267, 102, 159, 21, &expires, 14, false, c.sub, DT_RIGHT);
             block(189, 84, 74, 2, c.line);
@@ -604,7 +773,7 @@ unsafe fn paint_client(hwnd: HWND, s: &View, dst: HDC, dirty: RECT, c: Colors) {
                 51,
                 134,
                 23,
-                s.t("minutes"),
+                if held { "" } else { s.t("minutes") },
                 13,
                 false,
                 c.sub,
@@ -632,15 +801,7 @@ unsafe fn paint_client(hwnd: HWND, s: &View, dst: HDC, dirty: RECT, c: Colors) {
             let field = |k: &str| d[k].as_str().map(|v| s.t(v)).unwrap_or("—");
             let rows = [
                 (s.t("last"), format!("{b} {a}")),
-                (
-                    s.t("result"),
-                    if s.provisional() {
-                        s.t("pending")
-                    } else {
-                        field("lastResult")
-                    }
-                    .to_string(),
-                ),
+                (s.t("result"), s.result_line()),
                 (s.t("time"), field("time").to_string()),
                 ("Codex CLI", val(d, "cli").replace("codex-cli ", "")),
             ];
@@ -653,12 +814,13 @@ unsafe fn paint_client(hwnd: HWND, s: &View, dst: HDC, dirty: RECT, c: Colors) {
                     txt(26, y, 402, 24, hint, 14, false, c.fg, 0);
                     continue;
                 }
-                txt(26, y, 142, 24, k, 14, false, c.sub, 0);
-                txt(172, y, 254, 24, v, 14, true, c.fg, DT_RIGHT);
+                let split = if idx == 1 { 134 } else { 172 };
+                txt(26, y, split - 30, 24, k, 14, false, c.sub, 0);
+                txt(split, y, 426 - split, 24, v, 14, true, c.fg, DT_RIGHT);
             }
-            if warn {
+            if let Some(code) = s.detail_code() {
                 txt(26, 361, 142, 24, s.t("errorCode"), 14, false, c.sub, 0);
-                txt(172, 361, 254, 24, key, 14, true, c.warn, DT_RIGHT);
+                txt(172, 361, 254, 24, code, 14, true, c.warn, DT_RIGHT);
             }
         }
     }
@@ -829,7 +991,7 @@ unsafe fn update_status(h: HWND, s: &View) {
     }
     let ctl = GetDlgItem(h, STATUS);
     let mut text = s.tooltip();
-    if s.data["schedule"].is_object() {
+    if s.scheduled() {
         let (time, day) = date(val(&s.data["schedule"], "expiresAtUtc"));
         text.push_str(&format!(" · {} {day} {time}", s.t("expires")));
     }
@@ -904,7 +1066,8 @@ unsafe fn layout_controls(h: HWND, details_only: bool) {
                 SetWindowTextW(ctl, wide(t).as_ptr());
             }
             MoveWindow(ctl, s.px(x), s.px(y), s.px(w), s.px(ht), 0);
-            let available = !s.busy || matches!(i, 3 | 5 | 6);
+            let available = (!s.busy || matches!(i, 3 | 5 | 6))
+                && (i != 2 || s.setup || s.data["enabled"].is_boolean());
             EnableWindow(ctl, available as _);
             if i >= 4 {
                 let style = GetWindowLongW(ctl, GWL_STYLE) as u32;
@@ -979,6 +1142,9 @@ unsafe fn tray(h: HWND, remove: bool, notice: Option<&str>) -> bool {
     ok
 }
 unsafe fn popup(h: HWND, langs: bool) {
+    if !langs {
+        refresh();
+    }
     let s = view();
     let m = CreatePopupMenu();
     if langs {
@@ -991,15 +1157,22 @@ unsafe fn popup(h: HWND, langs: bool) {
             );
         }
     } else {
+        if s.pause_error.is_some() {
+            AppendMenuW(m, MF_GRAYED, 0, wide(s.t(s.pause_status())).as_ptr());
+            AppendMenuW(m, MF_SEPARATOR, 0, null());
+        }
         for (i, t) in [
             (10, s.t("open")),
-            (1, s.check_label()),
-            (2, s.primary()),
+            (if s.cleanup_pending() { 14 } else { 1 }, s.check_label()),
+            // Bind the requested action when the menu opens. A refresh during
+            // TrackPopupMenu must never turn a pause click into an enable.
+            (if s.on() { 12 } else { 13 }, s.primary()),
             (11, s.t("exit")),
         ] {
             AppendMenuW(
                 m,
-                if s.busy && i < 3 {
+                if (s.busy && i != 10) || (matches!(i, 12 | 13) && !s.data["enabled"].is_boolean())
+                {
                     MF_GRAYED
                 } else {
                     MF_STRING
@@ -1038,7 +1211,12 @@ unsafe fn refresh_tip(h: HWND) {
     if tip.is_null() {
         return;
     }
-    let mut value = wide(view().t("checkTip"));
+    let s = view();
+    let mut value = wide(s.t(if s.cleanup_pending() {
+        "cleanupHint"
+    } else {
+        "checkTip"
+    }));
     let mut info: TTTOOLINFOW = std::mem::zeroed();
     info.cbSize = size_of_val(&info) as _;
     info.hwnd = h;
@@ -1071,11 +1249,15 @@ unsafe fn worker(h: HWND, op: &'static str) {
     if s.busy || s.preview {
         return;
     }
+    watch::invalidate();
     edit(|v| {
         v.busy = true;
+        v.pause_error = None;
         v.progress = matches!(op, "check" | "enable").then(Instant::now);
         v.starting = op == "enable";
-        v.stage = if v.starting {
+        v.stage = if matches!(op, "pause" | "finishPause") {
+            "pausing"
+        } else if v.starting {
             "verifying"
         } else if !v.on() {
             "busy"
@@ -1085,39 +1267,85 @@ unsafe fn worker(h: HWND, op: &'static str) {
         v.msg = ""
     });
     animate_progress(h, IsWindowVisible(h) != 0 && IsIconic(h) == 0);
+    if matches!(op, "pause" | "finishPause") {
+        tray(h, false, None);
+    }
     layout(h);
     UpdateWindow(h);
     let hwnd = h as usize;
     std::thread::spawn(move || {
         let r = match op {
+            "finishPause" => controller::finish_pending().map(|()| Value::Null),
             "checkRecovery" => crate::install::check_recovery(),
             "recover" => text(&s.data, "token").and_then(|token| {
                 crate::install::recover(Some(token))?;
                 Ok(json!({"recovered":true}))
             }),
+            "recoverPaused" => text(&s.data, "token").and_then(|token| {
+                crate::install::recover_settings(token)?;
+                Ok(json!({"recovered":true,"settingsOnly":true}))
+            }),
             _ => crate::command(&[op], &|stage| {
                 PostMessageW(hwnd as _, STAGE, stage as usize, 0);
             }),
         };
-        *RESULT.lock().unwrap() = Some((op, r));
+        let data = if s.setup || op == "uninstall" && r.is_ok() {
+            Value::Null
+        } else {
+            read_view()
+        };
+        *RESULT.lock().unwrap() = Some(Completion {
+            op,
+            result: r,
+            data,
+        });
         PostMessageW(hwnd as _, DONE, 0, 0);
     });
 }
 fn read_view() -> Value {
     controller::status().unwrap_or_else(|e| json!({"blocked":e}))
 }
-unsafe fn refresh(h: HWND) {
+// A one-shot display update, even when the scheduler never wrote a result.
+// Recompute after clock changes and resume. No periodic polling or sync.
+unsafe fn cutoff_timer(h: HWND) {
+    KillTimer(h, CUTOFF_TIMER);
+    let s = view();
+    if !s.preview
+        && !s.setup
+        && s.scheduled()
+        && let Ok(at) = epoch(val(&s.data["schedule"], "cutoffAtUtc"))
+    {
+        let ms = ((at - now()) * 1000).clamp(100, i32::MAX as i64);
+        SetTimer(h, CUTOFF_TIMER, ms as u32, None);
+    }
+}
+fn refresh() {
+    if UI.with_borrow(|s| !s.preview && !s.setup && !s.busy) {
+        watch::request();
+    }
+}
+unsafe fn apply_update(h: HWND) {
+    let Some(d) = watch::take() else { return };
     let s = view();
     if s.preview || s.setup || s.busy {
         return;
     }
-    let d = read_view();
     if s.data != d {
         edit(|v| {
+            if v.data["enabled"].is_boolean()
+                && d["enabled"].is_boolean()
+                && (v.data["enabled"] != d["enabled"]
+                    || v.data["pausePending"] != d["pausePending"])
+            {
+                v.pause_error = None;
+            }
             v.data = d;
             v.msg = ""
         });
         let new = view();
+        if s.cleanup_pending() != new.cleanup_pending() {
+            refresh_tip(h);
+        }
         let notice = if IsWindowVisible(h) == 0 || IsIconic(h) != 0 {
             new.notice(&s)
         } else {
@@ -1133,12 +1361,13 @@ unsafe fn refresh(h: HWND) {
         }
         layout(h)
     }
+    cutoff_timer(h);
 }
 unsafe fn show(h: HWND) {
     ShowWindow(h, SW_RESTORE);
     SetForegroundWindow(h);
     layout(h);
-    refresh(h);
+    refresh();
 }
 unsafe fn link(h: HWND, path: &str) {
     ShellExecuteW(
@@ -1241,16 +1470,25 @@ unsafe fn action(h: HWND, i: usize) {
         }
         1 => {
             if !s.busy {
-                let latest = read_view();
-                edit(|v| v.data = latest);
-                worker(h, "check")
+                worker(
+                    h,
+                    if s.cleanup_pending() {
+                        "finishPause"
+                    } else {
+                        "check"
+                    },
+                )
             }
         }
         2 if s.setup && !s.busy => {
             let op = s.setup_action();
-            if op == "recover" {
-                let mut message = String::from(s.t("confirmRecovery"));
-                if s.data["schedule"].is_object() {
+            if matches!(op, "recover" | "recoverPaused") {
+                let mut message = String::from(s.t(if op == "recoverPaused" {
+                    "confirmPaused"
+                } else {
+                    "confirmRecovery"
+                }));
+                if op == "recover" && s.data["schedule"].is_object() {
                     let (time, day) = s.due();
                     message.push_str(&format!("\n\n{} · {day} {time}", s.t("next")));
                 }
@@ -1267,7 +1505,7 @@ unsafe fn action(h: HWND, i: usize) {
             worker(h, op)
         }
         2 if s.setup => {}
-        2 => worker(h, if s.on() { "pause" } else { "enable" }),
+        2 if s.data["enabled"].is_boolean() => worker(h, if s.on() { "pause" } else { "enable" }),
         3 if s.setup => link(h, "https://developers.openai.com/codex/cli/"),
         3 => toggle(h),
         4 => worker(h, "doctor"),
@@ -1289,6 +1527,9 @@ unsafe fn action(h: HWND, i: usize) {
             }
         }
         10 => show(h),
+        12 if !s.setup && s.on() => worker(h, "pause"),
+        13 if !s.setup && s.data["enabled"] == false => worker(h, "enable"),
+        14 if !s.setup && s.cleanup_pending() => worker(h, "finishPause"),
         11 => {
             if !s.busy {
                 DestroyWindow(h);
@@ -1332,6 +1573,15 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
             return DefWindowProcW(h, msg, w, l);
         }
         WM_TIMER if w == DETAILS_TIMER => slide_tick(h),
+        WM_TIMER if w == CUTOFF_TIMER => {
+            KillTimer(h, CUTOFF_TIMER);
+            refresh();
+        }
+        WM_TIMECHANGE => refresh(),
+        WM_POWERBROADCAST if w == PBT_APMRESUMEAUTOMATIC as usize => {
+            refresh();
+            return 1;
+        }
         WM_TIMER if w == PROGRESS_TIMER => {
             if UI.with_borrow(|v| v.moving) {
                 InvalidateRect(h, &strip(&view()), 0);
@@ -1397,6 +1647,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
             }
         }
         WM_DESTROY => {
+            KillTimer(h, CUTOFF_TIMER);
             stop_slide(h);
             animate_progress(h, false);
             tray(h, true, None);
@@ -1404,14 +1655,25 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
         }
         ICON => match l as u32 {
             WM_LBUTTONDBLCLK => show(h),
+            NIN_BALLOONUSERCLICK => {
+                stop_slide(h);
+                edit(|v| v.details = true);
+                show(h);
+            }
             WM_RBUTTONUP => popup(h, false),
             _ => {}
         },
         RESTORE => show(h),
-        UPDATE => refresh(h),
+        UPDATE => apply_update(h),
         DONE => {
             let result = RESULT.lock().unwrap().take();
-            if let Some((op, r)) = result {
+            if let Some(Completion {
+                op,
+                result: r,
+                data,
+            }) = result
+            {
+                watch::invalidate();
                 animate_progress(h, false);
                 edit(|v| {
                     v.busy = false;
@@ -1443,16 +1705,29 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
                             Ok(data) => data,
                             Err("NO_MIGRATION") => Value::Null,
                             Err("MIGRATION") => json!({"interrupted":true}),
-                            Err(_) if matches!(op, "recover" | "checkRecovery") => {
+                            Err(_)
+                                if matches!(op, "recover" | "recoverPaused" | "checkRecovery") =>
+                            {
                                 json!({"interrupted":true})
                             }
                             Err(_) => Value::Null,
                         };
                     });
                 } else if !view().setup {
-                    let data = read_view();
-                    edit(|v| v.data = data);
+                    let was_pending = view().cleanup_pending();
+                    edit(|v| {
+                        v.data = data;
+                        if matches!(op, "pause" | "finishPause") {
+                            v.pause_completed(r.err());
+                        }
+                    });
+                    if was_pending != view().cleanup_pending() {
+                        refresh_tip(h);
+                    }
+                    cutoff_timer(h);
                     tray(h, false, None);
+                    // Catch external changes that overlapped the command.
+                    refresh();
                 }
                 layout(h)
             }
@@ -1466,27 +1741,6 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
         _ => return DefWindowProcW(h, msg, w, l),
     }
     0
-}
-fn watch(h: HWND) -> R<()> {
-    let dir = wide(string(&root()?)?);
-    let hwnd = h as usize;
-    std::thread::spawn(move || unsafe {
-        let ev = FindFirstChangeNotificationW(
-            dir.as_ptr(),
-            1,
-            FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE,
-        );
-        if ev == INVALID_HANDLE_VALUE {
-            return;
-        }
-        while WaitForSingleObject(ev, INFINITE) == WAIT_OBJECT_0 {
-            if FindNextChangeNotification(ev) == 0 || PostMessageW(hwnd as _, UPDATE, 0, 0) == 0 {
-                break;
-            }
-        }
-        FindCloseChangeNotification(ev);
-    });
-    Ok(())
 }
 // LR_SHARED keeps module icons alive for the lifetime of this process.
 unsafe fn clock_icon(dpi: u32, small: bool) -> HICON {
@@ -1672,7 +1926,8 @@ pub fn run(preview: bool) -> R<()> {
         if setup {
             worker(h, "preflight")
         } else if !preview {
-            watch(h)?
+            watch::start(h)?;
+            cutoff_timer(h);
         }
         let mut msg = std::mem::zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {

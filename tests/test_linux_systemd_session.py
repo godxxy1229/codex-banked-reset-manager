@@ -9,8 +9,11 @@ Safety rules kept by this module:
 * Unit files live in $XDG_RUNTIME_DIR/systemd/user and enable/disable always
   add --runtime, so ~/.config/systemd/user is never written.
 * Service stubs only append to marker files in a temporary install root. No
-  unit runs Codex, the guard, the manager, or any command with --live.
-* The one-shot timer is scheduled a week ahead, so it never fires.
+  unit runs Codex, the guard, or the manager.
+* One-shot timers are scheduled a week ahead, so they never fire. The one
+  exception fires a marker-only shell stub once to check a real trigger.
+* The production contract check needs the exact command line with --live. That
+  unit points at a marker-only script in the temporary root and never runs.
 * Cleanup stops, disables, and deletes every unit even after a failure, and a
   SIGALRM deadline bounds the whole test.
 """
@@ -19,6 +22,7 @@ from __future__ import annotations
 
 import datetime as dt
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -30,6 +34,7 @@ import uuid
 from pathlib import Path
 from unittest import mock
 
+import codex_reset_guard as guard
 import install_linux as installer
 
 
@@ -38,6 +43,8 @@ TEST_DEADLINE_SECONDS = 240
 COMMAND_TIMEOUT = 30
 WAIT_TIMEOUT = 20.0
 PRODUCTION_PREFIXES = ("codex-reset-consume-", "codex-reset-manager-sync")
+# setUp blocks this renderer. Only the contract check may call it, with a stub.
+RENDER_CONSUME_SERVICE = installer._consume_service
 
 
 def _skip_reason() -> str | None:
@@ -222,6 +229,76 @@ class SystemdUserSessionTests(unittest.TestCase):
         )
         return [line.split()[0] for line in completed.stdout.splitlines() if line.split()]
 
+    def _job_timer_state(self) -> dict[str, str]:
+        return guard._systemd_show(
+            self.job_timer,
+            {
+                "SubState",
+                "LastTriggerUSec",
+                "LastTriggerUSecMonotonic",
+                "NextElapseUSecRealtime",
+                "NextElapseUSecMonotonic",
+            },
+        )
+
+    @staticmethod
+    def _armed_manifest(created: int, trigger: int) -> dict[str, object]:
+        return {
+            "armed": True,
+            "state": "ARMED",
+            "createdAtUtc": guard._iso_utc(created),
+            "schedule": {"triggerAtUtc": guard._iso_utc(trigger)},
+        }
+
+    def _install_contract_service(self, manifest_path: Path) -> None:
+        """Install the production service text around a marker-only runner."""
+        runner = self.layout.runners / "codex_reset_guard.py"
+        self.assertEqual(runner.parents[1], self.root)
+        runner.parent.mkdir(mode=0o700)
+        runner.write_text(
+            f"with open({str(self.job_marker)!r}, 'a') as marker:\n"
+            "    marker.write('ran\\n')\n",
+            encoding="utf-8",
+        )
+        unused = self.root / "unused"
+        runtime = installer.RuntimeFiles(
+            python=Path(sys.executable).resolve(),
+            codex=unused,
+            codex_home=unused,
+            guard=runner,
+            manager=None,
+            installer=unused,
+        )
+        service = RENDER_CONSUME_SERVICE(runtime, self.layout, manifest_path)
+        self.assertIn(installer._unit_quote(runner).encode(), service)
+        installer._atomic_write(self.unit_dir / self.job_service, service, 0o600)
+
+        # Point the validator at the throwaway names, directory and runner.
+        # Everything else in it runs unchanged against the real user manager.
+        original_show = guard._systemd_show
+
+        def runtime_show(unit_name: str, properties: set[str]) -> dict[str, str]:
+            self.assertIn(unit_name, {self.job_timer, self.job_service})
+            shown = original_show(unit_name, properties)
+            if unit_name == self.job_timer and "UnitFileState" in shown:
+                # These units use enable --runtime. Production does not.
+                self.assertEqual(shown["UnitFileState"], "enabled-runtime")
+                shown["UnitFileState"] = "enabled"
+            return shown
+
+        for patcher in (
+            mock.patch.object(guard, "__file__", str(runner)),
+            mock.patch.object(
+                guard, "SYSTEMD_CONSUME_TIMER_RE", re.compile(re.escape(self.job_timer))
+            ),
+            mock.patch.object(
+                guard, "_systemd_user_unit_directory", return_value=self.unit_dir
+            ),
+            mock.patch.object(guard, "_systemd_show", runtime_show),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
     def test_mock_install_sync_schedule_pause_restart_without_duplicates(self) -> None:
         # Mock install: installer-rendered sync timer plus a marker-only service.
         sync_script = self._stub_script("sync-stub", self.sync_marker)
@@ -328,6 +405,108 @@ class SystemdUserSessionTests(unittest.TestCase):
         self.assertLess(time.monotonic() - started, 10)
         installer._systemctl("stop", self.sync_service, check=False)
         installer._wait_manager_inactive(timeout=WAIT_TIMEOUT)
+
+    def test_restarted_future_timer_passes_the_production_contract(self) -> None:
+        created = int(time.time())
+        trigger = created + 7 * 24 * 60 * 60
+        manifest = self._armed_manifest(created, trigger)
+        manifest_path = self.layout.manifests / "job.json"
+        self._install_contract_service(manifest_path)
+        self._install_unit(
+            self.job_timer,
+            installer._consume_timer(
+                self.job_service, dt.datetime.fromtimestamp(trigger, dt.timezone.utc)
+            ),
+        )
+        installer._systemctl("daemon-reload")
+        installer._systemctl("enable", "--now", self.job_timer)
+        first_start = int(time.time())
+
+        def validate(value: dict[str, object], *, live: bool = False) -> None:
+            guard._validate_scheduled_task_contract(
+                self.job_timer, manifest_path, value, require_live_identity=live
+            )
+
+        # The first start creates the stamp file and reports no last trigger.
+        self.assertEqual(self._job_timer_state()["LastTriggerUSec"], "")
+        validate(manifest)
+
+        # Restart in a later second, so the stamp cannot be the restart time.
+        self._wait_for(lambda: time.time() >= first_start + 2, "the clock did not advance")
+        for commands in (
+            (("restart", self.job_timer),),
+            (("stop", self.job_timer), ("daemon-reload",), ("start", self.job_timer)),
+            (("daemon-reload",),),
+        ):
+            with self.subTest(commands=commands):
+                for command in commands:
+                    installer._systemctl(*command)
+                state = self._job_timer_state()
+                stamp = guard._parse_systemd_utc_timestamp(state.pop("LastTriggerUSec"))
+                self.assertTrue(created <= stamp <= first_start, stamp)
+                self.assertEqual(
+                    state,
+                    {
+                        "SubState": "waiting",
+                        "LastTriggerUSecMonotonic": "0",
+                        "NextElapseUSecRealtime": guard._systemd_utc_timestamp(trigger),
+                        "NextElapseUSecMonotonic": "0",
+                    },
+                )
+                validate(manifest)
+
+        # The same real state is still refused outside this exact case.
+        with self.assertRaisesRegex(guard.GuardError, "schedule state changed"):
+            validate(dict(manifest, armed=False, state="UNARMED"))
+        with self.assertRaisesRegex(guard.GuardError, "schedule state changed"):
+            validate(self._armed_manifest(first_start + 1, trigger))
+        with self.assertRaisesRegex(guard.GuardError, "identity changed"):
+            validate(manifest, live=True)
+        self.assertEqual(self._show(self.job_service, "MainPID"), "0")
+        self.assertFalse(self.job_marker.exists(), "the contract stub must not have run")
+
+    def test_fired_timer_is_refused_and_does_not_repeat_after_a_restart(self) -> None:
+        script = self._stub_script("job-stub", self.job_marker)
+        self._install_unit(
+            self.job_service,
+            self._stub_service("T18 fired stub", script, refuse_manual=True),
+        )
+        created = int(time.time())
+        trigger = created + 10
+        manifest = self._armed_manifest(created, trigger)
+        self._install_unit(
+            self.job_timer,
+            installer._consume_timer(
+                self.job_service, dt.datetime.fromtimestamp(trigger, dt.timezone.utc)
+            ),
+        )
+        installer._systemctl("daemon-reload")
+        installer._systemctl("enable", "--now", self.job_timer)
+        self.assertLess(time.time(), trigger, "the timer was started too late to fire")
+        self._wait_for(self.job_marker.exists, "the marker stub never ran")
+        self._wait_for(
+            lambda: self._job_timer_state()["SubState"] == "elapsed",
+            "the fired timer never became elapsed",
+        )
+
+        def assert_fired(*, monotonic_known: bool) -> None:
+            state = self._job_timer_state()
+            self.assertEqual(state["SubState"], "elapsed")
+            self.assertEqual(state["NextElapseUSecRealtime"], "")
+            self.assertEqual(state["NextElapseUSecMonotonic"], "infinity")
+            self.assertEqual(state["LastTriggerUSecMonotonic"] != "0", monotonic_known)
+            stamp = guard._parse_systemd_utc_timestamp(state["LastTriggerUSec"])
+            self.assertGreaterEqual(stamp, trigger)
+            with self.assertRaisesRegex(guard.GuardError, "schedule state changed"):
+                guard._validate_restarted_timer_stamp(self.job_timer, manifest)
+
+        assert_fired(monotonic_known=True)
+        installer._systemctl("restart", self.job_timer)
+        # Only the stamp file remembers the trigger now, as after a new login.
+        assert_fired(monotonic_known=False)
+        time.sleep(2)
+        assert_fired(monotonic_known=False)
+        self.assertEqual(self.job_marker.read_text(encoding="utf-8"), "ran\n")
 
 
 if __name__ == "__main__":

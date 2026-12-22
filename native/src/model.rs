@@ -145,6 +145,12 @@ impl Job {
     pub fn cancelled(&self) -> bool {
         self.path.with_extension("json.cancel").exists()
     }
+    // Any marker stops the guard. Only a matching record explains a pause.
+    pub fn cancel_matches(&self) -> bool {
+        read(&self.path.with_extension("json.cancel")).is_ok_and(|record| {
+            self.data["jobId"].is_string() && record["jobId"] == self.data["jobId"]
+        })
+    }
     pub fn cancel(&self) -> R<()> {
         save(
             &self.path.with_extension("json.cancel"),
@@ -159,10 +165,15 @@ impl Job {
             && !self.cancelled()
     }
     pub fn finish(&mut self, state: &str, reason: &str, posted: bool) -> R<()> {
-        self.data["state"] = json!(state);
-        self.data["armed"] = json!(false);
-        self.data["execution"] = json!({"phase":if posted{"postDispatch"}else{"preDispatch"},"result":state,"failureCode":if reason.is_empty(){None}else{Some(reason)},"terminalAt":utc(now())});
-        self.save()
+        // Memory follows the disk. After a failed write it still describes the
+        // last durable state, so callers never act on an unrecorded result.
+        let mut data = self.data.clone();
+        data["state"] = json!(state);
+        data["armed"] = json!(false);
+        data["execution"] = json!({"phase":if posted{"postDispatch"}else{"preDispatch"},"result":state,"failureCode":if reason.is_empty(){None}else{Some(reason)},"terminalAt":utc(now())});
+        save(&self.path, &data)?;
+        self.data = data;
+        Ok(())
     }
     pub fn verify(&self, tasks: &Tasks, bin: &Path) -> R<()> {
         tasks
@@ -178,7 +189,10 @@ fn pin(j: &Value) -> String {
     digest(v.to_string().as_bytes())
 }
 pub fn inventory(tasks: &Tasks, current: Option<&Job>) -> R<()> {
-    for t in tasks.list()? {
+    inventory_of(&tasks.list()?, current)
+}
+pub fn inventory_of(tasks: &[crate::tasks::Task], current: Option<&Job>) -> R<()> {
+    for t in tasks {
         if (t.enabled || t.running) && t.name != SYNC {
             check(current.is_some_and(|j| j.name == t.name), "EXTRA_TASK")?
         }
@@ -217,4 +231,69 @@ fn binding_changes() {
     assert_eq!(pin(&j), h);
     j["target"]["expiresAt"] = json!(4);
     assert_ne!(pin(&j), h)
+}
+#[cfg(test)]
+mod finish_tests {
+    use super::*;
+    use std::{
+        thread,
+        time::{Duration, Instant},
+    };
+
+    fn armed(dir: &tempfile::TempDir) -> Job {
+        let data = json!({"state":"ARMED","armed":true,"execution":{"phase":"preDispatch","result":null,"terminalAt":null,"failureCode":null}});
+        let job = Job {
+            path: dir.path().join("managed-test.json"),
+            name: "test".into(),
+            data,
+            t: 0,
+        };
+        job.save().unwrap();
+        job
+    }
+
+    #[test]
+    fn finish_outlasts_a_brief_reader() {
+        const HELD: Duration = Duration::from_millis(150);
+        let dir = tempfile::tempdir().unwrap();
+        let mut job = armed(&dir);
+        let start = Instant::now();
+        let reader = hold(&job.path, false);
+        thread::scope(|s| {
+            s.spawn(move || {
+                thread::sleep(HELD);
+                drop(reader);
+            });
+            job.finish("SUCCEEDED", "", true).unwrap();
+        });
+        assert!(start.elapsed() >= HELD);
+        assert_eq!(job.data["state"], "SUCCEEDED");
+        assert_eq!(job.data["execution"]["phase"], "postDispatch");
+        assert!(!job.armed());
+        assert_eq!(read(&job.path).unwrap(), job.data);
+    }
+
+    #[test]
+    fn failed_finish_changes_neither_disk_nor_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut job = armed(&dir);
+        // Before a send the job stays unsent. After one it stays indeterminate.
+        for (state, reason, phase) in [
+            ("INDETERMINATE", "UNCONFIRMED", "preDispatch"),
+            ("SUCCEEDED", "", "postDispatch"),
+        ] {
+            let memory = job.data.clone();
+            let disk = fs::read(&job.path).unwrap();
+            let reader = hold(&job.path, false);
+            assert_eq!(job.finish(state, reason, true), Err("WRITE"));
+            assert_eq!(job.data, memory);
+            assert_eq!(job.data["execution"]["phase"], phase);
+            assert_eq!(fs::read(&job.path).unwrap(), disk);
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+            drop(reader);
+            job.finish(state, reason, true).unwrap();
+            assert_eq!(job.data["state"], state);
+            assert_eq!(read(&job.path).unwrap(), job.data);
+        }
+    }
 }

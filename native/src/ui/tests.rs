@@ -1,6 +1,9 @@
 //! Opt-in tests render only a window owned by this test process, with fixed
 //! demo data. No access to installed settings, other windows or the scheduler.
 use super::*;
+use windows_sys::Win32::System::Threading::{
+    GR_GDIOBJECTS, GR_USEROBJECTS, GetCurrentProcess, GetGuiResources,
+};
 use windows_sys::{
     Win32::{Graphics::GdiPlus as gdip, Storage::Xps::PrintWindow},
     core::GUID,
@@ -406,6 +409,41 @@ pub(super) unsafe fn exercise(h: HWND) {
     action(h, 2);
     assert!(view().on());
     let original = view().data;
+    for (name, data) in [
+        (
+            "on-hold",
+            json!({"enabled":true,"blocked":"ACCOUNT","schedule":original["schedule"]}),
+        ),
+        (
+            "last-failure",
+            json!({"enabled":true,"lastResult":"FAILED","lastResultExpiresAtUtc":"2030-03-21T08:00:00Z","lastFailureCode":"CLI_CHANGED"}),
+        ),
+        (
+            "pause-pending",
+            json!({"enabled":false,"pausePending":true}),
+        ),
+    ] {
+        edit(|v| v.data = data);
+        layout(h);
+        let n = GetWindowTextW(GetDlgItem(h, STATUS), buf.as_mut_ptr(), 200);
+        assert!(String::from_utf16_lossy(&buf[..n as usize]).starts_with(&view().tooltip()));
+        localized_snapshots(h, name);
+    }
+    edit(|v| {
+        v.data = original.clone();
+        v.data["windowClosed"] = json!(true);
+        v.details = true;
+    });
+    layout(h);
+    localized_snapshots(h, "window-closed");
+    edit(|v| {
+        v.data = json!({"enabled":false});
+        v.msg = "ok";
+        v.details = false;
+    });
+    layout(h);
+    snapshot(h, "pause-checked");
+    edit(|v| v.msg = "");
     edit(|v| v.data = json!({"enabled":true}));
     layout(h);
     snapshot(h, "waiting");
@@ -518,6 +556,10 @@ pub(super) unsafe fn exercise(h: HWND) {
     layout(h);
     assert_eq!(view().setup_action(), "recover");
     localized_snapshots(h, "recovery-ready");
+    edit(|v| v.data["settingsOnly"] = json!(true));
+    layout(h);
+    assert_eq!(view().setup_action(), "recoverPaused");
+    localized_snapshots(h, "recovery-paused");
     edit(|v| {
         v.data = sample();
         v.setup = false;
@@ -559,6 +601,96 @@ fn segment_bounds() {
     }
 }
 #[test]
+fn elapsed_window_never_looks_like_a_future_use() {
+    for l in 0..5 {
+        let mut s = View {
+            l,
+            data: sample(),
+            ..View::default()
+        };
+        let ready = s.clone();
+        s.data["windowClosed"] = json!(true);
+        assert!(!s.scheduled());
+        assert_eq!(s.message().0, tr(l, "elapsed"));
+        assert!(s.tooltip().contains(tr(l, "MISSED")));
+        assert!(!s.result_line().contains(tr(l, "SUCCEEDED")));
+        assert!(s.result_line().contains(tr(l, "pending")));
+        assert_eq!(s.notice(&ready), None);
+        s.data["blocked"] = json!("TIME");
+        assert_eq!(s.message().0, tr(l, "clockCheck"));
+        assert_eq!(s.status_line(), tr(l, "clockCheck"));
+        assert!(!s.tooltip().contains(tr(l, "TIME_KEPT")));
+        s.data = json!({"enabled":true,"lastResult":"MISSED","lastResultExpiresAtUtc":"2030-01-01T01:00:00Z"});
+        assert_eq!(s.message().0, tr(l, "elapsed"));
+        assert!(s.result_line().contains(tr(l, "pending")));
+        assert_eq!(s.notice(&ready), None);
+        for (result, code, key) in [
+            ("DISARMED", controller::REMOVED, "removed"),
+            ("DISARMED", "PAUSED", "off"),
+            ("NO_ACTION", "CUTOFF", "cutoff"),
+            ("NO_ACTION", "NOTHING_TO_RESET", "NO_ACTION"),
+            ("FAILED", "CLI_CHANGED", "FAILED"),
+        ] {
+            s.data["lastResult"] = json!(result);
+            s.data["lastFailureCode"] = json!(code);
+            assert!(s.result_line().contains(tr(l, key)));
+            assert_eq!(s.detail_code(), (result == "FAILED").then_some(code));
+        }
+    }
+}
+
+#[test]
+fn tray_pause_follows_the_reread_policy() {
+    for l in 0..5 {
+        let mut s = View {
+            l,
+            data: sample(),
+            ..View::default()
+        };
+        s.pause_completed(Some("BUSY"));
+        assert_eq!(s.effective(), "pauseFailed");
+        assert!(s.tooltip().contains(tr(l, "pauseFailed")));
+        assert_eq!(s.detail_code(), Some("BUSY"));
+        s.data = json!({"enabled":false});
+        s.pause_completed(Some("TASK"));
+        assert_eq!(s.effective(), "pausePartial");
+        assert!(s.tooltip().contains(tr(l, "pausePartial")));
+        s.pause_completed(None);
+        assert!(s.tooltip().contains(tr(l, "off")));
+        s.msg = "ok";
+        assert_eq!(
+            s.tooltip(),
+            format!("Codex · {} · {}", tr(l, "off"), tr(l, "ok"))
+        );
+        s.data = json!({"blocked":"READ"});
+        s.pause_completed(None);
+        assert_eq!(s.effective(), "pauseUnknown");
+        assert!(s.tooltip().contains(tr(l, "pauseUnknown")));
+    }
+}
+
+#[test]
+fn settings_only_recovery_requires_a_preview() {
+    for l in 0..5 {
+        let mut s = View {
+            l,
+            setup: true,
+            data: json!({"interrupted":true,"recovery":true,"settingsOnly":true}),
+            ..View::default()
+        };
+        assert_eq!(s.setup_action(), "checkRecovery");
+        s.data["token"] = json!("sample");
+        assert_eq!(s.setup_action(), "recoverPaused");
+        assert_eq!(s.setup_hint(), tr(l, "recoverExpiredHint"));
+        assert_eq!(s.primary(), tr(l, "recoverPaused"));
+        s.data = json!({"recovered":true,"settingsOnly":true});
+        assert_eq!(s.effective(), "restoredPaused");
+        assert_eq!(s.setup_action(), "preflight");
+        assert!(!s.warning());
+    }
+}
+
+#[test]
 fn check_state() {
     let mut s = View {
         data: json!({"enabled":true,"schedule":{"processAtUtc":"2030-01-01T00:55:00Z"}}),
@@ -584,6 +716,54 @@ fn blocked(code: &str, extra: Value) -> View {
     View {
         data,
         ..View::default()
+    }
+}
+
+#[test]
+fn reservation_and_previous_outcome_stay_distinct() {
+    for l in 0..5 {
+        for code in ["ACCOUNT", "CLI_PATH", "TIME", "LOST", "RPC", "COMMAND"] {
+            let mut s = blocked(
+                code,
+                json!({"schedule":schedule(2_000_000_000),"lastResult":"FAILED"}),
+            );
+            s.l = l;
+            let held = matches!(code, "ACCOUNT" | "CLI_PATH");
+            assert_eq!(s.held(), held);
+            assert_eq!(
+                s.schedule_label(),
+                tr(l, if held { "onHold" } else { "kept" })
+            );
+            assert!(s.tooltip().contains(s.schedule_label()) || code == "TIME");
+            assert!(!s.tooltip().contains(tr(l, "FAILED")));
+        }
+        for result in ["FAILED", "INDETERMINATE"] {
+            let mut s = View {
+                l,
+                data: json!({"enabled":true,"lastResult":result,"lastFailureCode":"LOST"}),
+                ..View::default()
+            };
+            for on in [true, false] {
+                s.data["enabled"] = json!(on);
+                assert!(s.message().1.contains(tr(l, result)));
+                assert!(s.tooltip().contains(tr(l, result)));
+                assert_eq!(s.detail_code(), Some("LOST"));
+            }
+            s.data["pausePending"] = json!(true);
+            assert_eq!(s.effective(), "PAUSE_PENDING");
+            assert_eq!(s.message().0, tr(l, "cleanupTitle"));
+            assert_eq!(s.status_line(), tr(l, "pausedTitle"));
+            assert_eq!(s.check_label(), tr(l, "finishPause"));
+            assert_eq!(s.primary(), tr(l, "start"));
+            s.data["state"] = json!("INDETERMINATE");
+            s.data["lastResult"] = json!("INDETERMINATE");
+            assert_eq!(s.detail_code(), Some("LOST"));
+            s.data["lastFailureCode"] = json!("UNCONFIRMED");
+            assert_eq!(s.detail_code(), None);
+            s.stage = "pausing";
+            s.busy = true;
+            assert!(s.tooltip().contains(tr(l, "pausing")));
+        }
     }
 }
 
@@ -773,6 +953,23 @@ fn error_texts_fit_at_common_dpi() {
         for scale in [96, 120, 144, 168, 192, 240] {
             for l in 0..5 {
                 let mut checks: Vec<(String, i32, bool, i32)> = Vec::new();
+                checks.extend([
+                    (tr(l, "onHold").into(), 14, true, 157),
+                    (tr(l, "kept").into(), 14, false, 157),
+                    (tr(l, "finishPause").into(), 14, true, 185),
+                    (tr(l, "PAUSE_PENDING").into(), 22, true, 428),
+                    (tr(l, "cleanupTitle").into(), 22, true, 428),
+                    (tr(l, "pausing").into(), 22, true, 428),
+                    (tr(l, "cleanupHint").into(), 14, false, 428),
+                ]);
+                for key in ["FAILED", "INDETERMINATE"] {
+                    checks.push((
+                        format!("{} · 2030.01.01 · {}", tr(l, "result"), tr(l, key)),
+                        14,
+                        false,
+                        428,
+                    ));
+                }
                 let message = |s: &View| {
                     let (title, hint) = s.message();
                     [(title.to_string(), 18, true, 428), (hint, 14, false, 428)]
@@ -798,8 +995,26 @@ fn error_texts_fit_at_common_dpi() {
                 checks.push((kept.status_line(), 14, true, 280));
                 checks.push((tr(l, "last").into(), 14, false, 142));
                 checks.push((tr(l, "unknown").into(), 14, true, 254));
+                for key in ["pauseFailed", "pausePartial", "pauseUnknown", "clockCheck"] {
+                    checks.push((tr(l, key).into(), 14, true, 280));
+                }
+                for key in [
+                    "pending",
+                    "INDETERMINATE",
+                    "removed",
+                    "cutoff",
+                    "FAILED",
+                    "NO_ACTION",
+                    "DISARMED",
+                    "SUCCEEDED",
+                ] {
+                    checks.push((format!("2030.01.01 · {}", tr(l, key)), 14, true, 292));
+                }
+                checks.push((tr(l, "result").into(), 14, false, 104));
+                checks.push((tr(l, "recoverPaused").into(), 14, true, 185));
                 for key in [
                     "MIGRATION",
+                    "restoredPaused",
                     "recoverReady",
                     "recovered",
                     "NO_MIGRATION",
@@ -813,6 +1028,7 @@ fn error_texts_fit_at_common_dpi() {
                     "migrationHint",
                     "recoverJob",
                     "recoverSettings",
+                    "recoverExpiredHint",
                     "recoveredHint",
                 ] {
                     checks.push((tr(l, key).into(), 14, false, 402));

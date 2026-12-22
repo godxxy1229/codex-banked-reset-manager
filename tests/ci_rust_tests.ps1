@@ -3,13 +3,29 @@ Runs cargo test for CI and fails unless the expected tests really ran, because
 cargo test succeeds when a filter matches nothing.
 Suite: default tests. Each -RequireIgnored name must be listed as ignored.
 Isolated: exactly one ignored test, by full path, must pass.
+Export: builds the test executable, runs nothing and copies it to -Destination.
 #>
 param(
-    [Parameter(Mandatory)][ValidateSet('Suite', 'Isolated')][string] $Mode,
+    [Parameter(Mandatory)][ValidateSet('Suite', 'Isolated', 'Export')][string] $Mode,
     [string] $TestName,
     [string[]] $RequireIgnored = @(),
-    [int] $MinimumPassed = 1
+    [int] $MinimumPassed = 1,
+    [string] $Destination
 )
+if ($Mode -eq 'Export') {
+    $ErrorActionPreference = 'Stop'
+    $built = @(& cargo test --locked --no-run --message-format=json | ForEach-Object { ConvertFrom-Json $_ } |
+        Where-Object { $_.reason -eq 'compiler-artifact' -and $_.profile.test -and $_.executable })
+    if ($LASTEXITCODE -ne 0 -or $built.Count -ne 1) {
+        throw "Expected 1 test executable, got $($built.Count) (cargo exit $LASTEXITCODE)"
+    }
+    $null = New-Item -ItemType Directory -Force -Path (Split-Path $Destination)
+    Copy-Item -LiteralPath $built[0].executable -Destination $Destination
+    $sha = (Get-FileHash -LiteralPath $Destination -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($env:GITHUB_OUTPUT) { Add-Content $env:GITHUB_OUTPUT -Encoding utf8 -Value "sha256=$sha" }
+    "Saved $Destination SHA256: $sha"
+    exit 0
+}
 $ErrorActionPreference = 'Continue'
 $cargoArgs = if ($Mode -eq 'Suite') { @('test', '--locked') }
              else { @('test', '--locked', '--', '--ignored', '--exact', $TestName, '--test-threads=1') }

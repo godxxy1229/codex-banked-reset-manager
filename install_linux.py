@@ -31,7 +31,7 @@ from types import ModuleType
 from typing import Any, Iterator, Mapping, Sequence
 
 
-APP_VERSION = "3.0.0-beta.6"
+APP_VERSION = "3.0.0-beta.7"
 MINIMUM_CODEX_VERSION = (0, 144, 1)
 MANAGER_SERVICE = "codex-reset-manager-sync.service"
 MANAGER_TIMER = "codex-reset-manager-sync.timer"
@@ -304,7 +304,13 @@ def _python_probe(path: Path) -> Mapping[str, Any]:
 
 
 def _validate_python(requested: Path | None) -> Path:
-    candidate = _canonical_file((requested or Path(sys.executable)), "Python runtime")
+    selected = requested or Path(sys.executable)
+    try:
+        candidate = _canonical_file(selected, "Python runtime")
+    except InstallError:
+        raise
+    except (OSError, RuntimeError) as error:
+        raise InstallError(f"Python was not found: {selected}") from error
     probe = _python_probe(candidate)
     version = probe.get("version")
     if (
@@ -322,6 +328,27 @@ def _validate_python(requested: Path | None) -> Path:
             "A final, GIL-enabled base CPython 3.11+ installation is required."
         )
     return candidate
+
+
+def _pinned_python_problem(python: Path) -> str | None:
+    """Say why a pinned interpreter is unusable, or None while it still works."""
+    unchecked = f"The pinned Python could not be checked: {python}"
+    try:
+        resolved = python.resolve(strict=True)
+    except (FileNotFoundError, NotADirectoryError):
+        return "is missing"
+    except (OSError, RuntimeError) as error:
+        raise InstallError(unchecked) from error
+    if resolved != python:
+        return "now points to another file"
+    try:
+        _validate_python(python)
+    except InstallError as error:
+        # A slow host is not proof that the interpreter changed.
+        if isinstance(error.__cause__, subprocess.TimeoutExpired):
+            raise InstallError(unchecked) from error
+        return "no longer works as a supported Python"
+    return None
 
 
 def _parse_manager_environment(data: bytes) -> dict[str, str]:
@@ -978,34 +1005,226 @@ def _manifest_inventory(layout: Layout) -> list[tuple[Path, dict[str, Any]]]:
 def _active_manifest_snapshot(
     layout: Layout, runtime: RuntimeFiles
 ) -> tuple[dict[Path, str], dict[str, UnitState]]:
-    active = [(path, value) for path, value in _manifest_inventory(layout) if value["state"] not in TERMINAL_STATES]
-    if len(active) > 1:
-        raise InstallError("More than one nonterminal manifest exists.")
     snapshots: dict[Path, str] = {}
     states: dict[str, UnitState] = {}
-    for path, manifest in active:
-        task = manifest.get("task")
-        task_name = task.get("name") if isinstance(task, Mapping) else None
-        if not isinstance(task_name, str) or CONSUME_UNIT_RE.fullmatch(task_name) is None:
-            raise InstallError("The active manifest has an invalid Linux timer name.")
-        service = task_name.removesuffix(".timer") + ".service"
-        service_path = layout.unit_dir / service
-        if not service_path.is_file() or service_path.is_symlink():
-            raise InstallError("The active one-shot service is incomplete.")
+    active = _active_one_shot(layout)
+    if active is not None:
+        path, manifest, task_name, service_path = active
         # The manager validates ExecStart against its own immutable guard.
         # Never switch runtimes underneath a still-armed user timer.
         if service_path.read_bytes() != _consume_service(runtime, layout, path):
+            _, reason = _plan_python_recovery(layout, runtime, path, manifest, service_path)
             raise InstallError(
-                "The active reservation uses a different one-shot service. "
-                "Wait for it to finish or pause automatic use before updating. "
-                "After pausing, run enable again after setup."
+                f"{reason} Nothing was cancelled. Run setup again with the same options and "
+                "--pause-and-replace-python to cancel this reservation, pause automatic use "
+                f"and install with {runtime.python}. After setup, run codex-reset-manager "
+                "enable to schedule again."
             )
-        for item in (path, layout.unit_dir / task_name, layout.unit_dir / service):
+        for item in (path, layout.unit_dir / task_name, service_path):
             if not item.is_file() or item.is_symlink():
                 raise InstallError("The active one-shot installation is incomplete.")
             snapshots[item.resolve()] = _sha256(item)
         states[task_name] = _unit_state(task_name)
     return snapshots, states
+
+
+def _active_one_shot(layout: Layout) -> tuple[Path, dict[str, Any], str, Path] | None:
+    active = [
+        (path, value)
+        for path, value in _manifest_inventory(layout)
+        if value["state"] not in TERMINAL_STATES
+    ]
+    if not active:
+        return None
+    if len(active) > 1:
+        raise InstallError("More than one nonterminal manifest exists.")
+    path, manifest = active[0]
+    task = manifest.get("task")
+    task_name = task.get("name") if isinstance(task, Mapping) else None
+    if not isinstance(task_name, str) or CONSUME_UNIT_RE.fullmatch(task_name) is None:
+        raise InstallError("The active manifest has an invalid Linux timer name.")
+    service_path = layout.unit_dir / (task_name.removesuffix(".timer") + ".service")
+    if not service_path.is_file() or service_path.is_symlink():
+        raise InstallError("The active one-shot service is incomplete.")
+    return path, manifest, task_name, service_path
+
+
+def _exec_start(data: bytes) -> list[str]:
+    """Return the ExecStart words of a unit, or an empty list if it is unclear."""
+    try:
+        lines = [
+            line.removeprefix("ExecStart=")
+            for line in data.decode("utf-8").splitlines()
+            if line.startswith("ExecStart=")
+        ]
+        words = shlex.split(lines[0], posix=True) if len(lines) == 1 else []
+    except ValueError:
+        return []
+    return [word.replace("%%", "%") for word in words]
+
+
+def _service_stopped(name: str) -> bool:
+    shown = _systemctl(
+        "show", "--no-pager", "--property=ActiveState", "--property=MainPID", name
+    ).stdout.split()
+    return sorted(shown) in (
+        ["ActiveState=failed", "MainPID=0"],
+        ["ActiveState=inactive", "MainPID=0"],
+    )
+
+
+def _require_installed_runtime(value: object, directory: Path, stem: str) -> Path:
+    """Accept only an unmodified content-addressed file of this installation."""
+    path = Path(str(value))
+    match = re.fullmatch(re.escape(stem) + r"-([0-9a-f]{64})\.py", path.name)
+    if path.parent != directory or match is None:
+        raise InstallError(f"The installed {stem} path is not valid.")
+    _validate_safe_linux_path(path, description=f"The installed {stem}", directory=False)
+    if _sha256(path) != match.group(1):
+        raise InstallError(f"The installed {stem} was modified.")
+    return path
+
+
+def _installed_manager(
+    layout: Layout, runtime: RuntimeFiles, python: Path, guard: Path
+) -> tuple[RuntimeFiles, dict[str, Any]]:
+    """Prove the installed manager's pins, then pair it with the new Python."""
+    service_path = layout.unit_dir / MANAGER_SERVICE
+    data = _snapshot(service_path).data
+    words = _exec_start(data)
+    manager = words[2] if len(words) > 2 else ""
+    if words != [
+        str(python), "-I", manager, "--root", str(layout.root), "sync", "--scheduled"
+    ]:
+        raise InstallError("The installed manager does not match this reservation.")
+    codex_home = _parse_manager_environment(data)["CODEX_HOME"]
+    _validate_loaded_unit(MANAGER_SERVICE, service_path, data)
+    policy = _read_json(layout.state / "policy.json", "Manager policy")
+    if policy.get("runtimeGuard") != str(guard):
+        raise InstallError("The installed manager uses a different guard.")
+    installed = RuntimeFiles(
+        python=runtime.python,
+        codex=runtime.codex,
+        codex_home=Path(codex_home),
+        guard=_require_installed_runtime(guard, layout.runners, "codex_reset_guard"),
+        manager=_require_installed_runtime(manager, layout.runners, "codex_reset_manager"),
+        installer=_require_installed_runtime(
+            policy.get("runtimeInstaller"), layout.installers, "install_linux"
+        ),
+        npm=runtime.npm,
+    )
+    return installed, policy
+
+
+def _plan_python_recovery(
+    layout: Layout,
+    runtime: RuntimeFiles,
+    manifest_path: Path,
+    manifest: Mapping[str, Any],
+    service_path: Path,
+) -> tuple[RuntimeFiles, str]:
+    """Check a reservation this setup cannot keep. This changes nothing.
+
+    Returns the installed manager and the reason only when the pinned Python is
+    unusable and the reservation can be cancelled safely. Otherwise it raises.
+    """
+    conflict = (
+        "The active reservation uses a different one-shot service. "
+        "Wait for it to finish or pause automatic use before updating. "
+        "After pausing, run enable again after setup."
+    )
+    data = _snapshot(service_path).data
+    words = _exec_start(data)
+    if len(words) < 3:
+        raise InstallError(conflict)
+    python, guard = Path(words[0]), Path(words[2])
+    others = [
+        [line for line in unit.splitlines() if not line.startswith(b"ExecStart=")]
+        for unit in (data, _consume_service(runtime, layout, manifest_path))
+    ]
+    if others[0] != others[1] or words != [
+        str(python), "-I", str(guard), "run", "--manifest", str(manifest_path), "--live"
+    ]:
+        raise InstallError(conflict)
+    problem = _pinned_python_problem(python)
+    if problem is None:
+        if guard == runtime.guard:
+            conflict += (
+                " To keep this reservation, run setup with "
+                f"--python-path {shlex.quote(str(python))}."
+            )
+        raise InstallError(conflict)
+
+    reason = f"The active reservation needs Python at {python}, which {problem}."
+    try:
+        installed, policy = _installed_manager(layout, runtime, python, guard)
+        account = policy.get("accountEmailSha256")
+        reference = {"jobId": manifest.get("jobId"), "manifestPath": str(manifest_path)}
+        if (
+            not isinstance(account, str)
+            or manifest.get("account") != {"emailSha256": account}
+            or policy.get("currentJob") not in (None, reference)
+        ):
+            raise InstallError("The manager's account or current reservation is different.")
+        if (layout.state / "enrollment.json").exists():
+            raise InstallError("The manager was still creating a reservation.")
+        execution, schedule = manifest.get("execution"), manifest.get("schedule")
+        if not isinstance(execution, Mapping) or not isinstance(schedule, Mapping):
+            raise InstallError("The active manifest is incomplete.")
+        expires = _parse_utc(schedule.get("expiresAtUtc"), "expiresAtUtc")
+    except InstallError as error:
+        raise InstallError(
+            f"{reason} {error} Nothing was cancelled. "
+            "Restore that Python, then pause automatic use before updating."
+        ) from error
+    if not _service_stopped(service_path.name):
+        raise InstallError(
+            f"{reason} Its service has not stopped. Nothing was cancelled. "
+            "Run setup again after it finishes."
+        )
+    # A lost dispatch may have used the reset. Cancelling it earlier could let
+    # the manager schedule the same reset again.
+    unused = execution.get("phase") == "preDispatch" and manifest["state"] != "DISPATCHING"
+    if not unused and dt.datetime.now(UTC) < expires:
+        raise InstallError(
+            f"{reason} It may already have used its reset. Nothing was cancelled. "
+            f"Run setup again after it expires at {schedule['expiresAtUtc']}."
+        )
+    return installed, reason
+
+
+def _pause_for_python_change(layout: Layout, runtime: RuntimeFiles) -> None:
+    """Pause through the installed manager when its Python is gone, by request only."""
+    with _installer_locks(layout):
+        active = _active_one_shot(layout)
+        if active is None:
+            return
+        path, manifest, task_name, service_path = active
+        if service_path.read_bytes() == _consume_service(runtime, layout, path):
+            return
+        installed, _ = _plan_python_recovery(layout, runtime, path, manifest, service_path)
+    # The manager takes these locks itself, so they are released for this call.
+    try:
+        _invoke_manager(installed, layout, ["pause"])
+        state = _read_json(path, "Cancelled manifest").get("state")
+        policy = _read_json(layout.state / "policy.json", "Manager policy")
+        if (
+            state not in TERMINAL_STATES
+            or policy.get("enabled") is not False
+            or _unit_state(task_name) != UnitState(enabled=False, active=False)
+            or not _service_stopped(service_path.name)
+        ):
+            raise InstallError("the reservation is still active")
+    except InstallError as error:
+        raise InstallError(
+            f"The reservation could not be confirmed as cancelled ({error}). "
+            "Automatic use may already be paused. The installed version was not "
+            "replaced. Run the same setup command again."
+        ) from error
+    print(
+        f"note: automatic use is paused and the old reservation ended as {state}.",
+        file=sys.stderr,
+    )
 
 
 def _assert_snapshots_unchanged(
@@ -1055,10 +1274,18 @@ def _wrapper(runtime: RuntimeFiles, layout: Layout) -> bytes:
             layout.root,
         )
     )
+    missing = (
+        f"error: Python is missing: {runtime.python}. "
+        "Run sh setup-linux.sh from the source folder to repair this installation."
+    )
     return (
         f"#!/bin/sh\nexport CODEX_HOME={shlex.quote(str(runtime.codex_home))}\n"
         f"export CODEX_RESET_NPM={shlex.quote(str(npm))}\n"
         f"export PATH={shlex.quote(_deterministic_path(npm))}\n"
+        f"if [ ! -x {shlex.quote(str(runtime.python))} ]; then\n"
+        f"    printf '%s\\n' {shlex.quote(missing)} >&2\n"
+        "    exit 127\n"
+        "fi\n"
         f"exec {command} \"$@\"\n"
     ).encode()
 
@@ -1148,6 +1375,11 @@ def _install_normal(args: argparse.Namespace) -> dict[str, Any]:
     # A fresh or changed CLI must be proven before it can be pinned into a
     # controller policy.  The immutable guard owns the npm/Sigstore parser.
     trusted_cli = _validate_full_cli_trust_pinned(guard, codex, npm)
+
+    # Everything setup can check in advance has passed. Cancel only on request,
+    # and before the snapshots so a rollback cannot restore the old reservation.
+    if args.pause_and_replace_python:
+        _pause_for_python_change(layout, runtime)
 
     policy_path = layout.state / "policy.json"
     service_path = layout.unit_dir / MANAGER_SERVICE
@@ -1495,6 +1727,12 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--codex-home", type=Path)
     parser.add_argument("--source-guard", type=Path)
     parser.add_argument("--source-manager", type=Path)
+    parser.add_argument(
+        "--pause-and-replace-python",
+        action="store_true",
+        help="if the active reservation's Python is missing or changed, cancel that "
+        "reservation, pause automatic use and install with the new Python",
+    )
     parser.add_argument("--runtime-guard", type=Path, help=argparse.SUPPRESS)
     return parser
 
@@ -1507,9 +1745,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 args.source_guard is not None
                 or args.source_manager is not None
                 or args.npm_path is not None
+                or args.pause_and_replace_python
             ):
                 raise InstallError(
-                    "Child mode does not accept source runtime paths or --npm-path."
+                    "Child mode does not accept source runtime paths, --npm-path "
+                    "or --pause-and-replace-python."
                 )
             result = _install_child(args)
         else:

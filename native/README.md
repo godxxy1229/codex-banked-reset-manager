@@ -1,4 +1,4 @@
-# Windows native manager · v3.0.0-beta.6
+# Windows native manager · v3.0.0-beta.7
 
 The same x64 executable is the installer, manager, tray and scheduled guard.
 The window is optional. There is no UI startup task, permanent Codex process,
@@ -14,10 +14,34 @@ Windows manages the title bar, system menu, borders and caption buttons.
 The executable embeds a monochrome reset clock icon in 11 sizes from 16 to 256 px.
 Details expands or collapses over about 140 ms using the native window frame.
 It switches immediately with animations disabled, high contrast or no DWM composition.
-F5 refreshes the schedule or runs a status check when paused.
+F5 refreshes the schedule or runs a status check when paused. While a pause
+is pending, F5 retries local cleanup without contacting Codex.
 Closing the manager hides it in the tray. System language,
 theme, high contrast and animation settings are respected.
 The display language can be overridden (English, Korean, Japanese, simplified or traditional Chinese).
+
+The tray keeps **Paused** visible after a successful check. If a pause fails,
+the manager reads the policy again and shows whether automatic use is still on,
+paused with a reservation to check, or unconfirmed. Selecting an existing
+warning opens Details. No new background alerts are required.
+At the cutoff, a local display timer replaces a stale schedule with an
+unconfirmed result. Local time never authorizes a request. Details includes
+the expiry date and preserves the original failure code when available.
+
+An account or CLI problem can put a reservation **On hold**. The dimmed times
+still identify the reservation. Transient sync failures keep the reservation.
+If no reservation is shown, the compact view includes the most recent failed
+or uncertain result. A background reader watches state, manifests (including
+cancellations) and runners. It groups bursts for up to 120 ms. Log and backup
+writes do not trigger revalidation. The guard still verifies before use.
+
+The JSON field `reservationStatus` describes the current reservation separately
+from `lastResult`. Its values are `NONE`, `SCHEDULED`, `BLOCKED`, `WINDOW_CLOSED`,
+`PENDING`, `PAUSE_PENDING` and `PAUSED`. `SCHEDULED` is subject to live checks.
+Pause waits up to 10 seconds for a concurrent controller. Once automatic use
+is off, a running guard can still finish an in-flight request. When
+`pausePending` is true, the next scheduled sync retries offline cleanup.
+An unverifiable task stays bound for inspection.
 
 ## Build and test
 
@@ -35,7 +59,8 @@ cargo build --locked --release
 The transport tests run `tests/fake_app_server.py` using `py -3.13` or the
 Python executable specified in `CODEX_RESET_TEST_PYTHON`. The installed app
 does not require Python. The optional COM tests `scheduler_rollback`,
-`retire_before_selecting_successor` and `interrupted_updates`
+`retire_before_selecting_successor`, `windows_task_stays_verifiable_after_disabling`
+and `interrupted_updates`
 run with `cargo test --locked <test_name> -- --ignored`. Each creates and
 removes an isolated Task Scheduler folder and uses a temporary directory.
 Preview uses sample data in the system language. Pause and Start switch
@@ -49,6 +74,15 @@ standard frame, icon dimensions, localized buttons and DPI scaling. It measures
 To package an unsigned Windows build with local paths remapped, run
 `pwsh -File .\native\package.ps1` from the repository root. The EXE
 and SHA256SUMS.txt are written to `dist/`.
+
+The Windows 11 ARM64 CI job downloads that same x64 artifact. It checks the
+checksum, process architecture, preview controls, and CLI discovery against
+unsigned placeholders. On an x64 development PC, run
+`pwsh -File tests/ci_windows_arm.ps1 -HostArchitecture X64` for a baseline.
+This cannot establish Arm compatibility or validate a signed CLI by itself.
+On non-PR runs a separate Windows ARM64 job verifies the checksum of an x64
+test binary from the same workflow run and runs the four isolated COM tests.
+That test binary is excluded from release packages.
 
 The Python implementation remains available for systemd Linux and legacy
 Windows installations. Run the platform-aware suite with
@@ -77,13 +111,23 @@ $p = Get-Content -Raw "$root\state\policy.json" | ConvertFrom-Json
 $app = Join-Path $root "runners\CodexResetManager-$($p.nativeSha256).exe"
 & $app status --json | Out-String
 & $app doctor | Out-String
-# Only if status shows ARMED:
+# Only if reservationStatus is SCHEDULED:
 & $app run --manifest $p.currentJob.manifestPath | Out-String
 ```
 
 The commands above never consume a reset. Other installed commands: `ui`,
 `enable`, `pause`, `check`, `sync --scheduled`, and `uninstall`.
 Only the dedicated, enabled and running one-shot task may dispatch a live request.
+If another process holds the dispatch or manifest lock at startup, the live
+guard waits without holding either lock, until the cutoff or at most 510 seconds.
+It rechecks the current reservation and policy before continuing. This wait
+cannot replay a request from an earlier process.
+Before the first request, transient clock, connection or listing failures
+can restart the checks after 2, 5, 10, 20 and 30 seconds. The cutoff, pause
+and migration checks still apply. A sharing violation during file replacement
+can delay a write by about a second. When persisting a final outcome fails,
+the guard retries the save alone. An unresolved post-send record remains
+indeterminate across restarts.
 Keep your account, Codex home and npm installation accessible to the interactive user.
 Do not share local state files or backups.
 
@@ -105,15 +149,21 @@ Do not share local state files or backups.
 - Installation snapshots the affected tasks, policy, shortcut and active job in
   `%LOCALAPPDATA%\CodexResetCredit\backups`. On failure it attempts rollback.
   If setup was interrupted and `state\migration.json` remains, exit the tray
-  app and open the beta 6 EXE. Choose **Check recovery** to inspect the backup
+  app and open the beta 7 EXE. Choose **Check recovery** to inspect the backup
   without changing settings or tasks. For a reservation, this also checks the
   CLI, account, available resets and clock. Review the scheduled time in the
   confirmation and choose **Restore** only if it matches. Check status again.
   The command-line equivalents are `recover --check` and `recover`. The latter
-  applies immediately after validation. All recovery paths stop for a running
-  task, a changed or cancelled reservation, signs of dispatch or insufficient
-  time. Preserve the backup and do not re-arm a job by hand if checks fail.
-  Beta 6 records file hashes at backup time. Earlier snapshots can only be
+  applies immediately after validation. If the reservation is too close to
+  expiry, check again after expiry. Once verified expired and absent from the
+  account, **Restore settings only** clears the expired reservation and restores
+  the prior installation with automatic use paused. Run setup again to update.
+  On the command line, only when `recover --check` reports `settingsOnly: true`,
+  use `recover --settings-only --confirm <token>` with that preview's token.
+  Ordinary recovery never falls back to this mode. Both paths stop for a running
+  task, a changed or cancelled reservation or signs of dispatch.
+  Preserve the backup and do not re-arm a job by hand if checks fail.
+  Beta 6 and later record file hashes at backup time. Earlier snapshots can only be
   checked for consistency and changes since preview.
 - **Details → Uninstall app…** asks for confirmation, then pauses future use and removes ManagerSync and the
   shortcut. A live dispatch is never forcibly terminated. Retry after it exits

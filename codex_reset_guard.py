@@ -37,7 +37,7 @@ from typing import Any, Callable, Iterable, Mapping, Sequence
 
 
 UTC = timezone.utc
-APP_VERSION = "3.0.0-beta.6"
+APP_VERSION = "3.0.0-beta.7"
 LEGACY_MANIFEST_SCHEMA_VERSION = 1
 MANIFEST_SCHEMA_VERSION = 2
 WINDOWS_MANIFEST_VERSION = 3
@@ -2542,6 +2542,25 @@ def _systemd_on_calendar(trigger_at_utc: str) -> str:
     return datetime.fromtimestamp(epoch, UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
 
 
+def _systemd_utc_timestamp(epoch_seconds: int) -> str:
+    """Render a time the way systemctl prints it under LC_ALL=C and TZ=UTC."""
+    return datetime.fromtimestamp(epoch_seconds, UTC).strftime(
+        "%a %Y-%m-%d %H:%M:%S UTC"
+    )
+
+
+def _parse_systemd_utc_timestamp(value: str) -> int:
+    try:
+        parsed = datetime.strptime(value, "%a %Y-%m-%d %H:%M:%S UTC")
+    except ValueError as error:
+        raise GuardError("systemd timestamp is invalid") from error
+    epoch = int(parsed.replace(tzinfo=UTC).timestamp())
+    # strptime accepts a wrong weekday and unpadded fields.
+    if _systemd_utc_timestamp(epoch) != value:
+        raise GuardError("systemd timestamp is invalid")
+    return epoch
+
+
 def _systemctl_user(
     arguments: Sequence[str], *, timeout: float = 20.0
 ) -> subprocess.CompletedProcess[str]:
@@ -2550,7 +2569,9 @@ def _systemctl_user(
     if not systemctl:
         raise GuardError("systemctl is required for Linux scheduled jobs")
     env = os.environ.copy()
-    env.update({"LC_ALL": "C", "SYSTEMD_COLORS": "0", "SYSTEMD_PAGER": "cat"})
+    env.update(
+        {"LC_ALL": "C", "TZ": "UTC", "SYSTEMD_COLORS": "0", "SYSTEMD_PAGER": "cat"}
+    )
     try:
         return subprocess.run(
             [systemctl, "--user", *arguments],
@@ -2690,6 +2711,48 @@ def _validate_linux_unit_loaded(
     ):
         raise GuardError("systemd consume timer is not enabled and active")
     return properties
+
+
+def _validate_restarted_timer_stamp(
+    timer_name: str, manifest: Mapping[str, Any]
+) -> None:
+    """Accept a past LastTriggerUSec only as the stamp of an unfired timer.
+
+    With Persistent=true, systemd creates the stamp file on the first start.
+    Every later start, such as the next login, loads its time as
+    LastTriggerUSec even though the service never ran. A real trigger also
+    sets LastTriggerUSecMonotonic and moves the stamp to the scheduled time or
+    later, which leaves this one-shot calendar without a next elapse.
+    """
+    trigger = _parse_iso_utc(manifest["schedule"]["triggerAtUtc"])
+    created = _parse_iso_utc(manifest.get("createdAtUtc"))
+    # One new read keeps every value below from the same moment.
+    timer = _systemd_show(
+        timer_name,
+        {
+            "SubState",
+            "LastTriggerUSec",
+            "LastTriggerUSecMonotonic",
+            "NextElapseUSecRealtime",
+            "NextElapseUSecMonotonic",
+        },
+    )
+    stamp = _parse_systemd_utc_timestamp(timer["LastTriggerUSec"])
+    now = time.time()
+    if (
+        timer["SubState"] != "waiting"
+        or timer["LastTriggerUSecMonotonic"] != "0"
+        or timer["NextElapseUSecMonotonic"] != "0"
+        or timer["NextElapseUSecRealtime"] != _systemd_utc_timestamp(trigger)
+        or not created <= stamp <= now
+        or stamp >= trigger
+        or now >= trigger + SYSTEMD_TRIGGER_SETTLE_SECONDS
+    ):
+        raise GuardError("systemd consume timer schedule state changed")
+    if now >= trigger:
+        raise SystemdTriggerInProgressError(
+            "systemd consume timer is due and has not fired yet"
+        )
 
 
 def _validate_linux_task_exists(task_name: str) -> None:
@@ -2937,7 +3000,8 @@ def _validate_systemd_task_contract(
     next_realtime = timer_properties["NextElapseUSecRealtime"].strip()
     next_monotonic = timer_properties["NextElapseUSecMonotonic"].strip()
     if timer_sub_state == "waiting":
-        if last_trigger or not next_realtime or next_monotonic != "0":
+        # A past last_trigger is checked with the manifest phase below.
+        if not next_realtime or next_monotonic != "0":
             raise GuardError("systemd consume timer schedule state changed")
     elif timer_sub_state in {"running", "elapsed"}:
         if not last_trigger or next_realtime or next_monotonic != "infinity":
@@ -2966,6 +3030,10 @@ def _validate_systemd_task_contract(
             active_state != "inactive" or main_pid != "0"
         ):
             raise GuardError("systemd pre-arm consume service is already running")
+        if timer_sub_state == "waiting" and last_trigger:
+            if manifest.get("armed") is not True:
+                raise GuardError("systemd consume timer schedule state changed")
+            _validate_restarted_timer_stamp(timer_name, manifest)
         if timer_sub_state in {"running", "elapsed"}:
             if manifest.get("armed") is not True:
                 raise GuardError("systemd unarmed consume timer has already triggered")

@@ -18,6 +18,7 @@ fn command(args: &[&str], notify: &dyn Fn(controller::Stage)) -> R<Value> {
         ["preflight"] => return install::check_install(false),
         ["install"] => return install::check_install(true),
         ["recover", "--check"] => return install::check_recovery(),
+        ["recover", "--settings-only", "--confirm", token] => install::recover_settings(token)?,
         ["recover"] => install::recover(None)?,
         ["uninstall"] => install::uninstall()?,
         ["enable"] => controller::sync(true, notify)?,

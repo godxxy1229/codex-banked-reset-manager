@@ -4,6 +4,9 @@
 use super::*;
 use crate::tasks::Task;
 
+mod settings;
+pub use settings::recover_settings;
+
 struct Plan {
     snapshot: Value,
     policy: Value,
@@ -22,6 +25,13 @@ fn backup_dir(snapshot: &Value) -> R<PathBuf> {
         "BACKUP",
     )?;
     Ok(dir)
+}
+
+fn not_enrolling() -> R<()> {
+    check(
+        !state("enrollment.json")?.try_exists().map_err(|_| "READ")?,
+        "BUSY",
+    )
 }
 
 impl Plan {
@@ -121,15 +131,16 @@ impl Plan {
     }
 
     fn validate(&self, tasks: &Tasks) -> R<()> {
-        check(
-            !state("enrollment.json")?.try_exists().map_err(|_| "READ")?,
-            "BUSY",
-        )?;
+        not_enrolling()?;
         let list = tasks.list()?;
         check(!list.iter().any(|t| t.running), "BUSY")?;
         inventory(tasks, self.job.as_ref())?;
+        self.same_policy(&previous()?)?;
+        self.job.as_ref().map_or(Ok(()), |job| self.same_job(job))
+    }
+
+    fn same_policy(&self, current: &Value) -> R<()> {
         let old = &self.policy;
-        let current = previous()?;
         if self.snapshot["files"][0]["existed"] == true {
             check(policy()?.is_file(), "RECOVERY_CHANGED")?;
             for key in [
@@ -147,53 +158,57 @@ impl Plan {
                 "RECOVERY_CHANGED",
             )?;
         }
-        if let Some(job) = &self.job {
-            check(
-                old["enabled"] == true && old["blocked"].is_null() && job.armed(),
-                "RECOVERY_CHANGED",
-            )?;
-            let live = read(&job.path).map_err(|_| "RECOVERY_CHANGED")?;
-            check(live.is_object(), "RECOVERY_CHANGED")?;
-            // A migration can change the runner and CLI metadata, never the
-            // dispatch history, account, selected target, ID or schedule.
-            if live != job.data {
-                check(live["schemaVersion"] == 4, "RECOVERY_CHANGED")?;
-                let sha = text(&live, "nativeSha256").map_err(|_| "RECOVERY_CHANGED")?;
-                check(hash(&runtime(sha)?)? == sha, "RECOVERY_CHANGED")?;
-                for key in ["codexExe", "codexVersion", "codexSha256", "codexHome"] {
-                    check(
-                        live["runtime"][key] == job.data["runtime"][key],
-                        "RECOVERY_CHANGED",
-                    )?;
-                }
+        check(
+            self.job.is_none() || current["quarantine"] == old["quarantine"],
+            "RECOVERY_CHANGED",
+        )
+    }
+
+    /// The backup holds an armed, unsent reservation that nobody cancelled.
+    fn unsent(&self, job: &Job) -> R<()> {
+        check(
+            self.policy["enabled"] == true
+                && self.policy["blocked"].is_null()
+                && job.armed()
+                && !job
+                    .path
+                    .with_extension("json.cancel")
+                    .try_exists()
+                    .map_err(|_| "RECOVERY_CHANGED")?,
+            "RECOVERY_CHANGED",
+        )
+    }
+
+    fn same_job(&self, job: &Job) -> R<()> {
+        self.unsent(job)?;
+        let live = read(&job.path).map_err(|_| "RECOVERY_CHANGED")?;
+        check(live.is_object(), "RECOVERY_CHANGED")?;
+        // A migration can change the runner and CLI metadata, never the
+        // dispatch history, account, selected target, ID or schedule.
+        if live != job.data {
+            check(live["schemaVersion"] == 4, "RECOVERY_CHANGED")?;
+            let sha = text(&live, "nativeSha256").map_err(|_| "RECOVERY_CHANGED")?;
+            check(hash(&runtime(sha)?)? == sha, "RECOVERY_CHANGED")?;
+            for key in ["codexExe", "codexVersion", "codexSha256", "codexHome"] {
+                check(
+                    live["runtime"][key] == job.data["runtime"][key],
+                    "RECOVERY_CHANGED",
+                )?;
             }
-            let mut normalized = live;
-            for key in ["schemaVersion", "runtime", "nativeSha256"] {
-                match job.data.get(key) {
-                    Some(v) => normalized[key] = v.clone(),
-                    None => {
-                        normalized
-                            .as_object_mut()
-                            .ok_or("RECOVERY_CHANGED")?
-                            .remove(key);
-                    }
-                }
-            }
-            check(
-                normalized == job.data
-                    && !job
-                        .path
-                        .with_extension("json.cancel")
-                        .try_exists()
-                        .map_err(|_| "RECOVERY_CHANGED")?,
-                "RECOVERY_CHANGED",
-            )?;
-            check(
-                current["quarantine"] == old["quarantine"],
-                "RECOVERY_CHANGED",
-            )?;
         }
-        Ok(())
+        let mut normalized = live;
+        for key in ["schemaVersion", "runtime", "nativeSha256"] {
+            match job.data.get(key) {
+                Some(v) => normalized[key] = v.clone(),
+                None => {
+                    normalized
+                        .as_object_mut()
+                        .ok_or("RECOVERY_CHANGED")?
+                        .remove(key);
+                }
+            }
+        }
+        check(normalized == job.data, "RECOVERY_CHANGED")
     }
 
     fn verify_target(&self) -> R<i64> {
@@ -239,7 +254,11 @@ impl Plan {
 
 pub fn check_recovery() -> R<Value> {
     let plan = Plan::read()?;
-    plan.validate(&Tasks::open(false)?)?;
+    let tasks = Tasks::open(false)?;
+    if plan.past_expiry() {
+        return plan.preview_settings(&tasks, Plan::verify_expired);
+    }
+    plan.validate(&tasks)?;
     plan.verify_target()?;
     Ok(json!({"recovery":true, "token":plan.token,
         "schedule":plan.job.as_ref().map(|j| &j.data["schedule"])}))
@@ -268,7 +287,7 @@ pub fn recover(expected: Option<&str>) -> R<()> {
 mod tests {
     use super::*;
 
-    fn isolated(test: impl FnOnce()) {
+    pub(super) fn isolated(test: impl FnOnce()) {
         let temp = tempfile::tempdir().unwrap();
         TEST_ROOT.with_borrow_mut(|r| *r = Some(temp.path().into()));
         prepare().unwrap();
@@ -286,7 +305,11 @@ mod tests {
     }
 
     fn fixture() -> (Value, Job, PathBuf) {
-        // Neither runner contains executable code. All triggers are in the future.
+        fixture_at(now() + 7200)
+    }
+
+    pub(super) fn fixture_at(expiry: i64) -> (Value, Job, PathBuf) {
+        // The runner contains no executable code.
         let bytes = b"original placeholder";
         let bin = runtime(&digest(bytes)).unwrap();
         fs::write(&bin, bytes).unwrap();
@@ -297,7 +320,7 @@ mod tests {
         p["accountEmailSha256"] = json!(digest(b"fake account"));
         p["blocked"] = Value::Null;
         p["approvedCli"] = json!({"codexExe":"mock","codexVersion":"mock","codexSha256":digest(b"fake CLI"),"codexHome":"mock"});
-        let target = json!({"creditIdSha256":digest(b"fake entry"),"expiresAt":now()+7200,"grantedAt":now()-10,"resetType":"codexRateLimits"});
+        let target = json!({"creditIdSha256":digest(b"fake entry"),"expiresAt":expiry,"grantedAt":expiry-7210,"resetType":"codexRateLimits"});
         let mut j = Job::new(&p, &target).unwrap();
         j.data["state"] = json!("ARMED");
         j.data["armed"] = json!(true);
@@ -307,35 +330,43 @@ mod tests {
         (p, j, bin)
     }
 
+    /// Publishes the marker and backup without a scheduler.
+    pub(super) fn snapshot(j: &Job, bin: &Path) -> (PathBuf, Value) {
+        let dir = root()
+            .unwrap()
+            .join("backups")
+            .join(Uuid::new_v4().to_string());
+        let mut s = json!({"dir":dir,"format":2,"files":[],"tasks":[
+            {"name":SYNC,"xml":xml(bin,None).unwrap()},
+            {"name":j.name,"xml":xml(bin,Some((&j.path,j.t))).unwrap()}]});
+        for (i, path) in [policy().unwrap(), shortcut().unwrap(), j.path.clone()]
+            .iter()
+            .enumerate()
+        {
+            let exists = path.exists();
+            if exists {
+                copy(path, &dir.join(i.to_string())).unwrap();
+            }
+            s["files"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"path":path,"existed":exists,"sha256":hash(path).ok()}));
+        }
+        publish(&dir, &s);
+        (dir, s)
+    }
+
+    pub(super) fn publish(dir: &Path, snap: &Value) {
+        save(&marker().unwrap(), snap).unwrap();
+        save(&dir.join("snapshot.json"), snap).unwrap();
+    }
+
     #[test]
     fn invalid_snapshot_never_writes_files() {
         isolated(|| {
             let (p, j, bin) = fixture();
-            let dir = root()
-                .unwrap()
-                .join("backups")
-                .join(Uuid::new_v4().to_string());
-            let mut s = json!({"dir":dir,"format":2,"files":[],"tasks":[
-                {"name":SYNC,"xml":xml(&bin,None).unwrap()},
-                {"name":j.name,"xml":xml(&bin,Some((&j.path,j.t))).unwrap()}]});
-            for (i, path) in [policy().unwrap(), shortcut().unwrap(), j.path.clone()]
-                .iter()
-                .enumerate()
-            {
-                let exists = path.exists();
-                if exists {
-                    copy(path, &dir.join(i.to_string())).unwrap();
-                }
-                s["files"]
-                    .as_array_mut()
-                    .unwrap()
-                    .push(json!({"path":path,"existed":exists,"sha256":hash(path).ok()}));
-            }
-            let publish = |snap: &Value| {
-                save(&marker().unwrap(), snap).unwrap();
-                save(&dir.join("snapshot.json"), snap).unwrap();
-            };
-            publish(&s);
+            let (dir, s) = snapshot(&j, &bin);
+            let publish = |snap: &Value| publish(&dir, snap);
             assert!(Plan::read().unwrap().job.unwrap().armed());
             let mut beta5 = s.clone();
             beta5.as_object_mut().unwrap().remove("format");
@@ -460,6 +491,31 @@ mod tests {
                     assert_eq!(plan.apply(tasks, |_| Ok(now())), Err("NO_MIGRATION"));
                 }
             })
+        });
+        // Real COM registration and readback, using only a temporary folder
+        // and a non-executable placeholder. No live clock or account access.
+        isolated(|| {
+            Tasks::isolated(|tasks| {
+                let (_, j, bin) = fixture_at(now() - 3600);
+                tasks.register(SYNC, &xml(&bin, None).unwrap()).unwrap();
+                tasks
+                    .register(&j.name, &xml(&bin, Some((&j.path, j.t))).unwrap())
+                    .unwrap();
+                tasks.shortcut(&bin, &shortcut().unwrap()).unwrap();
+                backup(tasks, Some(&j)).unwrap();
+                let plan = Plan::read().unwrap();
+                let preview = plan.preview_settings(tasks, |_| Ok(now())).unwrap();
+                assert_eq!(preview["settingsOnly"], true);
+                assert!(tasks.get(&j.name).unwrap().enabled);
+                plan.apply_settings(tasks, |_| Ok(now())).unwrap();
+                let p = previous().unwrap();
+                assert_eq!(p["enabled"], false);
+                assert_eq!(p["lastResult"]["state"], "MISSED");
+                assert!(p["currentJob"].is_null());
+                assert!(!tasks.get(&j.name).unwrap().enabled);
+                assert!(tasks.get(SYNC).unwrap().enabled);
+                assert!(!marker().unwrap().exists());
+            });
         });
     }
 }

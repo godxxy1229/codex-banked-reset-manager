@@ -820,6 +820,203 @@ NoNewPrivileges=yes
                 TIMER, self.manifest_path, self.manifest
             )
 
+    # A reservation made on 2029-12-20 whose timer was started again later,
+    # for example by a new login, and is still waiting for 2030-01-01.
+    RESTART_NOW = dt.datetime(2029, 12, 31, 12, tzinfo=dt.timezone.utc).timestamp()
+    RESTART_CREATED = "2029-12-20T08:15:00Z"
+    RESTART_STAMP = "Thu 2029-12-20 08:15:30 UTC"
+
+    def validate_restarted(
+        self,
+        *,
+        timer: dict[str, str] | None = None,
+        evidence: dict[str, str | None] | None = None,
+        service: dict[str, str] | None = None,
+        manifest: dict[str, object] | None = None,
+        now: float = RESTART_NOW,
+        live: bool = False,
+    ) -> int:
+        """Run the validator on systemctl text and return the evidence reads.
+
+        "timer" changes both timer reads. "evidence" changes only the second
+        read, which asks for LastTriggerUSecMonotonic. None drops a property.
+        """
+        common = {"LoadState": "loaded", "DropInPaths": "", "NeedDaemonReload": "no"}
+        units: dict[str, dict[str, str | None]] = {
+            TIMER: {
+                **common,
+                "ActiveState": "active",
+                "UnitFileState": "enabled",
+                "FragmentPath": str(self.units / TIMER),
+                "SubState": "waiting",
+                "LastTriggerUSec": self.RESTART_STAMP,
+                "LastTriggerUSecMonotonic": "0",
+                "NextElapseUSecRealtime": "Tue 2030-01-01 00:00:00 UTC",
+                "NextElapseUSecMonotonic": "0",
+                **(timer or {}),
+            },
+            self.service_name: {
+                **common,
+                "ActiveState": "inactive",
+                "UnitFileState": "static",
+                "FragmentPath": str(self.units / self.service_name),
+                "MainPID": "0",
+                "InvocationID": "",
+                **(service or {}),
+            },
+        }
+        evidence_reads = 0
+
+        def systemctl(command: list[str], **options: object) -> object:
+            nonlocal evidence_reads
+            self.assertEqual(command[:3], ["/usr/bin/systemctl", "--user", "show"])
+            environment = options["env"]
+            self.assertEqual((environment["LC_ALL"], environment["TZ"]), ("C", "UTC"))
+            requested = {
+                item.split("=", 1)[1] for item in command if item.startswith("--property=")
+            }
+            values = dict(units[command[3]])
+            if "LastTriggerUSecMonotonic" in requested:
+                evidence_reads += 1
+                values.update(evidence or {})
+            lines = [
+                f"{key}={value}"
+                for key, value in values.items()
+                if key in requested and value is not None
+            ]
+            return subprocess.CompletedProcess(command, 0, "\n".join(lines) + "\n", "")
+
+        if manifest is None:
+            manifest = dict(self.manifest, createdAtUtc=self.RESTART_CREATED)
+        patches = self.patches()
+        with (
+            patches[0],
+            patches[1],
+            patches[2],
+            patches[4],
+            patches[5],
+            mock.patch.object(guard.shutil, "which", return_value="/usr/bin/systemctl"),
+            mock.patch.object(guard.subprocess, "run", side_effect=systemctl),
+            mock.patch.object(guard.time, "time", return_value=now),
+        ):
+            guard._validate_scheduled_task_contract(
+                TIMER, self.manifest_path, manifest, require_live_identity=live
+            )
+        return evidence_reads
+
+    def assert_restart_refused(self, message: str, **changes: object) -> None:
+        with self.assertRaisesRegex(guard.GuardError, message) as raised:
+            self.validate_restarted(**changes)
+        # A subclass would let the manager treat the job as firing or elapsed.
+        self.assertIs(type(raised.exception), guard.GuardError)
+
+    def test_restarted_future_timer_with_only_a_past_stamp_is_accepted(self) -> None:
+        self.assertEqual(self.validate_restarted(), 1)
+        for stamp in ("Thu 2029-12-20 08:15:00 UTC", "Mon 2029-12-31 12:00:00 UTC"):
+            with self.subTest(stamp=stamp):
+                self.validate_restarted(timer={"LastTriggerUSec": stamp})
+        # A first start has no last trigger and needs no stamp evidence.
+        self.assertEqual(self.validate_restarted(timer={"LastTriggerUSec": ""}), 0)
+
+    def test_restarted_timer_with_any_sign_of_a_trigger_is_refused(self) -> None:
+        changed = "schedule state changed"
+        for evidence in (
+            {"LastTriggerUSecMonotonic": "2h 3min 4.567890s"},
+            {"LastTriggerUSecMonotonic": "infinity"},
+            {"LastTriggerUSecMonotonic": ""},
+            {"LastTriggerUSec": "Tue 2030-01-01 00:00:00 UTC"},
+            {"LastTriggerUSec": "Tue 2030-01-01 00:00:01 UTC"},
+            {"SubState": "running"},
+            {"SubState": "elapsed"},
+            {"NextElapseUSecMonotonic": "infinity"},
+            {"NextElapseUSecMonotonic": "1min"},
+        ):
+            with self.subTest(evidence=evidence):
+                self.assert_restart_refused(changed, evidence=evidence)
+        for service in ({"ActiveState": "activating"}, {"MainPID": "42"}):
+            with self.subTest(service=service):
+                self.assert_restart_refused("already running", service=service)
+
+    def test_restarted_timer_must_still_wait_for_the_exact_trigger(self) -> None:
+        for value in (
+            "Mon 2029-12-31 23:59:59 UTC",
+            "Tue 2030-01-01 00:00:01 UTC",
+            "Wed 2031-01-01 00:00:00 UTC",
+            "Tue 2030-01-01 09:00:00 KST",
+            "Tue 2030-01-01 00:00:00.000000 UTC",
+            "@1893456000",
+            "n/a",
+            "",
+        ):
+            with self.subTest(next_elapse=value):
+                self.assert_restart_refused(
+                    "schedule state changed", timer={"NextElapseUSecRealtime": value}
+                )
+
+    def test_restarted_timer_stamp_must_be_strict_and_belong_to_the_job(self) -> None:
+        for stamp in (
+            "Thu 2029-12-20 08:14:59 UTC",  # before this reservation existed
+            "Mon 2029-12-31 12:00:01 UTC",  # later than the current time
+        ):
+            with self.subTest(stamp=stamp):
+                self.assert_restart_refused(
+                    "schedule state changed", timer={"LastTriggerUSec": stamp}
+                )
+        for stamp in (
+            "Fri 2029-12-20 08:15:30 UTC",
+            "Thu 2029-12-20 17:15:30 KST",
+            "Thu 2029-12-20 8:15:30 UTC",
+            "Thu 2029-12-20 08:15:30.000000 UTC",
+            "Thu 2029-12-20 08:15:30 UTC; 1 week ago",
+            "Thu 2029-02-30 08:15:30 UTC",
+            "@1892448930",
+            "n/a",
+        ):
+            with self.subTest(stamp=stamp):
+                self.assert_restart_refused(
+                    "timestamp is invalid", timer={"LastTriggerUSec": stamp}
+                )
+        self.assert_restart_refused(
+            "incomplete", evidence={"LastTriggerUSecMonotonic": None}
+        )
+
+    def test_restarted_timer_is_accepted_only_for_an_armed_reservation(self) -> None:
+        armed = dict(self.manifest, createdAtUtc=self.RESTART_CREATED)
+        self.assert_restart_refused(
+            "schedule state changed", manifest=dict(armed, armed=False, state="UNARMED")
+        )
+        self.assert_restart_refused(
+            "invalid manifest phase",
+            manifest=dict(armed, armed=False, state="INDETERMINATE"),
+        )
+        self.assert_restart_refused("identity changed", manifest=armed, live=True)
+        for created in (None, "", "2029-12-20 08:15:00"):
+            with self.subTest(created=created):
+                self.assert_restart_refused(
+                    "timestamp is invalid", manifest=dict(armed, createdAtUtc=created)
+                )
+
+    def test_restarted_timer_that_is_due_is_left_to_fire(self) -> None:
+        trigger = guard._parse_iso_utc(self.manifest["schedule"]["triggerAtUtc"])
+        self.validate_restarted(now=trigger - 0.001)
+        settle = guard.SYSTEMD_TRIGGER_SETTLE_SECONDS
+        for now in (trigger, trigger + settle - 0.001):
+            with (
+                self.subTest(now=now),
+                self.assertRaises(guard.SystemdTriggerInProgressError),
+            ):
+                self.validate_restarted(now=now)
+        self.assert_restart_refused("schedule state changed", now=trigger + settle)
+        # The same window never hides a real trigger.
+        for evidence in (
+            {"LastTriggerUSecMonotonic": "5min"},
+            {"LastTriggerUSec": "Tue 2030-01-01 00:00:00 UTC"},
+        ):
+            with self.subTest(evidence=evidence):
+                self.assert_restart_refused(
+                    "schedule state changed", now=trigger + 5, evidence=evidence
+                )
+
     def test_manual_start_specifier_pid_and_reload_mutations_are_rejected(self) -> None:
         original = self.service_text
         self.service_text = original.replace("RefuseManualStart=yes\n", "")

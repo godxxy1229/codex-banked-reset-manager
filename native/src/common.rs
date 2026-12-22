@@ -79,8 +79,65 @@ pub fn atomic(p: &Path, bytes: &[u8]) -> R<()> {
     tmp.write_all(bytes)
         .and_then(|_| tmp.as_file().sync_all())
         .map_err(|_| "WRITE")?;
-    tmp.persist(p).map_err(|_| "WRITE")?;
-    Ok(())
+    replace(tmp, p)
+}
+// Another process may briefly hold the file open, which Windows reports as
+// access denied or a sharing violation. Nothing else is worth waiting for.
+const REPLACE_LIMIT: Duration = Duration::from_secs(1);
+const REPLACE_POLL: Duration = Duration::from_millis(20);
+
+/// Moves the synced file into place, retrying the same file for a limited time.
+/// The wait must not hide another writer, so any change to the destination ends it.
+fn replace(mut tmp: tempfile::NamedTempFile, p: &Path) -> R<()> {
+    let before = stamp(p);
+    let start = Instant::now();
+    loop {
+        let failed = match tmp.persist(p) {
+            Ok(_) => return Ok(()),
+            Err(e) => e,
+        };
+        let held = matches!(
+            failed.error.raw_os_error().map(|code| code as u32),
+            Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)
+        );
+        check(
+            held && before.is_ok() && start.elapsed() < REPLACE_LIMIT,
+            "WRITE",
+        )?;
+        std::thread::sleep(REPLACE_POLL);
+        check(stamp(p) == before, "WRITE")?;
+        tmp = failed.file;
+    }
+}
+/// Volume, file index, size and last write of the destination, or None if it is missing.
+/// Fails for a directory or read-only file, where waiting cannot help.
+fn stamp(p: &Path) -> R<Option<[u32; 7]>> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    // Reading attributes alone does not conflict with any other open handle.
+    let file = match OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+        .open(p)
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err("WRITE"),
+    };
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    check(
+        unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } != 0
+            && info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_READONLY) == 0,
+        "WRITE",
+    )?;
+    Ok(Some([
+        info.dwVolumeSerialNumber,
+        info.nFileIndexHigh,
+        info.nFileIndexLow,
+        info.nFileSizeHigh,
+        info.nFileSizeLow,
+        info.ftLastWriteTime.dwHighDateTime,
+        info.ftLastWriteTime.dwLowDateTime,
+    ]))
 }
 pub fn save(p: &Path, v: &Value) -> R<()> {
     atomic(p, &serde_json::to_vec_pretty(v).map_err(|_| "JSON")?)
@@ -175,4 +232,111 @@ pub fn local(t: i64) -> R<SYSTEMTIME> {
         "TIME_FORMAT",
     )?;
     Ok(out)
+}
+/// Opens a file the way Python's open() does, without allowing it to be replaced.
+#[cfg(test)]
+pub fn hold(p: &Path, write: bool) -> File {
+    use std::os::windows::fs::OpenOptionsExt;
+    OpenOptions::new()
+        .read(true)
+        .write(write)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .open(p)
+        .unwrap()
+}
+/// Real file handles in a temporary directory.
+#[cfg(test)]
+mod replace_tests {
+    use super::*;
+    const HELD: Duration = Duration::from_millis(150);
+
+    fn fixture() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("policy.json");
+        fs::write(&file, "old").unwrap();
+        (dir, file)
+    }
+    // A failed or finished write leaves no temporary file behind.
+    fn only_entry(dir: &tempfile::TempDir) -> bool {
+        fs::read_dir(dir.path()).unwrap().count() == 1
+    }
+
+    #[test]
+    fn a_brief_reader_only_delays_the_write() {
+        let (dir, file) = fixture();
+        let start = Instant::now();
+        let reader = hold(&file, false);
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                std::thread::sleep(HELD);
+                drop(reader);
+            });
+            atomic(&file, b"new").unwrap();
+        });
+        assert!(start.elapsed() >= HELD);
+        assert_eq!(fs::read(&file).unwrap(), b"new");
+        assert!(only_entry(&dir));
+        // Rust's own readers share deletion, which some Windows versions still refuse.
+        let reader = File::open(&file).unwrap();
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                std::thread::sleep(HELD);
+                drop(reader);
+            });
+            atomic(&file, b"newer").unwrap();
+        });
+        assert_eq!(fs::read(&file).unwrap(), b"newer");
+        assert!(only_entry(&dir));
+    }
+
+    #[test]
+    fn a_lasting_reader_fails_the_write_and_keeps_the_original() {
+        let (dir, file) = fixture();
+        let reader = hold(&file, false);
+        let start = Instant::now();
+        assert_eq!(atomic(&file, b"new"), Err("WRITE"));
+        assert!(start.elapsed() >= REPLACE_LIMIT);
+        assert!(start.elapsed() < REPLACE_LIMIT * 10);
+        assert_eq!(fs::read(&file).unwrap(), b"old");
+        assert!(only_entry(&dir));
+        drop(reader);
+        atomic(&file, b"new").unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"new");
+    }
+
+    #[test]
+    fn a_retry_never_overwrites_another_update() {
+        let (dir, file) = fixture();
+        let mut writer = hold(&file, true);
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                std::thread::sleep(HELD);
+                writer.write_all(b"other update").unwrap();
+            });
+            assert_eq!(atomic(&file, b"new"), Err("WRITE"));
+        });
+        assert_eq!(fs::read(&file).unwrap(), b"other update");
+        assert!(only_entry(&dir));
+        // A replacement with identical content is still a different file.
+        let before = stamp(&file).unwrap();
+        assert!(before.is_some() && stamp(&file).unwrap() == before);
+        atomic(&file, b"other update").unwrap();
+        assert_ne!(stamp(&file).unwrap(), before);
+    }
+
+    #[test]
+    fn permanent_refusals_are_not_retried() {
+        let (dir, file) = fixture();
+        assert_eq!(stamp(&dir.path().join("missing")), Ok(None));
+        assert_eq!(stamp(dir.path()), Err("WRITE"));
+        let original = fs::metadata(&file).unwrap().permissions();
+        let mut readonly = original.clone();
+        readonly.set_readonly(true);
+        fs::set_permissions(&file, readonly).unwrap();
+        let refused = (stamp(&file), atomic(&file, b"new"));
+        fs::set_permissions(&file, original).unwrap();
+        assert_eq!(refused, (Err("WRITE"), Err("WRITE")));
+        assert_eq!(fs::read(&file).unwrap(), b"old");
+        assert!(only_entry(&dir));
+    }
 }

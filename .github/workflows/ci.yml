@@ -51,7 +51,8 @@ jobs:
         run: >-
           tests/ci_rust_tests.ps1 -Mode Suite -MinimumPassed 20 -RequireIgnored
           ui::tests::windows_preview, install::scheduler_rollback,
-          controller::retire_before_selecting_successor, install::recovery::tests::interrupted_updates
+          controller::retire_before_selecting_successor, install::recovery::tests::interrupted_updates,
+          controller::pause_tests::windows_task_stays_verifiable_after_disabling
 
   com:
     name: Isolated COM test ${{ matrix.test }}
@@ -64,6 +65,7 @@ jobs:
         test:
           - install::scheduler_rollback
           - controller::retire_before_selecting_successor
+          - controller::pause_tests::windows_task_stays_verifiable_after_disabling
           - install::recovery::tests::interrupted_updates
     steps:
       - uses: actions/checkout@v5
@@ -92,9 +94,9 @@ jobs:
           - { label: Windows x64, os: windows-latest, arch: x64, python: "3.13",
               required: test_transport test_installer_admission test_manager_subprocess }
           - { label: Ubuntu x64, os: ubuntu-24.04, arch: x64, python: "3.12",
-              required: test_transport test_linux_guard test_linux_installer test_linux_manager test_linux_logs }
+              required: test_transport test_linux_guard test_linux_installer test_linux_manager test_linux_logs test_linux_python_recovery }
           - { label: Ubuntu ARM64, os: ubuntu-24.04-arm, arch: arm64, python: "3.12",
-              required: test_transport test_linux_guard test_linux_installer test_linux_manager test_linux_logs test_linux_arm64 }
+              required: test_transport test_linux_guard test_linux_installer test_linux_manager test_linux_logs test_linux_python_recovery test_linux_arm64 }
     steps:
       - uses: actions/checkout@v5
         with: { persist-credentials: false }
@@ -136,6 +138,12 @@ jobs:
           --require-python "${{ matrix.python }}" --require-arch "${{ matrix.arch }}" --min-executed 0
           --module test_linux_systemd_session --systemd-session "${STATUS:-unavailable}"
           --systemd-detail "$DETAIL"
+      - name: Verify a missing Python service with systemd
+        if: runner.os == 'Linux' && steps.session.outputs.status == 'available'
+        env:
+          RUN_SYSTEMD_SESSION_TESTS: "1"
+        run: >-
+          python -B -m unittest -v tests.test_linux_python_recovery.RealSystemdTests
       - name: Stop the CI-only user manager
         if: always() && steps.session.outputs.mode == 'ci-user-service'
         run: sudo -n systemctl stop "user@$(id -u).service"
@@ -161,3 +169,74 @@ jobs:
           path: |
             dist/CodexResetManager-x64.exe
             dist/SHA256SUMS.txt
+
+  windows-arm:
+    name: Packaged x64 build on Windows 11 ARM64
+    if: github.event_name != 'pull_request'
+    needs: package
+    runs-on: windows-11-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with: { persist-credentials: false }
+      - name: Download the files saved by the package job
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: windows-x64-${{ github.sha }}
+          path: dist
+      - name: Check preview and CLI detection under x64 emulation
+        shell: pwsh
+        run: tests/ci_windows_arm.ps1 -Executable dist/CodexResetManager-x64.exe -HostArchitecture Arm64
+
+  # Test executable for windows-arm-com only. It is kept out of the release files.
+  com-tests-x64:
+    name: Build x64 COM tests for Windows 11 ARM64
+    if: github.event_name != 'pull_request'
+    needs: rust
+    runs-on: windows-latest
+    timeout-minutes: 20
+    outputs:
+      sha256: ${{ steps.export.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@v5
+        with: { persist-credentials: false }
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git/db
+            target
+          key: rust-windows-x64-${{ hashFiles('Cargo.lock', 'native/Cargo.toml') }}
+          restore-keys: rust-windows-x64-
+      - name: Build the test executable without running it
+        id: export
+        shell: pwsh
+        run: tests/ci_rust_tests.ps1 -Mode Export -Destination com-tests/CodexResetComTests-x64.exe
+      - name: Save the test executable
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: com-tests-x64-${{ github.sha }}
+          if-no-files-found: error
+          retention-days: 7
+          path: com-tests/CodexResetComTests-x64.exe
+
+  windows-arm-com:
+    name: Isolated COM tests on Windows 11 ARM64
+    if: github.event_name != 'pull_request'
+    needs: com-tests-x64
+    runs-on: windows-11-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with: { persist-credentials: false }
+      - name: Download the test executable from this run
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: com-tests-x64-${{ github.sha }}
+          path: com-tests
+      - name: Run each COM test under x64 emulation
+        shell: pwsh
+        run: >-
+          tests/ci_windows_arm.ps1 -ComTests com-tests/CodexResetComTests-x64.exe
+          -Sha256 "${{ needs.com-tests-x64.outputs.sha256 }}" -HostArchitecture Arm64

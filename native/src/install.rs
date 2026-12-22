@@ -3,7 +3,7 @@ use crate::{
     controller::{barrier, inspect},
     model::*,
     server::earliest,
-    tasks::{SYNC, Tasks, xml},
+    tasks::{SYNC, Task, Tasks, xml},
 };
 use serde_json::{Value, json};
 use std::{
@@ -13,7 +13,7 @@ use std::{
 use uuid::Uuid;
 
 mod recovery;
-pub use recovery::{check_recovery, recover};
+pub use recovery::{check_recovery, recover, recover_settings};
 
 pub fn shortcut() -> R<PathBuf> {
     #[cfg(test)]
@@ -78,6 +78,27 @@ fn restore(tasks: &Tasks, data: &Value) -> R<()> {
     restore_snapshot(tasks, data)?;
     finish()
 }
+fn saved_file(data: &Value, i: usize) -> R<Option<Vec<u8>>> {
+    let e = &data["files"][i];
+    if !e["existed"].as_bool().ok_or("BACKUP")? {
+        return Ok(None);
+    }
+    let file = Path::new(text(data, "dir")?).join(i.to_string());
+    let bytes = fs::read(file).map_err(|_| "BACKUP")?;
+    check(
+        data.get("format").is_none() || e["sha256"] == digest(&bytes),
+        "BACKUP",
+    )?;
+    Ok(Some(bytes))
+}
+fn restore_file(path: &Path, content: Option<Vec<u8>>) -> R<()> {
+    if let Some(bytes) = content {
+        atomic(path, &bytes)?
+    } else if path.try_exists().map_err(|_| "RESTORE")? {
+        fs::remove_file(path).map_err(|_| "RESTORE")?
+    }
+    Ok(())
+}
 fn restore_snapshot(tasks: &Tasks, data: &Value) -> R<()> {
     let dir = Path::new(text(data, "dir")?);
     check(
@@ -95,24 +116,10 @@ fn restore_snapshot(tasks: &Tasks, data: &Value) -> R<()> {
                 || path.parent() == Some(&root()?.join("manifests")),
             "BACKUP",
         )?;
-        let content = if e["existed"].as_bool().ok_or("BACKUP")? {
-            let bytes = fs::read(dir.join(i.to_string())).map_err(|_| "BACKUP")?;
-            check(
-                data.get("format").is_none() || e["sha256"] == digest(&bytes),
-                "BACKUP",
-            )?;
-            Some(bytes)
-        } else {
-            None
-        };
-        files.push((path, content));
+        files.push((path, saved_file(data, i)?));
     }
     for (path, content) in files {
-        if let Some(bytes) = content {
-            atomic(path, &bytes)?
-        } else if path.try_exists().map_err(|_| "RESTORE")? {
-            fs::remove_file(path).map_err(|_| "RESTORE")?
-        }
+        restore_file(path, content)?
     }
     for e in data["tasks"].as_array().ok_or("BACKUP")? {
         let name = text(e, "name")?;
@@ -132,6 +139,21 @@ fn previous() -> R<Value> {
         Ok(blank())
     }
 }
+fn verify_sync(p: &Value, sync: &Task) -> R<()> {
+    check(!sync.running, "BUSY")?;
+    if p["schemaVersion"] != 1 {
+        return sync.verify(&binding(p)?, None, None);
+    }
+    let script = sync.script()?;
+    check(
+        Path::new(&script)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s.starts_with("codex_reset_manager-")),
+        "LEGACY",
+    )?;
+    sync.verify(&exe()?, None, Some(&script))
+}
 fn verify_existing(tasks: &Tasks, p: &Value, j: Option<&Job>) -> R<()> {
     inventory(tasks, j)?;
     let sync = tasks.list()?.into_iter().find(|x| x.name == SYNC);
@@ -142,35 +164,20 @@ fn verify_existing(tasks: &Tasks, p: &Value, j: Option<&Job>) -> R<()> {
         return Ok(());
     }
     let sync = sync.ok_or("MISSING_TASK")?;
-    check(!sync.running, "BUSY")?;
+    verify_sync(p, &sync)?;
+    let Some(j) = j else { return Ok(()) };
     if p["schemaVersion"] == 1 {
-        let script = sync.script()?;
-        check(
-            Path::new(&script)
-                .file_name()
-                .and_then(|s| s.to_str())
-                .is_some_and(|s| s.starts_with("codex_reset_manager-")),
-            "LEGACY",
-        )?;
-        sync.verify(&exe()?, None, Some(&script))?;
-        if let Some(j) = j {
-            for k in ["codexExe", "codexVersion", "codexSha256", "signerSubject"] {
-                check(p["approvedCli"][k] == j.data["runtime"][k], "LEGACY")?
-            }
-            tasks.get(&j.name)?.verify(
-                &exe()?,
-                Some((&j.path, j.t)),
-                Some(text(p, "runtimeGuard")?),
-            )?;
+        for k in ["codexExe", "codexVersion", "codexSha256", "signerSubject"] {
+            check(p["approvedCli"][k] == j.data["runtime"][k], "LEGACY")?
         }
+        tasks.get(&j.name)?.verify(
+            &exe()?,
+            Some((&j.path, j.t)),
+            Some(text(p, "runtimeGuard")?),
+        )
     } else {
-        let bin = binding(p)?;
-        sync.verify(&bin, None, None)?;
-        if let Some(j) = j {
-            j.verify(tasks, &bin)?
-        }
+        j.verify(tasks, &binding(p)?)
     }
-    Ok(())
 }
 pub fn check_install(apply: bool) -> R<Value> {
     if apply {
