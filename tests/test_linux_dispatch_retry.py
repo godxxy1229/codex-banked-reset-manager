@@ -25,6 +25,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import codex_reset_guard as guard
+import codex_reset_manager as manager
 
 EMAIL = "linux.dispatch@example.com"
 CREDIT = "linux-dispatch-fake-credit"
@@ -426,6 +427,133 @@ class TransientRetryTests(LinuxRunCase):
         self.assertEqual(self.run_live(server, clock).state, "DISARMED")
         self.assertEqual((sum(clock.sleeps), server.consumed), (4.0, []))
         self.assertEqual(self.outcome(), ("DISARMED", "preDispatch", "USER_CANCELLED"))
+
+
+class TaskQueryTimeoutTests(LinuxRunCase):
+    """No connection is opened before systemd confirms the timer, service and PID."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.answers: list[guard.GuardError | None] = []
+        self.lasting: guard.GuardError | None = None
+        self.query_seconds = 0.0
+        self.clock = Clock(PROCESS)
+        self.server = Server()
+
+    @staticmethod
+    def timeout() -> guard.SystemdQueryTimeoutError:
+        return guard.SystemdQueryTimeoutError("fake systemctl timeout")
+
+    def verify_task(self, _name, _path, _manifest) -> None:
+        self.checks.append("task")
+        self.assertEqual(self.server.connections, 0)
+        self.clock.value += self.query_seconds
+        answer = self.answers.pop(0) if self.answers else self.lasting
+        if answer is not None:
+            raise answer
+
+    def block(self, code: str) -> None:
+        path = self.root / "state" / "policy.json"
+        policy = json.loads(path.read_text(encoding="utf-8"))
+        policy["blocked"] = {"code": code, "atUtc": utc(TRIGGER)}
+        path.write_text(json.dumps(policy), encoding="utf-8")
+
+    def test_recovery_repeats_every_check_and_sends_one_request(self) -> None:
+        self.answers = [self.timeout(), self.timeout()]
+        self.assertEqual(self.run_live(self.server, self.clock).state, "SUCCEEDED")
+        self.assertEqual((self.server.connections, len(self.server.consumed)), (1, 1))
+        self.assertEqual(self.checks[:7], ["cli", "task", "cli", "task", "cli", "task", "time"])
+        self.assertEqual(self.clock.sleeps, [1.0, 1.0, 1.0])
+        retries = [row for row in self.events() if row["event"] == "pre-dispatch-retry"]
+        self.assertEqual({row["failureCode"] for row in retries},
+                         {"PRE_DISPATCH_TASK_QUERY_TIMEOUT"})
+
+    def test_lasting_timeout_stops_at_the_cutoff_without_a_connection(self) -> None:
+        self.clock.value, self.lasting = float(TRIGGER), self.timeout()
+        with self.assertRaises(guard.GuardError):
+            self.run_live(self.server, self.clock)
+        self.assertEqual(self.clock.now(), CUTOFF)
+        self.assertEqual(self.server.connections, 0)
+        self.assertEqual(self.outcome(), ("FAILED", "preDispatch", "PRE_DISPATCH_TASK_QUERY_TIMEOUT"))
+        self.assertIn(self.outcome()[2], manager.TRANSIENT_PRE_DISPATCH_FAILURES)
+
+    def test_answer_at_the_cutoff_is_too_late(self) -> None:
+        for late, state in ((-1, "SUCCEEDED"), (0, "NO_ACTION")):
+            with self.subTest(late=late):
+                self.path = write_job(self.root)
+                self.server, self.query_seconds = Server(), 20.0
+                self.answers = [self.timeout()]
+                # Two queries of 20 seconds and one second of backoff.
+                self.clock = Clock(CUTOFF - 41 + late)
+                self.assertEqual(self.run_live(self.server, self.clock).state, state)
+                self.assertEqual(len(self.server.consumed), int(state == "SUCCEEDED"))
+
+    def test_real_change_after_a_timeout_is_final(self) -> None:
+        self.answers = [self.timeout(), guard.GuardError("systemd consume service command changed")]
+        with self.assertRaisesRegex(guard.GuardError, "command changed"):
+            self.run_live(self.server, self.clock)
+        self.assertEqual((self.checks.count("task"), self.server.connections), (2, 0))
+        self.assertEqual(self.outcome(), ("FAILED", "preDispatch", "PRE_DISPATCH_TASK_CONTRACT"))
+
+    def test_cancellation_ends_the_wait(self) -> None:
+        for name, cancel in (
+            ("pause", lambda: guard._disarm(self.path)),
+            ("marker", lambda: guard._request_cancellation(self.path, self.manifest())),
+        ):
+            with self.subTest(name=name):
+                self.path = write_job(self.root)
+                self.path.with_suffix(".json.cancel").unlink(missing_ok=True)
+                self.lasting = self.timeout()
+                self.clock = Clock(PROCESS, lambda count: count == 1 and cancel())
+                self.assertEqual(self.run_live(self.server, self.clock).state, "DISARMED")
+                self.assertEqual((self.clock.sleeps, self.server.connections), ([1.0], 0))
+                self.assertEqual(self.manifest()["state"], "DISARMED")
+
+    def test_manager_block_for_a_timeout_does_not_replace_the_live_check(self) -> None:
+        for code, change, state in (
+            ("TASK_QUERY_TIMEOUT", None, "SUCCEEDED"),
+            ("TASK_QUERY_TIMEOUT", guard.GuardError("identity changed"), None),
+            ("TASK_CONTRACT_INVALID", None, None),
+            ("TASK_ENUMERATION_FAILED", None, None),
+        ):
+            with self.subTest(code=code, change=change):
+                self.path = write_job(self.root)
+                self.block(code)
+                self.server, self.lasting = Server(), change
+                self.clock = Clock(PROCESS)
+                if state is None:
+                    with self.assertRaises(guard.GuardError):
+                        self.run_live(self.server, self.clock)
+                    self.assertEqual((self.server.connections, self.clock.sleeps), (0, []))
+                    self.assertEqual(self.outcome()[2], "PRE_DISPATCH_TASK_CONTRACT")
+                else:
+                    self.assertEqual(self.run_live(self.server, self.clock).state, state)
+                    self.assertEqual(len(self.server.consumed), 1)
+        self.path = write_job(self.root)
+        self.block("TASK_QUERY_TIMEOUT")
+        with (mock.patch.object(guard, "_is_linux", return_value=False),
+              self.assertRaisesRegex(guard.GuardError, "blocked")):
+            guard._check_manager_binding(self.path, self.manifest(), committed=True)
+
+    def test_reservation_kept_by_the_manager_is_used_once(self) -> None:
+        policy = manager._default_policy(TRIGGER)
+        job = manager._read_job(self.path)
+        policy.update(enabled=True, accountEmailSha256=job.account_sha256,
+                      currentJob=manager.Controller._current_ref(job))
+        services = mock.Mock(spec=manager.LinuxServices)
+        services.consume_tasks.side_effect = manager.ManagerError("TASK_QUERY_TIMEOUT")
+        services.validate_task.side_effect = manager.ManagerError("TASK_QUERY_TIMEOUT")
+        services.notify.return_value = False
+        controller = manager.Controller(self.root, services=services, now=lambda: TRIGGER - 60)
+        controller._save_policy(policy)
+
+        self.assertEqual(controller.sync()["reservationStatus"], "verifying")
+        services.disarm.assert_not_called()
+        self.assertEqual(self.manifest()["jobId"], JOB_ID)
+
+        self.clock, self.answers = Clock(TRIGGER), [self.timeout()]
+        self.assertEqual(self.run_live(self.server, self.clock).state, "SUCCEEDED")
+        self.assertEqual(len(self.server.consumed), 1)
 
 
 class ClockCorrectionTests(LinuxRunCase):

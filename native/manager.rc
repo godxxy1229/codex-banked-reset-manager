@@ -1,1 +1,18 @@
 101 ICON "clock.ico"
+1 24 "manager.manifest"
+
+// A standard, DPI-aware dialog. All visible text is supplied by guide.rs.
+// WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_CENTER | DS_SETFONT | DS_MODALFRAME
+201 DIALOGEX 0, 0, 292, 145
+STYLE 0x80C808C0
+CAPTION ""
+FONT 9, "Segoe UI"
+BEGIN
+    CONTROL "", 101, "Button", 0x00031009, 10, 10, 68, 20
+    CONTROL "", 102, "Button", 0x00001009, 78, 10, 68, 20
+    CONTROL "", 103, "Button", 0x00001009, 146, 10, 68, 20
+    CONTROL "", 104, "Button", 0x00001009, 214, 10, 68, 20
+    LTEXT "", 110, 15, 40, 262, 69, 0x00020080
+    PUSHBUTTON "", 111, 10, 115, 115, 20
+    DEFPUSHBUTTON "", 1, 222, 115, 60, 20
+END

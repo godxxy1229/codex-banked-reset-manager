@@ -5,55 +5,11 @@
 use super::*;
 use crate::server::Credit;
 
-/// The scheduler calls this recovery needs. Tests keep the tasks in memory.
-pub(super) trait Scheduler {
-    fn list(&self) -> R<Vec<Task>>;
-    fn disable(&self, name: &str) -> R<()>;
-    fn register(&self, name: &str, xml: &str) -> R<()>;
-}
-impl Scheduler for Tasks {
-    fn list(&self) -> R<Vec<Task>> {
-        Tasks::list(self)
-    }
-    fn disable(&self, name: &str) -> R<()> {
-        Tasks::disable(self, name)
-    }
-    fn register(&self, name: &str, xml: &str) -> R<()> {
-        Tasks::register(self, name, xml)
-    }
-}
-
 fn exclusive(tasks: &impl Scheduler, job: Option<&Job>) -> R<Vec<Task>> {
     let list = tasks.list()?;
     check(!list.iter().any(|t| t.running), "BUSY")?;
     inventory_of(&list, job)?;
     Ok(list)
-}
-
-// A migration can replace a task with a new, hash-bound native runner.
-// Never disable or overwrite an unrelated task just because its name matches.
-fn verify_runner(task: &Task, job: Option<(&Path, i64)>) -> R<()> {
-    let doc = roxmltree::Document::parse(&task.xml).map_err(|_| "RECOVERY_CHANGED")?;
-    let path = doc
-        .descendants()
-        .find(|n| n.has_tag_name("Command"))
-        .and_then(|n| n.text())
-        .map(Path::new)
-        .ok_or("RECOVERY_CHANGED")?;
-    let sha = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .and_then(|s| s.strip_prefix("CodexResetManager-"))
-        .and_then(|s| s.strip_suffix(".exe"))
-        .ok_or("RECOVERY_CHANGED")?;
-    check(
-        runtime(sha)? == path && hash(path)? == sha,
-        "RECOVERY_CHANGED",
-    )?;
-    match job {
-        Some(args) => task.verify_installed(path, args),
-        None => task.verify(path, None, None),
-    }
 }
 
 /// Both the verified time and the local clock must have reached the expiry.
@@ -70,13 +26,7 @@ impl Plan {
     fn settings_tasks(&self, tasks: &impl Scheduler) -> R<bool> {
         let job = self.reservation()?;
         let list = exclusive(tasks, Some(job))?;
-        if let Some(sync) = list.iter().find(|t| t.name == SYNC) {
-            if self.policy["schemaVersion"] == 1 && sync.xml == self.snapshot["tasks"][0]["xml"] {
-                verify_sync(&self.policy, sync)?;
-            } else {
-                verify_runner(sync, None).map_err(|_| "RECOVERY_CHANGED")?;
-            }
-        }
+        self.live_sync(&list)?;
         if let Some(task) = list.iter().find(|t| t.name == job.name && t.enabled) {
             let arg = Some((job.path.as_path(), job.t));
             if self.policy["schemaVersion"] == 1 && task.xml == self.snapshot["tasks"][1]["xml"] {
@@ -202,7 +152,6 @@ impl Plan {
         let job = self.reservation()?;
         check(expired(job.t, verified_at, now()), "RECOVERY_TIME")?;
         let link = saved_file(&self.snapshot, 1)?;
-        let sync = text(&self.snapshot["tasks"][0], "xml")?;
         let at = json!(utc(now()));
         let (retired, paused) = (self.retired(&at)?, self.paused(&at)?);
 
@@ -213,13 +162,18 @@ impl Plan {
         save(&job.path, &retired)?;
         save(&policy()?, &paused)?;
         restore_file(&shortcut()?, link.clone())?;
-        tasks.register(SYNC, sync)?;
+        // The sync task returns to its state in the backup, even if that was
+        // disabled or missing. The next setup repairs it.
+        if let Some(xml) = self.snapshot["tasks"][0]["xml"].as_str() {
+            tasks.register(SYNC, xml)?;
+        } else if find(&tasks.list()?, SYNC).is_some() {
+            tasks.delete(SYNC)?;
+        }
 
         let list = exclusive(tasks, None)?;
-        let sync = list.iter().find(|t| t.name == SYNC).ok_or("MISSING_TASK")?;
-        verify_sync(&paused, sync)?;
         check(
-            previous()? == paused
+            sync_task(&list, &paused)? == self.sync
+                && previous()? == paused
                 && read(&job.path)? == retired
                 && fs::read(shortcut()?).ok() == link,
             "RESTORE",
@@ -256,58 +210,8 @@ pub fn recover_settings(expected: &str) -> R<()> {
 #[cfg(test)]
 mod tests {
     use super::super::tests::{fixture_at, isolated, publish, snapshot};
+    use super::super::update_tests::{Fake, switched_off};
     use super::*;
-    use std::cell::{Cell, RefCell};
-
-    #[derive(Default)]
-    struct Fake {
-        tasks: RefCell<Vec<Task>>,
-        calls: RefCell<Vec<String>>,
-        broken: Cell<&'static str>,
-    }
-    impl Fake {
-        fn set(&self, name: &str, xml: &str, enabled: bool, running: bool) {
-            let mut tasks = self.tasks.borrow_mut();
-            tasks.retain(|t| t.name != name);
-            tasks.push(Task {
-                name: name.into(),
-                xml: xml.into(),
-                enabled,
-                running,
-            });
-        }
-        fn call(&self, op: &str, name: &str) -> R<()> {
-            check(self.broken.get() != op, "SCHEDULER")?;
-            self.calls.borrow_mut().push(format!("{op} {name}"));
-            Ok(())
-        }
-    }
-    impl Scheduler for &Fake {
-        fn list(&self) -> R<Vec<Task>> {
-            Ok(self
-                .tasks
-                .borrow()
-                .iter()
-                .map(|t| Task {
-                    name: t.name.clone(),
-                    xml: t.xml.clone(),
-                    enabled: t.enabled,
-                    running: t.running,
-                })
-                .collect())
-        }
-        fn disable(&self, name: &str) -> R<()> {
-            self.call("disable", name)?;
-            let mut tasks = self.tasks.borrow_mut();
-            tasks.iter_mut().find(|t| t.name == name).unwrap().enabled = false;
-            Ok(())
-        }
-        fn register(&self, name: &str, xml: &str) -> R<()> {
-            self.call("register", name)?;
-            self.set(name, xml, true, false);
-            Ok(())
-        }
-    }
 
     struct Case {
         policy: Value,
@@ -448,6 +352,34 @@ mod tests {
 
     #[test]
     fn unfinished_recovery_can_be_repeated() {
+        // A sync task that was missing or disabled before the upgrade stays so.
+        for missing in [true, false] {
+            for steps in 0..=4 {
+                isolated(|| {
+                    let mut c = Case::new(now() - 60, steps);
+                    let saved = c.snap["tasks"][0]["xml"].as_str().unwrap().to_owned();
+                    c.snap["tasks"][0]["xml"] = if missing {
+                        Value::Null
+                    } else {
+                        json!(switched_off(&saved))
+                    };
+                    publish(&c.dir, &c.snap);
+                    c.fake
+                        .broken
+                        .set(if missing { "delete" } else { "register" });
+                    assert_eq!(c.run(), Err("SCHEDULER"));
+                    assert!(marker().unwrap().exists() && !c.consume_enabled());
+                    c.fake.broken.set("");
+                    c.run().unwrap();
+                    assert!(!marker().unwrap().exists() && !c.consume_enabled());
+                    assert_eq!(previous().unwrap()["enabled"], false);
+                    let tasks = c.fake.tasks.borrow();
+                    let sync = find(&tasks, SYNC);
+                    assert_eq!(sync.is_none(), missing);
+                    assert!(sync.is_none_or(|t| !t.enabled && t.xml == switched_off(&saved)));
+                });
+            }
+        }
         // Nothing is written when the consume task cannot be disabled.
         isolated(|| {
             let c = Case::new(now() - 60, 4);

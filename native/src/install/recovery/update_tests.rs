@@ -1,0 +1,539 @@
+//! Setup, removal and recovery around a missing or disabled sync task. Files are
+//! temporary and the scheduler is in memory. Only windows_repair, which the
+//! ignored interrupted_updates test calls, uses an isolated Windows folder.
+use super::tests::{fixture_at, isolated};
+use super::*;
+use SyncTask::{Disabled, Missing, Ready};
+use std::{
+    cell::{Cell, RefCell},
+    panic::{AssertUnwindSafe, catch_unwind},
+};
+
+#[derive(Default)]
+pub(super) struct Fake {
+    pub(super) tasks: RefCell<Vec<Task>>,
+    pub(super) calls: RefCell<Vec<String>>,
+    /// Every call of this kind fails.
+    pub(super) broken: Cell<&'static str>,
+    /// Only the call with this number fails.
+    fails: Cell<usize>,
+    /// The process ends before or after the call with this number.
+    ends: Cell<Option<(usize, bool)>>,
+}
+impl Fake {
+    pub(super) fn set(&self, name: &str, xml: &str, enabled: bool, running: bool) {
+        let mut tasks = self.tasks.borrow_mut();
+        tasks.retain(|t| t.name != name);
+        tasks.push(Task {
+            name: name.into(),
+            xml: xml.into(),
+            enabled,
+            running,
+        });
+    }
+    fn call(&self, op: &str, name: &str, act: impl FnOnce()) -> R<()> {
+        check(self.broken.get() != op, "SCHEDULER")?;
+        self.calls.borrow_mut().push(format!("{op} {name}"));
+        let n = self.calls.borrow().len();
+        check(self.fails.get() != n, "SCHEDULER")?;
+        assert_ne!(self.ends.get(), Some((n, false)), "ended before {op}");
+        act();
+        assert_ne!(self.ends.get(), Some((n, true)), "ended after {op}");
+        Ok(())
+    }
+}
+impl Scheduler for &Fake {
+    fn list(&self) -> R<Vec<Task>> {
+        let tasks = self.tasks.borrow();
+        Ok(tasks
+            .iter()
+            .map(|t| Task {
+                name: t.name.clone(),
+                xml: t.xml.clone(),
+                enabled: t.enabled,
+                running: t.running,
+            })
+            .collect())
+    }
+    fn register(&self, name: &str, xml: &str) -> R<()> {
+        let enabled = Task::stored(name, xml).enabled;
+        self.call("register", name, || self.set(name, xml, enabled, false))
+    }
+    fn disable(&self, name: &str) -> R<()> {
+        self.call("disable", name, || {
+            let mut tasks = self.tasks.borrow_mut();
+            let task = tasks.iter_mut().find(|t| t.name == name).unwrap();
+            if task.enabled {
+                task.enabled = false;
+                task.xml = switched_off(&task.xml);
+            }
+        })
+    }
+    fn delete(&self, name: &str) -> R<()> {
+        self.call("delete", name, || {
+            self.tasks.borrow_mut().retain(|t| t.name != name)
+        })
+    }
+    fn shortcut(&self, bin: &Path, link: &Path) -> R<()> {
+        self.call("shortcut", "", || {
+            fs::write(link, string(bin).unwrap()).unwrap()
+        })
+    }
+}
+/// The definition that Windows returns for a disabled task.
+pub(super) fn switched_off(xml: &str) -> String {
+    xml.replacen("</Settings>", "<Enabled>false</Enabled></Settings>", 1)
+}
+fn blocked(code: &str) -> Value {
+    json!({"code":code,"atUtc":utc(now())})
+}
+
+/// An installation bound to an old runner, and the runner that replaces it.
+struct Host {
+    job: Job,
+    old: PathBuf,
+    next: PathBuf,
+    fake: Fake,
+}
+/// Every file and task that an installation can change.
+type World = (Vec<Option<Vec<u8>>>, Vec<(String, String, bool)>);
+impl Host {
+    fn new(state: SyncTask) -> Self {
+        let (_, job, old) = fixture_at(now() + 7200);
+        fs::write(shortcut().unwrap(), "original link").unwrap();
+        let bytes = b"updated placeholder";
+        let next = runtime(&digest(bytes)).unwrap();
+        fs::write(&next, bytes).unwrap();
+        let host = Self {
+            job,
+            old,
+            next,
+            fake: Fake::default(),
+        };
+        let action = xml(&host.old, Some((&host.job.path, host.job.t))).unwrap();
+        host.fake.set(&host.job.name, &action, true, false);
+        let sync = host.sync();
+        match state {
+            Ready => host.fake.set(SYNC, &sync, true, false),
+            Disabled => host.fake.set(SYNC, &switched_off(&sync), false, false),
+            Missing => {}
+        }
+        host
+    }
+    fn sync(&self) -> String {
+        xml(&self.old, None).unwrap()
+    }
+    fn edit(&self, key: &str, value: Value) {
+        let mut p = previous().unwrap();
+        p[key] = value;
+        save(&policy().unwrap(), &p).unwrap();
+    }
+    /// What a finished pause leaves behind.
+    fn pause(&self) {
+        let mut p = previous().unwrap();
+        let mut job = Job::from(&p).unwrap().unwrap();
+        job.finish("DISARMED", "PAUSED", false).unwrap();
+        p["enabled"] = json!(false);
+        p["currentJob"] = Value::Null;
+        p["jobBinding"] = Value::Null;
+        save(&policy().unwrap(), &p).unwrap();
+        (&self.fake).disable(&job.name).unwrap();
+        self.fake.calls.borrow_mut().clear();
+    }
+    /// check_install after its account, CLI and clock checks have passed.
+    fn update(&self) -> R<SyncTask> {
+        self.update_in_time(true)
+    }
+    fn update_in_time(&self, in_time: bool) -> R<SyncTask> {
+        let tasks = &self.fake;
+        let mut p = previous()?;
+        let job = Job::from(&p)?;
+        let list = tasks.list()?;
+        let sync = admit(&list, &mut p, job.as_ref(), in_time)?;
+        let found = Found {
+            pin: p["approvedCli"].clone(),
+            account: text(&p, "accountEmailSha256")?.into(),
+            time: "synchronized",
+            at: &|| Ok(now()),
+        };
+        switch(&tasks, &list, p, job, &self.next, found)?;
+        Ok(sync)
+    }
+    fn world(&self) -> World {
+        let files = [policy(), shortcut(), Ok(self.job.path.clone())]
+            .map(|p| fs::read(p.unwrap()).ok())
+            .into();
+        let mut tasks: Vec<_> = (&self.fake)
+            .list()
+            .unwrap()
+            .into_iter()
+            .map(|t| (t.name, t.xml, t.enabled))
+            .collect();
+        tasks.sort();
+        (files, tasks)
+    }
+    /// The task list and policy are complete and belong to the new runner.
+    fn assert_updated(&self, enabled: bool) {
+        assert!(!marker().unwrap().exists());
+        let p = previous().unwrap();
+        assert_eq!(p["enabled"], enabled);
+        assert_eq!(binding(&p).unwrap(), self.next);
+        let job = Job::from(&p).unwrap();
+        assert_eq!(job.is_some(), enabled);
+        let list = (&self.fake).list().unwrap();
+        assert_eq!(verify_existing(&list, &p, job.as_ref()), Ok(Ready));
+        let active: Vec<_> = list
+            .iter()
+            .filter(|t| t.enabled && t.name != SYNC)
+            .collect();
+        assert_eq!(active.len(), usize::from(enabled));
+        if let Some(job) = job {
+            assert!(job.armed());
+            for key in ["jobId", "target", "schedule"] {
+                assert_eq!(job.data[key], self.job.data[key]);
+            }
+        }
+    }
+    fn assert_refused(&self, code: &'static str) {
+        let before = self.world();
+        assert_eq!(self.update(), Err(code));
+        assert_eq!(self.world(), before);
+        assert!(self.fake.calls.borrow().is_empty());
+        assert!(!marker().unwrap().exists());
+    }
+}
+
+#[test]
+fn setup_repairs_only_a_missing_or_disabled_sync_task() {
+    for state in [Ready, Disabled, Missing] {
+        for paused in [false, true] {
+            isolated(|| {
+                let host = Host::new(state);
+                if paused {
+                    host.pause();
+                }
+                assert_eq!(host.update(), Ok(state));
+                host.assert_updated(!paused);
+                // Running setup again neither adds a reservation nor a task.
+                let count = host.fake.tasks.borrow().len();
+                assert_eq!(host.update(), Ok(Ready));
+                host.assert_updated(!paused);
+                assert_eq!(host.fake.tasks.borrow().len(), count);
+            });
+        }
+    }
+}
+
+#[test]
+fn a_changed_task_or_runner_is_never_replaced() {
+    let root = |host: &Host| string(&host.old).unwrap().to_owned();
+    for off in [false, true] {
+        for (from, to, code) in [
+            ("", r"C:\other.exe", "TASK_COMMAND"),
+            ("sync --scheduled", "sync --other", "TASK_ACTION"),
+            ("LeastPrivilege", "HighestAvailable", "TASK_SETTINGS"),
+            ("PT30M", "PT5M", "TASK_SYNC"),
+            (
+                "</LogonTrigger>",
+                "<Enabled>false</Enabled></LogonTrigger>",
+                "TASK_SETTINGS",
+            ),
+        ] {
+            isolated(|| {
+                let host = Host::new(Ready);
+                let from = if from.is_empty() {
+                    root(&host)
+                } else {
+                    from.into()
+                };
+                let mut xml = host.sync().replacen(&from, to, 1);
+                assert_ne!(xml, host.sync());
+                if off {
+                    xml = switched_off(&xml);
+                }
+                host.fake.set(SYNC, &xml, !off, false);
+                host.assert_refused(code);
+                host.pause();
+                let p = previous().unwrap();
+                assert_eq!(remove(&&host.fake, p), Err(code));
+                assert!(host.fake.calls.borrow().is_empty());
+            });
+        }
+    }
+    isolated(|| {
+        // Disabled without the switch that Windows writes.
+        let host = Host::new(Ready);
+        host.fake.set(SYNC, &host.sync(), false, false);
+        host.assert_refused("TASK_SETTINGS");
+        host.fake.set(SYNC, &host.sync(), true, true);
+        host.assert_refused("BUSY");
+    });
+    for state in [Disabled, Missing] {
+        isolated(|| {
+            let host = Host::new(state);
+            fs::write(&host.old, b"replaced").unwrap();
+            host.assert_refused("POLICY");
+        });
+        // The reservation itself must still be registered as it was.
+        isolated(|| {
+            let host = Host::new(state);
+            host.fake.set("Consume-Other", "", true, false);
+            host.assert_refused("EXTRA_TASK");
+            host.fake.tasks.borrow_mut().retain(|t| t.name == SYNC);
+            host.assert_refused("MISSING_TASK");
+            let other = xml(&host.old, Some((&host.job.path, host.job.t + 60))).unwrap();
+            host.fake.set(&host.job.name, &other, true, false);
+            host.assert_refused("TASK_TIME");
+        });
+    }
+    // Nothing binds a Python policy to its runner once the task is gone.
+    isolated(|| {
+        Host::new(Missing).edit("schemaVersion", json!(1));
+        let p = previous().unwrap();
+        assert_eq!(sync_task(&[], &p), Err("MISSING_TASK"));
+    });
+}
+
+#[test]
+fn only_errors_that_setup_has_resolved_are_cleared() {
+    for (code, states) in [
+        ("TIME", &[Ready, Disabled, Missing][..]),
+        ("RPC", &[Ready, Disabled, Missing]),
+        ("LOST", &[Ready, Disabled, Missing]),
+        ("COMMAND", &[Ready, Disabled, Missing]),
+        ("MISSING_TASK", &[Missing]),
+        ("TASK_ACTION", &[Disabled]),
+        ("ACCOUNT", &[]),
+        ("NO_CLI", &[]),
+        ("QUARANTINE", &[]),
+    ] {
+        for state in [Ready, Disabled, Missing] {
+            isolated(|| {
+                let host = Host::new(state);
+                host.edit("blocked", blocked(code));
+                if states.contains(&state) {
+                    assert_eq!(host.update(), Ok(state), "{code}");
+                    host.assert_updated(true);
+                    assert!(previous().unwrap()["blocked"].is_null());
+                } else {
+                    host.assert_refused(if state == Ready {
+                        "NOT_MIGRATABLE"
+                    } else {
+                        "PAUSE_FIRST"
+                    });
+                }
+            });
+        }
+        // Without a reservation setup continues, but keeps an open problem.
+        isolated(|| {
+            let host = Host::new(Missing);
+            host.pause();
+            host.edit("blocked", blocked(code));
+            host.update().unwrap();
+            host.assert_updated(false);
+            let p = previous().unwrap();
+            assert_eq!(p["blocked"].is_null(), states.contains(&Missing), "{code}");
+        });
+    }
+}
+
+#[test]
+fn a_reservation_that_cannot_move_is_kept() {
+    for (state, code) in [
+        (Ready, "NOT_MIGRATABLE"),
+        (Disabled, "PAUSE_FIRST"),
+        (Missing, "PAUSE_FIRST"),
+    ] {
+        isolated(|| {
+            let host = Host::new(state);
+            let before = host.world();
+            assert_eq!(host.update_in_time(false), Err(code));
+            assert_eq!(host.world(), before);
+            // The guard stopped because the sync task was gone.
+            let mut job = Job::from(&previous().unwrap()).unwrap().unwrap();
+            job.finish("FAILED", "MISSING_TASK", false).unwrap();
+            (&host.fake).disable(&job.name).unwrap();
+            host.fake.calls.borrow_mut().clear();
+            host.assert_refused(code);
+            // A pause retires it, and setup then works.
+            host.pause();
+            assert_eq!(host.update(), Ok(state));
+            host.assert_updated(false);
+        });
+    }
+}
+
+#[test]
+fn a_failed_update_restores_the_previous_state() {
+    for state in [Ready, Disabled, Missing] {
+        // disable, register, register, shortcut
+        for fails in 1..=4 {
+            isolated(|| {
+                let host = Host::new(state);
+                host.edit("blocked", blocked("RPC"));
+                let before = host.world();
+                host.fake.fails.set(fails);
+                assert_eq!(host.update(), Err("SCHEDULER"));
+                assert_eq!(host.world(), before, "{state:?} {fails}");
+                assert!(!marker().unwrap().exists());
+                host.fake.fails.set(0);
+                assert_eq!(host.update(), Ok(state));
+                host.assert_updated(true);
+            });
+        }
+    }
+}
+
+#[test]
+fn an_interrupted_update_is_recovered_exactly() {
+    for (state, code) in [
+        (Ready, "TIME"),
+        (Disabled, "TASK_ACTION"),
+        (Missing, "MISSING_TASK"),
+    ] {
+        for step in 1..=4 {
+            for after in [false, true] {
+                isolated(|| {
+                    let host = Host::new(state);
+                    host.edit("blocked", blocked(code));
+                    let before = host.world();
+                    host.fake.ends.set(Some((step, after)));
+                    assert!(catch_unwind(AssertUnwindSafe(|| host.update())).is_err());
+                    host.fake.ends.set(None);
+                    assert_eq!(load(), Err("MIGRATION"));
+                    let plan = Plan::read().unwrap();
+                    assert_eq!(plan.sync, state);
+                    // Another program in the sync task stops the recovery.
+                    let tasks = (&host.fake).list().unwrap();
+                    let live = find(&tasks, SYNC).map(|t| (t.xml.clone(), t.enabled));
+                    host.fake.set(SYNC, "<Task/>", true, false);
+                    assert_eq!(plan.validate(&&host.fake), Err("RECOVERY_CHANGED"));
+                    host.fake.tasks.borrow_mut().retain(|t| t.name != SYNC);
+                    if let Some((xml, enabled)) = live {
+                        host.fake.set(SYNC, &xml, enabled, false);
+                    }
+                    plan.apply(&&host.fake, |_| Ok(now())).unwrap();
+                    assert_eq!(host.world(), before, "{state:?} {step} {after}");
+                    assert!(!marker().unwrap().exists());
+                    assert_eq!(host.update(), Ok(state));
+                    host.assert_updated(true);
+                });
+            }
+        }
+    }
+}
+
+#[test]
+fn a_backup_only_excuses_the_sync_task() {
+    isolated(|| {
+        let host = Host::new(Disabled);
+        host.fake.ends.set(Some((1, false)));
+        assert!(catch_unwind(AssertUnwindSafe(|| host.update())).is_err());
+        let snap = read(&marker().unwrap()).unwrap();
+        let dir = PathBuf::from(text(&snap, "dir").unwrap());
+        let xml = |i: usize| snap["tasks"][i]["xml"].as_str().unwrap().to_owned();
+        for (i, value) in [
+            (0, json!(xml(0).replace("--scheduled", "--other"))),
+            (0, json!(true)),
+            (1, Value::Null),
+            (1, json!(switched_off(&xml(1)))),
+        ] {
+            let mut changed = snap.clone();
+            changed["tasks"][i]["xml"] = value;
+            super::tests::publish(&dir, &changed);
+            assert_eq!(Plan::read().err(), Some("BACKUP"));
+        }
+        super::tests::publish(&dir, &snap);
+        // An error that this state does not explain still stops the recovery.
+        let plan = Plan::read().unwrap();
+        host.edit("blocked", blocked("ACCOUNT"));
+        assert_eq!(plan.validate(&&host.fake), Err("RECOVERY_CHANGED"));
+    });
+}
+
+#[test]
+fn removal_works_without_a_sync_task() {
+    for state in [Ready, Disabled, Missing] {
+        isolated(|| {
+            let host = Host::new(state);
+            host.pause();
+            let before = host.world();
+            // Ended just before the marker was removed.
+            let p = previous().unwrap();
+            let list = (&host.fake).list().unwrap();
+            let snap = backup(&list, None).unwrap();
+            host.fake.tasks.borrow_mut().retain(|t| t.name != SYNC);
+            fs::remove_file(shortcut().unwrap()).unwrap();
+            host.edit("uninstalled", json!(true));
+            assert_eq!(read(&marker().unwrap()).unwrap(), snap);
+            let plan = Plan::read().unwrap();
+            plan.apply(&&host.fake, |_| Ok(now())).unwrap();
+            assert_eq!(host.world(), before);
+
+            host.fake.broken.set("delete");
+            let failed = remove(&&host.fake, p.clone());
+            assert_eq!(failed.is_ok(), state == Missing);
+            if failed.is_err() {
+                assert_eq!(host.world(), before);
+                host.fake.broken.set("");
+                remove(&&host.fake, p).unwrap();
+            }
+            host.fake.broken.set("");
+            assert!(!marker().unwrap().exists() && !shortcut().unwrap().exists());
+            assert!(find(&(&host.fake).list().unwrap(), SYNC).is_none());
+            let p = previous().unwrap();
+            assert!(p["uninstalled"] == true && p["enabled"] == false);
+            // It can be installed again and stays paused.
+            assert_eq!(host.update(), Ok(Missing));
+            host.assert_updated(false);
+        });
+    }
+}
+
+/// The same states as Windows stores and returns them. Called with a temporary
+/// scheduler folder. The runners are placeholders without executable code.
+pub(super) fn windows_repair(tasks: &Tasks, state: SyncTask) {
+    let host = Host::new(state);
+    let action = xml(&host.old, Some((&host.job.path, host.job.t))).unwrap();
+    tasks.register(&host.job.name, &action).unwrap();
+    tasks.register(SYNC, &host.sync()).unwrap();
+    if state == Disabled {
+        tasks.disable(SYNC).unwrap();
+    } else {
+        tasks.delete(SYNC).unwrap();
+    }
+    host.edit("blocked", blocked("RPC"));
+    let found = |p: &Value| Found {
+        pin: p["approvedCli"].clone(),
+        account: text(p, "accountEmailSha256").unwrap().into(),
+        time: "synchronized",
+        at: &|| Ok(now()),
+    };
+    let current = || sync_task(&tasks.list().unwrap(), &previous().unwrap());
+    let before = previous().unwrap();
+    assert_eq!(current(), Ok(state));
+    // Stopped after the sync task was registered for the new runner.
+    let list = tasks.list().unwrap();
+    backup(&list, Some(&host.job)).unwrap();
+    tasks
+        .register(SYNC, &xml(&host.next, None).unwrap())
+        .unwrap();
+    assert!(tasks.get(SYNC).unwrap().enabled);
+    let plan = Plan::read().unwrap();
+    assert_eq!(plan.sync, state);
+    plan.apply(tasks, |_| Ok(now())).unwrap();
+    assert_eq!(current(), Ok(state));
+    assert_eq!(previous().unwrap(), before);
+
+    let mut p = previous().unwrap();
+    let job = Job::from(&p).unwrap();
+    let list = tasks.list().unwrap();
+    assert_eq!(admit(&list, &mut p, job.as_ref(), true), Ok(state));
+    let checked = found(&p);
+    switch(tasks, &list, p, job, &host.next, checked).unwrap();
+    assert_eq!(current(), Ok(Ready));
+    let job = Job::from(&previous().unwrap()).unwrap().unwrap();
+    job.verify(tasks, &host.next).unwrap();
+    assert!(job.armed() && previous().unwrap()["blocked"].is_null());
+    assert_eq!(tasks.list().unwrap().len(), 2);
+}

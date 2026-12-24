@@ -4,6 +4,10 @@ Adds checks that unittest discovery lacks: expected Python version and CPU
 architecture, Windows-only classes reported as skipped with a reason on other
 hosts, failure when too few tests or no test of a required module executed,
 and an explicit VERIFIED/UNVERIFIED record for the systemd user session tests.
+
+A host without a systemd user session may leave those tests UNVERIFIED. The
+release workflow passes --require-systemd COUNT, which turns a missing session,
+any skipped test or fewer than COUNT passing tests into a failure.
 """
 
 from __future__ import annotations
@@ -54,6 +58,12 @@ class Result(unittest.TextTestResult):
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self.ran_by_module: Counter[str] = Counter()
+        self.passed_by_module: Counter[str] = Counter()
+
+    def addSuccess(self, test) -> None:
+        # Not called for skipped, failed or expected-failure tests.
+        super().addSuccess(test)
+        self.passed_by_module[test.id().split(".")[0]] += 1
 
     def stopTest(self, test) -> None:
         super().stopTest(test)
@@ -66,10 +76,18 @@ def flatten(suite):
         yield from flatten(item) if isinstance(item, unittest.TestSuite) else [item]
 
 
+def positive(value: str) -> int:
+    number = int(value)
+    if number < 1:
+        raise argparse.ArgumentTypeError("must be at least 1")
+    return number
+
+
 def main() -> int:
     p = argparse.ArgumentParser()
     p.add_argument("--label", default=platform.platform())
-    p.add_argument("--module", action="append", default=[], help="run only these modules")
+    p.add_argument("--module", action="append", default=[],
+                   help="run only these modules, or one class given as module.Class")
     p.add_argument("--policy", choices=("auto", "windows", "posix"), default="auto")
     p.add_argument("--require-python")
     p.add_argument("--require-arch", choices=sorted(ARCH))
@@ -77,7 +95,11 @@ def main() -> int:
     p.add_argument("--require-module", action="append", default=[])
     p.add_argument("--systemd-session", choices=("available", "unavailable"))
     p.add_argument("--systemd-detail", default="")
+    p.add_argument("--require-systemd", type=positive, metavar="COUNT",
+                   help="fail unless a session is available and at least COUNT of its tests pass")
     args = p.parse_args()
+    if args.require_systemd and not args.systemd_session:
+        args.systemd_session = "unavailable"
 
     problems, notes = [], []
     version = "%d.%d" % sys.version_info[:2]
@@ -91,7 +113,7 @@ def main() -> int:
     sys.path[:0] = [str(TESTS), str(TESTS.parent)]
     loader = unittest.TestLoader()
     if args.module:
-        missing = [m for m in args.module if not (TESTS / f"{m}.py").is_file()]
+        missing = [m for m in args.module if not (TESTS / f"{m.split('.')[0]}.py").is_file()]
         problems += [f"test module {m} does not exist" for m in missing]
         found = loader.loadTestsFromNames([m for m in args.module if m not in missing])
     else:
@@ -123,16 +145,23 @@ def main() -> int:
 
     if args.systemd_session:
         total = sum(t.id().startswith(SYSTEMD_MODULE + ".") for t in tests)
-        ran = result.ran_by_module[SYSTEMD_MODULE]
+        passed = result.passed_by_module[SYSTEMD_MODULE]
         if not total:
             problems.append(f"{SYSTEMD_MODULE} has no tests")
-        elif args.systemd_session == "available" and ran != total:
-            problems.append(f"session available but only {ran} of {total} systemd tests executed")
-        state = ("VERIFIED" if args.systemd_session == "available" and ran == total and total
+        elif args.systemd_session == "available" and passed != total:
+            problems.append(f"session available but only {passed} of {total} systemd tests passed")
+        if args.require_systemd:
+            if args.systemd_session != "available":
+                problems.append("a systemd user session is required but unavailable. "
+                                f"{args.systemd_detail}".rstrip())
+            if passed < args.require_systemd:
+                problems.append(f"{passed} systemd test(s) passed, "
+                                f"at least {args.require_systemd} required")
+        state = ("VERIFIED" if args.systemd_session == "available" and passed == total and total
                  else "UNVERIFIED" if args.systemd_session == "unavailable" and total else "FAILED")
         if problems:
             state = "FAILED"
-        notes.append(f"systemd user session tests {state}: {ran} of {total} executed. {args.systemd_detail}")
+        notes.append(f"systemd user session tests {state}: {passed} of {total} passed. {args.systemd_detail}")
         if state == "UNVERIFIED":
             print(f"::warning::{notes[-1]}")
 

@@ -151,7 +151,7 @@ fn outcome(j: &Job) -> Value {
 }
 
 // Only explain a credit we last saw available. This does not authorize use
-// or remove a quarantine entry. An uncertain outcome always takes priority.
+// or remove a quarantine entry. An unresolved outcome takes priority.
 fn late_expiry(p: &Value, at: i64) -> Option<i64> {
     if p["enabled"] != true || !p["blocked"].is_null() {
         return None;
@@ -164,6 +164,9 @@ fn late_expiry(p: &Value, at: i64) -> Option<i64> {
         }
         match item["reason"].as_str()? {
             TOO_LATE if item["absentObservedAtUtc"].is_null() => {
+                if !valid_hash(item["creditIdSha256"].as_str()?) {
+                    return None;
+                }
                 expiry = Some(expiry.map_or(t, |previous: i64| previous.min(t)));
             }
             TOO_LATE | REMOVED | "SUCCEEDED" => {}
@@ -182,8 +185,8 @@ fn status_at(p: &Value, j: Option<&Job>, at: i64) -> Value {
         .filter(|x| x.data["execution"]["result"].is_string())
         .map(outcome);
     let result = current.as_ref().unwrap_or(&p["lastResult"]);
-    let late = if j.is_none() && result["state"] != "INDETERMINATE" {
-        late_expiry(p, at)
+    let late = if j.is_none() {
+        late_expiry(p, at).filter(|_| !unresolved_previous(p, result, at))
     } else {
         None
     };
@@ -200,6 +203,44 @@ fn status_at(p: &Value, j: Option<&Job>, at: i64) -> Value {
     });
     status["reservationStatus"] = json!(reservation_status(&status));
     status
+}
+
+// Never recommend manual use while a previous request may concern this
+// credit. A retired job also has a quarantine record with its target hash.
+fn unresolved_previous(p: &Value, result: &Value, at: i64) -> bool {
+    if result["state"] != "INDETERMINATE" {
+        return false;
+    }
+    let Some(end) = result["expiresAtUtc"].as_str().and_then(|s| epoch(s).ok()) else {
+        return true;
+    };
+    if end > at {
+        return true;
+    }
+    let Some(entries) = p["quarantine"].as_array() else {
+        return true;
+    };
+    let late_ids: std::collections::HashSet<_> = entries
+        .iter()
+        .filter(|e| e["reason"] == TOO_LATE)
+        .filter_map(|e| e["creditIdSha256"].as_str())
+        .collect();
+    let mut identified = false;
+    for prior in entries.iter().filter(|v| v["reason"] == "INDETERMINATE") {
+        let Some(hash) = prior["creditIdSha256"].as_str().filter(|h| valid_hash(h)) else {
+            return true;
+        };
+        if prior["expiresAt"].as_i64().is_none_or(|t| t > at)
+            || !prior["absentObservedAtUtc"]
+                .as_str()
+                .is_some_and(|s| epoch(s).is_ok_and(|v| v <= at))
+            || late_ids.contains(hash)
+        {
+            return true;
+        }
+        identified |= prior["expiresAt"] == end;
+    }
+    !identified
 }
 
 // The previous outcome may belong to another credit. Never infer the current
@@ -580,6 +621,37 @@ pub fn sync(enable: bool, notify: &dyn Fn(Stage)) -> R<()> {
     store(&mut p)?;
     res
 }
+#[test]
+fn old_uncertain_result_and_a_distinct_late_reset_can_coexist() {
+    let old = json!({"expiresAt":900,"creditIdSha256":"b".repeat(64),
+        "reason":"INDETERMINATE","absentObservedAtUtc":utc(950)});
+    let new = json!({"expiresAt":1600,"creditIdSha256":"a".repeat(64),
+        "reason":TOO_LATE,"absentObservedAtUtc":null});
+    let p = json!({"enabled":true,"quarantine":[old,new],
+        "lastResult":{"state":"INDETERMINATE","expiresAtUtc":utc(900),"failureCode":"LOST"}});
+    let data = status_at(&p, None, 1000);
+    assert_eq!(data["reservationReason"], TOO_LATE);
+    assert_eq!(data["lastResult"], "INDETERMINATE");
+    assert_eq!(data["lastFailureCode"], "LOST");
+    assert_eq!(data["reservationReasonExpiresAtUtc"], utc(1600));
+    assert!(status_at(&p, None, 1600)["reservationReason"].is_null());
+    for (field, value) in [
+        ("absentObservedAtUtc", Value::Null),
+        ("absentObservedAtUtc", json!(utc(1001))),
+        ("expiresAt", json!(800)),
+        ("expiresAt", json!(1200)),
+        ("creditIdSha256", json!("a".repeat(64))),
+        ("creditIdSha256", json!("invalid")),
+    ] {
+        let mut other = p.clone();
+        other["quarantine"][0][field] = value;
+        assert!(
+            status_at(&other, None, 1000)["reservationReason"].is_null(),
+            "{field}"
+        );
+    }
+}
+
 #[test]
 fn short_lead_is_a_display_reason_not_an_execution_result() {
     let mut p = json!({"enabled":true,"blocked":null, "quarantine":[],

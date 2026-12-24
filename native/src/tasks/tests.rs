@@ -193,6 +193,36 @@ fn any_other_trigger_or_limit_is_rejected() {
 }
 
 #[test]
+fn only_the_switch_of_a_disabled_task_is_dropped() {
+    let bin = Path::new(BIN);
+    let sync = xml(bin, None).unwrap();
+    let off = "<Enabled>false</Enabled></Settings>";
+    let stored = altered(&sync, "</Settings>", off);
+    assert!(Task::stored(SYNC, &sync).enabled);
+    let task = Task::stored(SYNC, &stored);
+    assert!(!task.enabled && task.verify(bin, None, None).is_err());
+    let on = task.switched_on().unwrap();
+    assert!(on.enabled && on.xml == sync);
+    assert_eq!(on.verify(bin, None, None), Ok(()));
+    // A disabled trigger is a change of the definition.
+    let trigger = altered(
+        &sync,
+        "</TimeTrigger>",
+        "<Enabled>false</Enabled></TimeTrigger>",
+    );
+    assert!(Task::stored(SYNC, &trigger).enabled);
+    let both = Task::stored(SYNC, &altered(&trigger, "</Settings>", off));
+    let on = both.switched_on().unwrap();
+    assert_eq!(on.verify(bin, None, None), Err("TASK_SETTINGS"));
+    // Reported as disabled, but not by the switch.
+    let unknown = Task {
+        enabled: false,
+        ..Task::stored(SYNC, &sync)
+    };
+    assert_eq!(unknown.switched_on().err(), Some("TASK_SETTINGS"));
+}
+
+#[test]
 fn durations_are_read_strictly() {
     for (text, value) in [
         ("PT8M30S", 510),

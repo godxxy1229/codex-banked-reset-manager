@@ -279,7 +279,38 @@ fn repeats_until_cutoff(doc: &roxmltree::Document) -> bool {
         && length("Interval") == Some(60)
         && length("Duration") == Some(525 - 15)
 }
+/// The switch that Windows writes into the settings when a task is disabled.
+fn off_switch(xml: &str) -> Option<std::ops::Range<usize>> {
+    let doc = roxmltree::Document::parse(xml).ok()?;
+    child(doc.root_element(), "Settings")?
+        .children()
+        .find(|n| n.has_tag_name("Enabled") && n.text() == Some("false"))
+        .map(|n| n.range())
+}
 impl Task {
+    /// A task as its saved definition would register it.
+    pub fn stored(name: &str, xml: &str) -> Self {
+        Self {
+            name: name.into(),
+            xml: xml.into(),
+            enabled: off_switch(xml).is_none(),
+            running: false,
+        }
+    }
+    /// The same task before it was disabled. Only the switch itself is dropped, so
+    /// verify still rejects any other change, including a disabled trigger.
+    pub fn switched_on(&self) -> R<Self> {
+        let mut xml = self.xml.clone();
+        if !self.enabled {
+            xml.replace_range(off_switch(&xml).ok_or("TASK_SETTINGS")?, "");
+        }
+        Ok(Self {
+            name: self.name.clone(),
+            xml,
+            enabled: true,
+            running: self.running,
+        })
+    }
     /// Accepts only what this version registers. A native reservation must repeat
     /// until the cutoff. One of the Python runner, given by legacy, starts once.
     pub fn verify(&self, bin: &Path, job: Option<(&Path, i64)>, legacy: Option<&str>) -> R<()> {

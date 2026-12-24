@@ -37,6 +37,7 @@ fn compiler() -> PathBuf {
 
 fn main() {
     println!("cargo:rerun-if-changed=manager.rc");
+    println!("cargo:rerun-if-changed=manager.manifest");
     println!("cargo:rerun-if-changed=clock.ico");
     println!("cargo:rerun-if-env-changed=WindowsSdkDir");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("manager.res");

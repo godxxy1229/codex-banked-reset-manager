@@ -37,7 +37,7 @@ from typing import Any, Callable, Iterable, Mapping, Sequence
 
 
 UTC = timezone.utc
-APP_VERSION = "3.0.0-beta.8"
+APP_VERSION = "3.0.0-beta.9"
 LEGACY_MANIFEST_SCHEMA_VERSION = 1
 MANIFEST_SCHEMA_VERSION = 2
 WINDOWS_MANIFEST_VERSION = 3
@@ -107,6 +107,7 @@ FAILURE_PRE_DISPATCH_RPC = "PRE_DISPATCH_RPC_ERROR"
 FAILURE_PRE_DISPATCH_TRANSPORT = "PRE_DISPATCH_TRANSPORT_ERROR"
 FAILURE_PRE_DISPATCH_CLI = "PRE_DISPATCH_CLI_VALIDATION"
 FAILURE_PRE_DISPATCH_TASK = "PRE_DISPATCH_TASK_CONTRACT"
+FAILURE_PRE_DISPATCH_TASK_QUERY = "PRE_DISPATCH_TASK_QUERY_TIMEOUT"
 FAILURE_PRE_DISPATCH_TIME = "PRE_DISPATCH_TIME_SYNC"
 FAILURE_PRE_DISPATCH_ACCOUNT = "PRE_DISPATCH_ACCOUNT_MISMATCH"
 FAILURE_PRE_DISPATCH_INVENTORY = "PRE_DISPATCH_INVENTORY_INVALID"
@@ -205,6 +206,10 @@ class SystemdTriggerInProgressError(GuardError):
 
 class SystemdTriggerElapsedError(GuardError):
     """The one-shot timer elapsed without a terminal manifest result."""
+
+
+class SystemdQueryTimeoutError(GuardError):
+    """systemctl gave no answer in time, so the unit state is still unknown."""
 
 
 class RpcError(GuardError):
@@ -2614,7 +2619,9 @@ def _systemctl_user(
             env=env,
             creationflags=_subprocess_creationflags(),
         )
-    except (OSError, subprocess.TimeoutExpired) as error:
+    except subprocess.TimeoutExpired as error:
+        raise SystemdQueryTimeoutError("systemd user-manager command timed out") from error
+    except OSError as error:
         raise GuardError("systemd user-manager command failed") from error
 
 
@@ -3396,6 +3403,7 @@ def _guard_failure_code(error: GuardError, *, post_dispatch: bool) -> str:
         codes = {
             ("cli", False): FAILURE_PRE_DISPATCH_CLI,
             ("task", False): FAILURE_PRE_DISPATCH_TASK,
+            ("task-query", False): FAILURE_PRE_DISPATCH_TASK_QUERY,
             ("time", False): FAILURE_PRE_DISPATCH_TIME,
             ("time", True): FAILURE_POST_DISPATCH_TIME,
             ("account", False): FAILURE_PRE_DISPATCH_ACCOUNT,
@@ -3432,6 +3440,14 @@ def _guard_failure_code(error: GuardError, *, post_dispatch: bool) -> str:
     )
 
 
+def _task_check_error(error: GuardError) -> SafetyCheckError:
+    """Only an unanswered systemd query may be repeated. Any other result is final."""
+    timed_out = isinstance(error, SystemdQueryTimeoutError)
+    return SafetyCheckError(
+        "task-query" if timed_out else "task", str(error), transient=timed_out
+    )
+
+
 def _check_manager_binding(
     path: Path, manifest: Mapping[str, Any], *, committed: bool,
     rates: Mapping[str, Any] | None = None,
@@ -3460,9 +3476,14 @@ def _check_manager_binding(
         if policy.get("currentJob") != {"jobId": job_id, "manifestPath": str(path.resolve())}:
             raise GuardError("manager did not commit this job")
         block = policy.get("blocked")
-        if block is not None and (not isinstance(block, Mapping) or block.get("code") not in {
-            "TIME_NOT_SYNCHRONIZED", "CLI_VALIDATION_FAILED", "CLI_PACKAGE_MISMATCH"
-        }):
+        accepted = {"TIME_NOT_SYNCHRONIZED", "CLI_VALIDATION_FAILED", "CLI_PACKAGE_MISMATCH"}
+        if _is_linux():
+            # The manager got no answer from systemd and kept the reservation.
+            # This run still has to verify the timer, service and PID itself.
+            accepted.add("TASK_QUERY_TIMEOUT")
+        if block is not None and (
+            not isinstance(block, Mapping) or block.get("code") not in accepted
+        ):
             raise GuardError("manager blocked this job")
         return
     expected = _load_json(state / "enrollment.json")
@@ -3530,7 +3551,7 @@ def _run_guard_impl(
                 _check_manager_binding(manifest_path, manifest, committed=True)
                 task_verifier(manifest["task"]["name"], manifest_path, manifest)
             except GuardError as error:
-                raise SafetyCheckError("task", str(error)) from error
+                raise _task_check_error(error) from error
             local_now = now_func
             clock = VerifiedClock(local_now) if (
                 manifest["schemaVersion"] == 3 and time_verifier is _time_status

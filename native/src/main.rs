@@ -16,6 +16,17 @@ fn command(args: &[&str], notify: &dyn Fn(controller::Stage)) -> R<Value> {
     match args {
         [] | ["ui"] | ["preview"] => ui::run(args == ["preview"])?,
         ["preflight"] => return install::check_install(false),
+        // Isolate package, publisher, version and schema diagnostics from
+        // sign-in, scheduling, clock checks and existing installation state.
+        ["check-cli"] => {
+            let home = std::env::var_os("CODEX_HOME")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_default();
+            let verified = trust::verify(&home, &Value::Null)?;
+            let pin = verified.checked_pin()?;
+            return Ok(json!({"status":"ok","cli":pin["codexVersion"],
+                "publisher":pin["signerSubject"],"contract":pin["contract"]}));
+        }
         ["install"] => return install::check_install(true),
         ["recover", "--check"] => return install::check_recovery(),
         ["recover", "--settings-only", "--confirm", token] => install::recover_settings(token)?,

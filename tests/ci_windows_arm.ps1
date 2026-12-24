@@ -2,6 +2,7 @@
 Checks x64 builds on Windows 11 on Arm. To check this script on an x64 PC, pass
 -HostArchitecture X64.
 -Executable: preview and CLI detection with the packaged executable.
+-MeasureDetails: optionally compare GDI and USER objects after 20 and 220 toggles.
 -ComTests: the isolated COM tests in the Rust test executable that
 ci_rust_tests.ps1 -Mode Export saved. That file is never released.
 
@@ -17,6 +18,7 @@ No account, installed app, existing scheduled task or network is used:
 param(
     [Parameter(ParameterSetName = 'Package')]
     [string] $Executable = 'dist/CodexResetManager-x64.exe',
+    [Parameter(ParameterSetName = 'Package')][switch] $MeasureDetails,
     [Parameter(Mandatory, ParameterSetName = 'ComTests')][string] $ComTests,
     [Parameter(Mandatory, ParameterSetName = 'ComTests')][string] $Sha256,
     [ValidateSet('Arm64', 'X64')][string] $HostArchitecture = 'Arm64'
@@ -36,6 +38,9 @@ public sealed class PreviewCheck
     public int HostMachine, ProcessMachine, Controls;
     public uint ExitCode;
     public string Title, RunningAction, PausedAction;
+    public bool Measure;
+    public string Handles;
+    [DllImport("user32.dll")] static extern uint GetGuiResources(IntPtr process, int kind);
 
     public static int Host()
     {
@@ -44,14 +49,14 @@ public sealed class PreviewCheck
         return host;
     }
 
-    public static PreviewCheck Run(string exe)
+    public static PreviewCheck Run(string exe, bool measure = false)
     {
         string name = "CodexResetCheck-" + Guid.NewGuid().ToString("N");
         IntPtr desktop = CreateDesktopW(name, null, IntPtr.Zero, 0, 0x10000000, IntPtr.Zero);
         Require(desktop != IntPtr.Zero, "CreateDesktop");
         try
         {
-            PreviewCheck result = new PreviewCheck();
+            PreviewCheck result = new PreviewCheck { Measure = measure };
             Exception error = null;
             // Windows can only be found and messaged from a thread on their desktop.
             Thread thread = new Thread(delegate()
@@ -69,6 +74,26 @@ public sealed class PreviewCheck
             return result;
         }
         finally { CloseDesktop(desktop); }
+    }
+
+    void CheckDetails(IntPtr window, IntPtr process)
+    {
+        IntPtr details = GetDlgItem(window, 3);
+        string initial = Text(details);
+        uint gdi = 0, user = 0;
+        for (int count = 1; count <= 220; count++) {
+            Send(window, 0x111, 3);
+            Thread.Sleep(250);
+            if ((Text(details) == initial) != (count % 2 == 0))
+                throw new InvalidOperationException("Details did not toggle");
+            if (count % 20 != 0) continue;
+            uint g = GetGuiResources(process, 0), u = GetGuiResources(process, 1);
+            if (g == 0 || u == 0) throw new InvalidOperationException("Could not read GUI resources");
+            Handles += count + ": " + g + "/" + u + "  ";
+            if (count == 20) { gdi = g; user = u; }
+            if (count == 220 && (g > gdi + 2 || u > user + 2))
+                throw new InvalidOperationException("GDI/USER objects grew: " + Handles);
+        }
     }
 
     void Inspect(string exe, string desktop)
@@ -100,8 +125,9 @@ public sealed class PreviewCheck
             Send(window, 0, 0); // WM_NULL returns once the message loop is running.
 
             Title = Text(window);
-            foreach (int id in new int[] { 1, 2, 3, 4, 5, 6, 7, 10 })
+            foreach (int id in new int[] { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 })
                 if (GetDlgItem(window, id) != IntPtr.Zero) Controls++;
+            if (Measure) CheckDetails(window, child.hProcess);
             // Pause switches the in-memory sample state and relabels the button.
             RunningAction = Text(GetDlgItem(window, 2));
             Send(window, 0x111, 2);
@@ -242,11 +268,12 @@ function Test-IsolatedCom {
 }
 
 function Test-Package {
-    $preview = [PreviewCheck]::Run($exe)
+    $preview = [PreviewCheck]::Run($exe, $MeasureDetails.IsPresent)
+    if ($MeasureDetails) { "GDI/USER by toggle count: $($preview.Handles)" }
     Assert-Equal 'Windows architecture' (Format-Machine $preview.HostMachine) $HostArchitecture
     Assert-Equal 'Preview process architecture' (Format-Machine $preview.ProcessMachine) 'X64'
     Assert-Equal 'Preview window has a title' ($preview.Title -like 'Codex ?*') $true
-    Assert-Equal 'Preview controls' $preview.Controls 8
+    Assert-Equal 'Preview controls' $preview.Controls 10
     Assert-Equal 'Preview pause button changes' (
         $preview.RunningAction -and $preview.PausedAction -and $preview.RunningAction -cne $preview.PausedAction) $true
     Assert-Equal 'Preview exit code' $preview.ExitCode 0

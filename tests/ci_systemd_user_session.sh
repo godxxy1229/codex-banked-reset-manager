@@ -3,7 +3,9 @@
 # 1. Reuse an already connected user session (no administrator rights).
 # 2. On GitHub Actions only, start the CI-only user@UID.service. The workflow
 #    stops it again in a cleanup step.
-# Never fails. Writes status, mode and reason to GITHUB_OUTPUT.
+# Reports only and never fails. Writes status, mode and reason to GITHUB_OUTPUT.
+# The workflow passes the status to ci_python_suite.py --require-systemd, which
+# fails the job when the session is unavailable.
 set -u
 uid="$(id -u)"
 runtime="${XDG_RUNTIME_DIR:-/run/user/${uid}}"
@@ -29,7 +31,8 @@ elif [ "${GITHUB_ACTIONS:-}" = true ] &&
     done
     [ "${status}" = available ] || { mode=ci-user-service; reason="user@${uid}.service bus did not appear in 30 s"; }
 else
-    reason="no connected user session and user@${uid}.service could not be started"
+    state="$(systemctl show --property=ActiveState --value "user@${uid}.service" 2>/dev/null)"
+    reason="no connected user session and user@${uid}.service (${state:-unknown}) could not be started"
 fi
 
 if [ "${status}" = available ] && [ -n "${GITHUB_ENV:-}" ]; then

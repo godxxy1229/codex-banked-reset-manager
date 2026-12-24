@@ -23,6 +23,9 @@ class FakeGuard:
     class SystemdTriggerElapsedError(Exception):
         pass
 
+    class SystemdQueryTimeoutError(Exception):
+        pass
+
     def __init__(self, binary: dict[str, str] | None = None) -> None:
         self.binary = binary
         self.compatibility_calls: list[dict[str, object]] = []
@@ -545,6 +548,29 @@ class LinuxSystemdServicesTests(unittest.TestCase):
             self.services.validate_task(job)
         self.assertEqual(raised.exception.code, "PRE_DISPATCH_TRIGGER_ELAPSED")
 
+        for error, code in ((guard.SystemdQueryTimeoutError(), "TASK_QUERY_TIMEOUT"),
+                            (PermissionError(), "TASK_CONTRACT_INVALID")):
+            guard.task_error = error
+            with self.assertRaises(manager.ManagerError) as raised:
+                self.services.validate_task(job)
+            self.assertEqual(raised.exception.code, code)
+
+    def test_only_an_unanswered_inventory_query_is_a_timeout(self) -> None:
+        listed = SimpleNamespace(returncode=0, stdout=f"{self.TASK} enabled enabled\n")
+        for failure, code in ((subprocess.TimeoutExpired("systemctl", 20), "TASK_QUERY_TIMEOUT"),
+                              (PermissionError("denied"), "TASK_ENUMERATION_FAILED")):
+            for answered in range(3):
+                with (self.subTest(code=code, answered=answered),
+                      mock.patch.object(manager.shutil, "which", return_value="systemctl"),
+                      mock.patch.object(manager.subprocess, "run",
+                                        side_effect=[listed] * answered + [failure]) as run,
+                      self.assertRaises(manager.ManagerError) as raised):
+                    self.services.consume_tasks()
+                self.assertEqual(raised.exception.code, code)
+                self.assertEqual(run.call_count, answered + 1)
+                # systemctl reports its own D-Bus timeout as an error after 25 seconds.
+                self.assertTrue(all(call.kwargs["timeout"] < 25 for call in run.call_args_list))
+
     def test_child_installer_receives_exact_linux_runtime_paths(self) -> None:
         python = self.root / "python3.13"
         installer = self.root / "install_linux.py"
@@ -821,6 +847,188 @@ class LinuxChildCleanupTests(unittest.TestCase):
         self.assertEqual(error.code, "CHILD_INSTALL_OUTPUT_INVALID")
         self.assertEqual(services.disabled, [self.TASK])
         self.assertEqual(services.disarmed, [])
+
+
+class ScriptedLinuxServices(manager.LinuxServices):
+    """Raise scripted systemd failures first and answer normally afterwards."""
+
+    def __init__(self, root: Path, task: str, snapshot: dict[str, object]) -> None:
+        super().__init__(root)
+        self.tasks = [manager.ScheduledTask(task, True)]
+        self.snapshot = snapshot
+        self.inventory: list[str] = []
+        self.contract: list[str] = []
+        self.disarmed: list[str] = []
+        self.children = 0
+
+    def consume_tasks(self) -> list[manager.ScheduledTask]:
+        if self.inventory:
+            raise manager.ManagerError(self.inventory.pop(0))
+        return self.tasks
+
+    def validate_task(self, job: manager.Job) -> None:
+        if self.contract:
+            raise manager.ManagerError(self.contract.pop(0))
+
+    def validate_cli(self, *_args: object) -> dict[str, object]:
+        return self.snapshot
+
+    def disarm(self, job: manager.Job) -> None:
+        self.disarmed.append(job.job_id)
+
+    def create_child(self, *_args: object) -> dict[str, object]:
+        self.children += 1
+        raise manager.ManagerError("CHILD_INSTALL_FAILED")
+
+    def time_status(self) -> str:
+        return "NTPSynchronized=yes"
+
+    def binary_pin_available(self, job: manager.Job) -> bool:
+        return True
+
+    def maintain_logs(self, *_args: object) -> bool:
+        return True
+
+
+class LinuxQueryTimeoutTests(unittest.TestCase):
+    TASK = LinuxChildCleanupTests.TASK
+    NOW = LinuxChildCleanupTests.NOW
+    TIMEOUT = "TASK_QUERY_TIMEOUT"
+    _policy = LinuxChildCleanupTests._policy
+    _write_valid_manifest = LinuxChildCleanupTests._write_valid_manifest
+
+    def setUp(self) -> None:
+        LinuxChildCleanupTests.setUp(self)  # type: ignore[arg-type]
+        self.now = self.NOW
+        self.path = self._write_valid_manifest()
+        self.original = self.path.read_bytes()
+        policy = self._policy()
+        approved = policy["approvedCli"]
+        self.reference = {"jobId": "22222222-0000-4000-8000-000000000000",
+                          "manifestPath": str(self.path.resolve())}
+        policy.update(enabled=True, accountEmailSha256="b" * 64, currentJob=self.reference)
+        self.services = ScriptedLinuxServices(self.root, self.TASK, {
+            "compatible": True,
+            "binary": {"path": approved["codexExe"], "version": approved["codexVersion"],
+                       "sha256": approved["codexSha256"], "signerSubject": approved["signerSubject"]},
+            "accountEmailSha256": "b" * 64, "availableCount": 1,
+            "credits": [{"creditIdSha256": self.credit.credit_sha256,
+                         "expiresAt": self.credit.expires_at, "grantedAt": self.credit.granted_at,
+                         "resetType": self.credit.reset_type, "status": "available"}],
+        })
+        self.controller = manager.Controller(self.root, services=self.services, now=lambda: self.now)
+        self.controller._save_policy(policy)
+
+    def policy(self) -> dict[str, object]:
+        return json.loads(self.controller.policy_path.read_text(encoding="utf-8"))
+
+    def set_policy(self, **changes: object) -> None:
+        self.controller._save_policy({**self.policy(), **changes})
+
+    def assert_kept(self) -> None:
+        self.assertEqual(self.services.disarmed, [])
+        self.assertEqual(self.services.children, 0)
+        self.assertEqual(self.path.read_bytes(), self.original)
+        self.assertEqual(self.policy()["currentJob"], self.reference)
+
+    def test_timeouts_keep_the_same_reservation_until_systemd_answers(self) -> None:
+        for name, inventory, contract in (("list", 2, 0), ("unit", 0, 2), ("both", 2, 2)):
+            with self.subTest(name=name):
+                self.services.inventory = [self.TIMEOUT] * inventory
+                self.services.contract = [self.TIMEOUT] * contract
+                for _ in range(2):
+                    status = self.controller.sync(scheduled=True)
+                    self.assertEqual(status["reservationStatus"], "verifying")
+                    self.assertEqual(status["blockedCode"], self.TIMEOUT)
+                    self.assertEqual(status["nextExpiresAtUtc"],
+                                     manager._utc_text(self.credit.expires_at))
+                    self.assertEqual(self.controller.bootstrap_status()["reservationStatus"],
+                                     "verifying")
+                    self.assert_kept()
+                status = self.controller.sync(scheduled=True)
+                self.assertEqual((status["reservationStatus"], status["blockedCode"]),
+                                 ("scheduled", None))
+                self.assert_kept()
+
+    def test_status_text_says_that_the_reservation_is_kept(self) -> None:
+        self.services.contract = [self.TIMEOUT]
+        status = self.controller.sync()
+        with mock.patch.object(manager.sys, "platform", "linux"):
+            text = manager._human_status(status)
+        self.assertIn("Reservation: Kept, waiting for verification", text)
+        self.assertIn("Planned use:", text)
+        self.assertIn("systemd did not answer in time.", text)
+
+    def test_real_changes_still_cancel_despite_a_timeout(self) -> None:
+        for inventory, contract, code in (
+            ([self.TIMEOUT], ["TASK_CONTRACT_INVALID"], "TASK_CONTRACT_INVALID"),
+            (["TASK_ENUMERATION_FAILED"], [self.TIMEOUT], "TASK_ENUMERATION_FAILED"),
+        ):
+            with self.subTest(code=code):
+                self.services.inventory, self.services.contract = inventory, contract
+                self.services.disarmed.clear()
+                status = self.controller.sync()
+                self.assertEqual((status["reservationStatus"], status["blockedCode"]),
+                                 ("attention", code))
+                self.assertEqual(self.services.disarmed, [self.reference["jobId"]])
+
+    def test_account_change_after_a_timeout_still_cancels(self) -> None:
+        self.services.inventory = [self.TIMEOUT]
+        self.controller.sync()
+        self.assert_kept()
+        self.services.snapshot["accountEmailSha256"] = "d" * 64
+        self.assertEqual(self.controller.sync()["blockedCode"], "ACCOUNT_CHANGED")
+        self.assertEqual(self.services.disarmed, [self.reference["jobId"]])
+
+    def test_timeout_never_replaces_the_block_of_a_real_change(self) -> None:
+        block = {"code": "TASK_INVENTORY_MISMATCH", "atUtc": manager._utc_text(self.NOW)}
+        self.set_policy(blocked=block)
+        self.services.inventory = [self.TIMEOUT]
+        self.assertEqual(self.controller.sync()["reservationStatus"], "attention")
+        self.assertEqual(self.policy()["blocked"], block)
+        self.assert_kept()
+
+    def test_verification_wait_ends_at_the_cutoff(self) -> None:
+        for left, reservation in ((16, "verifying"), (15, "attention")):
+            self.now = self.credit.expires_at - left
+            self.services.contract = [self.TIMEOUT]
+            self.assertEqual(self.controller.sync()["reservationStatus"], reservation)
+            self.assert_kept()
+        self.services.contract = ["PRE_DISPATCH_TRIGGER_ELAPSED"]
+        self.controller.sync()
+        self.assertEqual(self.services.disarmed, [self.reference["jobId"]])
+        self.assertEqual(self.policy()["quarantine"][0]["reason"], "PRE_DISPATCH_TRIGGER_ELAPSED")
+        self.assertEqual(self.services.children, 0)
+
+    def test_trigger_state_is_still_used_when_the_timer_list_times_out(self) -> None:
+        self.services.inventory = [self.TIMEOUT]
+        self.services.contract = ["TASK_TRIGGER_IN_PROGRESS"]
+        status = self.controller.sync()
+        self.assertEqual((status["reservationStatus"], status["blockedCode"]), ("scheduled", None))
+        self.assert_kept()
+
+        self.services.inventory = [self.TIMEOUT]
+        self.services.contract = ["PRE_DISPATCH_TRIGGER_ELAPSED"]
+        self.assertEqual(self.controller.sync()["blockedCode"], self.TIMEOUT)
+        self.assertIsNone(self.policy()["currentJob"])
+        self.assertEqual(self.policy()["quarantine"][0]["reason"], "PRE_DISPATCH_TRIGGER_ELAPSED")
+        self.assertEqual(self.services.children, 0)
+
+    def test_pause_while_waiting_cancels_the_reservation(self) -> None:
+        self.services.contract = [self.TIMEOUT]
+        self.controller.sync()
+        self.controller.pause()
+        self.assertEqual(self.services.disarmed, [self.reference["jobId"]])
+        self.assertEqual((self.policy()["enabled"], self.policy()["blocked"]), (False, None))
+
+    def test_nothing_is_scheduled_from_an_unanswered_list(self) -> None:
+        self.path.unlink()
+        self.set_policy(currentJob=None)
+        self.services.inventory = [self.TIMEOUT]
+        status = self.controller.sync()
+        self.assertEqual((status["reservationStatus"], status["blockedCode"]),
+                         ("attention", self.TIMEOUT))
+        self.assertEqual((self.services.children, self.services.disarmed), (0, []))
 
 
 if __name__ == "__main__":

@@ -1091,6 +1091,47 @@ NoNewPrivileges=yes
                     require_live_identity=True,
                 )
 
+    def test_only_an_unanswered_query_leaves_the_unit_state_unknown(self) -> None:
+        def answer(unit_name: str, command: list[str]) -> object:
+            names = {item.removeprefix("--property=") for item in command
+                     if item.startswith("--property=")}
+            values = self.show(unit_name, names)
+            return subprocess.CompletedProcess(
+                command, 0, "".join(f"{key}={value}\n" for key, value in values.items()), "")
+
+        def validate(failing_unit: str, failure: object) -> guard.GuardError:
+            def run(command: list[str], **_options: object) -> object:
+                unit_name = command[command.index("show") + 1]
+                if unit_name != failing_unit:
+                    return answer(unit_name, command)
+                if isinstance(failure, BaseException):
+                    raise failure
+                return failure
+
+            patches = self.patches()
+            with (patches[0], patches[1], patches[2], patches[4], patches[5],
+                  mock.patch.object(guard.shutil, "which", return_value="systemctl"),
+                  mock.patch.object(guard.subprocess, "run", side_effect=run),
+                  self.assertRaises(guard.GuardError) as raised):
+                guard._validate_scheduled_task_contract(
+                    TIMER, self.manifest_path, self.manifest, require_live_identity=True)
+            return raised.exception
+
+        rejected = subprocess.CompletedProcess([], 1, "", "Access denied")
+        for unit_name in (TIMER, self.service_name):
+            for failure, unknown in ((subprocess.TimeoutExpired("systemctl", 20), True),
+                                     (PermissionError("denied"), False), (rejected, False)):
+                with self.subTest(unit=unit_name, failure=failure):
+                    error = validate(unit_name, failure)
+                    self.assertIs(isinstance(error, guard.SystemdQueryTimeoutError), unknown)
+
+        # The unit file proves a changed command without any answer from systemd.
+        self.service_text = self.service_text.replace("--live", "--other")
+        self.write_units()
+        error = validate(TIMER, subprocess.TimeoutExpired("systemctl", 20))
+        self.assertNotIsInstance(error, guard.SystemdQueryTimeoutError)
+        self.assertIn("command changed", str(error))
+
     def test_unescaped_percent_specifier_is_rejected(self) -> None:
         with self.assertRaisesRegex(guard.GuardError, "percent specifier"):
             guard._decode_systemd_literal_percent("/tmp/%n/codex", "ExecStart")

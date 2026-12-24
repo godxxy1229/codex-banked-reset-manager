@@ -1,5 +1,7 @@
 //! Native, event-driven Windows front end. No network work on the UI thread.
 #![allow(unsafe_op_in_unsafe_fn)]
+mod access;
+mod guide;
 #[cfg(test)]
 mod tests;
 mod watch;
@@ -24,8 +26,8 @@ use windows_sys::Win32::{
         Accessibility::*,
         Controls::{
             DRAWITEMSTRUCT, ICC_WIN95_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx,
-            ODS_DISABLED, ODS_FOCUS, ODS_SELECTED, TOOLTIPS_CLASSW, TTF_IDISHWND, TTF_SUBCLASS,
-            TTM_ADDTOOLW, TTM_SETMAXTIPWIDTH, TTS_ALWAYSTIP, TTTOOLINFOW,
+            ODS_DISABLED, ODS_FOCUS, ODS_SELECTED, SetScrollInfo, TOOLTIPS_CLASSW, TTF_IDISHWND,
+            TTF_SUBCLASS, TTM_ADDTOOLW, TTM_SETMAXTIPWIDTH, TTS_ALWAYSTIP, TTTOOLINFOW,
         },
         HiDpi::*,
         Input::KeyboardAndMouse::*,
@@ -59,6 +61,9 @@ impl Slide {
     }
 }
 
+const BUTTON_ORDER: [i32; 8] = [1, 2, 3, 4, 5, 8, 6, 7];
+const LAST_BUTTON: i32 = BUTTON_ORDER.len() as i32;
+const SCROLL: i32 = 9;
 const STATUS: i32 = 10;
 const STYLE: u32 = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
 const W: i32 = 452;
@@ -85,6 +90,11 @@ struct View {
     pause_error: Option<&'static str>,
     taskbar: u32,
     scale: i32,
+    // Logical height the monitor allows (0 is unknown) and the Details offset.
+    room: i32,
+    scroll: i32,
+    // Control that gets focus back, or 0.
+    focus: i32,
 }
 
 #[test]
@@ -167,7 +177,9 @@ impl View {
     fn late(&self) -> bool {
         self.on()
             && self.data["reservationReason"] == controller::TOO_LATE
-            && self.data["lastResult"] != "INDETERMINATE"
+            && !self.provisional()
+            && (self.data["lastResult"] != "INDETERMINATE"
+                || epoch(val(&self.data, "lastResultExpiresAtUtc")).is_ok_and(|t| t <= now()))
             && !self.data["schedule"].is_object()
     }
     fn late_hint(&self) -> String {
@@ -408,10 +420,17 @@ impl View {
             })
         } else if matches!(key, "recovered" | "restoredPaused") {
             self.t("recoveredHint")
+        } else if matches!(key, "MISSING_TASK" | "TASK_ACTION") {
+            // A different command cannot be repaired from setup.
+            key
         } else if self.warning() {
             next_step(self.l, key).unwrap_or(key)
         } else if self.data["migration"] == true {
-            self.t("keep")
+            self.t(match self.data["repair"].as_str() {
+                Some("missing") => "repairMissing",
+                Some("disabled") => "repairDisabled",
+                _ => "keep",
+            })
         } else {
             self.t("new")
         }
@@ -497,7 +516,11 @@ impl View {
         if self.setup {
             200
         } else if self.details {
-            EXPANDED
+            if self.room > 0 {
+                EXPANDED.min(self.room)
+            } else {
+                EXPANDED
+            }
         } else {
             COMPACT
         }
@@ -759,22 +782,9 @@ unsafe fn paint_client(hwnd: HWND, s: &View, dst: HDC, dirty: RECT, c: Colors) {
     };
     let block = |x, y, w, h, col| shape(dc, s.rect(x, y, w, h), col, col, s.px(h));
     let key = s.effective();
-    let ok = matches!(
-        key,
-        "ok" | "ready" | "recovered" | "recoverReady" | "restoredPaused"
-    );
     let warn = s.warning();
-    let tone = if warn {
-        c.warn
-    } else if ok {
-        c.good
-    } else {
-        c.sub
-    };
-    if s.setup {
-        txt(26, 17, 402, 25, s.t(key), 17, true, tone, 0);
-        txt(26, 46, 402, 22, s.setup_hint(), 14, false, c.sub, 0);
-    } else {
+    // Setup text belongs to the status control, see draw_control.
+    if !s.setup {
         let scheduled = s.scheduled();
         if scheduled {
             let (start, day) = s.due();
@@ -826,17 +836,10 @@ unsafe fn paint_client(hwnd: HWND, s: &View, dst: HDC, dirty: RECT, c: Colors) {
         }
         if s.showing_details() {
             block(22, 250, 408, 1, c.line);
-            let d = &s.data;
-            let (a, b) = date(val(d, "lastSync"));
-            let field = |k: &str| d[k].as_str().map(|v| s.t(v)).unwrap_or("—");
-            let rows = [
-                (s.t("last"), format!("{b} {a}")),
-                (s.t("result"), s.result_line()),
-                (s.t("time"), field("time").to_string()),
-                ("Codex CLI", val(d, "cli").replace("codex-cli ", "")),
-            ];
-            for (idx, (k, v)) in rows.iter().enumerate() {
-                let y = 261 + idx as i32 * 25;
+            let saved = SaveDC(dc);
+            IntersectClipRect(dc, 0, s.px(access::TOP), r.right, r.bottom);
+            for (idx, (k, v)) in s.detail_rows().iter().enumerate() {
+                let y = 261 + idx as i32 * 25 - s.scroll;
                 if scheduled
                     && idx == 3
                     && let Some(hint) = next_step(s.l, key)
@@ -849,9 +852,11 @@ unsafe fn paint_client(hwnd: HWND, s: &View, dst: HDC, dirty: RECT, c: Colors) {
                 txt(split, y, 426 - split, 24, v, 14, true, c.fg, DT_RIGHT);
             }
             if let Some(code) = s.detail_code() {
-                txt(26, 361, 142, 24, s.t("errorCode"), 14, false, c.sub, 0);
-                txt(172, 361, 254, 24, code, 14, true, c.warn, DT_RIGHT);
+                let y = 361 - s.scroll;
+                txt(26, y, 142, 24, s.t("errorCode"), 14, false, c.sub, 0);
+                txt(172, y, 254, 24, code, 14, true, c.warn, DT_RIGHT);
             }
+            RestoreDC(dc, saved);
         }
     }
     progress_strip(dc, s, &c);
@@ -878,30 +883,37 @@ unsafe fn draw_control(d: &DRAWITEMSTRUCT, s: &View) {
     let previous = SelectObject(dc, bitmap);
     if id == STATUS as u32 {
         let tone = match s.effective() {
-            "ready" | "ok" => c.good,
+            "ready" | "ok" | "recovered" | "recoverReady" | "restoredPaused" => c.good,
             _ if s.warning() => c.warn,
             _ => c.sub,
         };
         let brush = CreateSolidBrush(c.bg);
         FillRect(dc, &d.rcItem, brush);
         DeleteObject(brush);
-        dot(
-            dc,
-            s,
-            4,
-            12,
-            if s.progress.is_some() { c.accent } else { tone },
-            c.bg,
-        );
-        label(
-            dc,
-            s.rect(21, 2, 280, 27),
-            &s.status_line(),
-            s.px(14),
-            true,
-            tone,
-            0,
-        );
+        if s.setup {
+            let title = s.t(s.effective());
+            label(dc, s.rect(0, 0, 402, 25), title, s.px(17), true, tone, 0);
+            let hint = s.setup_hint();
+            label(dc, s.rect(0, 29, 402, 22), hint, s.px(14), false, c.sub, 0);
+        } else {
+            dot(
+                dc,
+                s,
+                4,
+                12,
+                if s.progress.is_some() { c.accent } else { tone },
+                c.bg,
+            );
+            label(
+                dc,
+                s.rect(21, 2, 280, 27),
+                &s.status_line(),
+                s.px(14),
+                true,
+                tone,
+                0,
+            );
+        }
     } else {
         let off = d.itemState & ODS_DISABLED != 0;
         let primary = s.emphasized(id) && !off;
@@ -994,11 +1006,9 @@ unsafe fn resize(h: HWND, s: &View) {
     if bounds.right - bounds.left == width && bounds.bottom - bounds.top == height {
         return;
     }
-    let mut info: MONITORINFO = std::mem::zeroed();
-    info.cbSize = size_of_val(&info) as _;
     let mut y = bounds.top;
-    if GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut info) != 0 {
-        y = y.min(info.rcWork.bottom - height).max(info.rcWork.top);
+    if let Some(work) = access::work_area(h) {
+        y = y.min(work.bottom - height).max(work.top);
     }
     SetWindowPos(
         h,
@@ -1014,36 +1024,36 @@ unsafe fn theme(h: HWND) {
     let dark = colors().dark as i32;
     DwmSetWindowAttribute(h, 20, (&dark as *const i32).cast(), 4);
 }
-// A native static exposes the schedule and status to accessibility clients.
+// A native static exposes the painted text to accessibility clients.
 unsafe fn update_status(h: HWND, s: &View) {
-    if s.setup {
-        return;
-    }
     let ctl = GetDlgItem(h, STATUS);
-    let mut text = s.tooltip();
-    if s.scheduled() {
-        let (time, day) = date(val(&s.data["schedule"], "expiresAtUtc"));
-        text.push_str(&format!(" · {} {day} {time}", s.t("expires")));
-    }
-    SetWindowTextW(ctl, wide(&text).as_ptr());
+    access::set_text(ctl, &s.spoken());
     InvalidateRect(ctl, null(), 0);
 }
 unsafe fn layout(h: HWND) {
     layout_controls(h, false)
 }
 unsafe fn layout_controls(h: HWND, details_only: bool) {
+    let room = access::room(h, view().scale);
+    edit(|v| {
+        v.room = room;
+        v.clamp_scroll();
+    });
     let s = view();
     resize(h, &s);
     let y = if s.setup { 133 } else { 191 };
-    if !details_only {
-        let status = GetDlgItem(h, STATUS);
-        if s.setup {
-            ShowWindow(status, SW_HIDE);
+    let status = GetDlgItem(h, STATUS);
+    if details_only {
+        access::set_text(status, &s.spoken());
+    } else {
+        let (x, y, w, ht) = if s.setup {
+            (26, 17, 402, 51)
         } else {
-            MoveWindow(status, s.px(20), s.px(144), s.px(301), s.px(31), 0);
-            update_status(h, &s);
-            ShowWindow(status, SW_SHOWNA);
-        }
+            (20, 144, 301, 31)
+        };
+        MoveWindow(status, s.px(x), s.px(y), s.px(w), s.px(ht), 0);
+        update_status(h, &s);
+        ShowWindow(status, SW_SHOWNA);
     }
     let mut buttons = vec![
         (
@@ -1061,8 +1071,11 @@ unsafe fn layout_controls(h: HWND, details_only: bool) {
         (2, 231, y, 203, 43, s.primary()),
     ];
     if s.setup {
-        buttons.push((3, 26, 83, 150, 31, s.t("help")));
-        buttons.push((6, 295, 83, 131, 31, s.t("lang")))
+        buttons.extend([
+            (3, 18, 83, 145, 31, s.t("help")),
+            (8, 163, 83, 126, 31, s.t("guide")),
+            (6, 289, 83, 145, 31, s.t("lang")),
+        ]);
     } else {
         buttons.push((
             3,
@@ -1073,15 +1086,17 @@ unsafe fn layout_controls(h: HWND, details_only: bool) {
             s.t(if s.details { "hide" } else { "details" }),
         ));
         if s.showing_details() {
+            let (tools, more) = (390 - s.scroll, 432 - s.scroll);
             buttons.extend([
-                (4, 18, 390, 203, 39, s.t("doctor")),
-                (5, 231, 390, 203, 39, s.t("logs")),
-                (6, 18, 432, 203, 39, s.t("lang")),
-                (7, 231, 432, 203, 39, s.t("remove")),
+                (4, 18, tools, 203, 39, s.t("doctor")),
+                (5, 231, tools, 203, 39, s.t("logs")),
+                (8, 12, more, 128, 39, s.t("guide")),
+                (6, 140, more, 148, 39, s.t("lang")),
+                (7, 288, more, 146, 39, s.t("remove")),
             ]);
         }
     }
-    for i in 1..=7 {
+    for i in 1..=LAST_BUTTON {
         if details_only && i < 3 {
             continue;
         }
@@ -1089,16 +1104,19 @@ unsafe fn layout_controls(h: HWND, details_only: bool) {
         if ctl.is_null() {
             continue;
         }
+        let focused = GetFocus() == ctl;
         if let Some(&(_, x, y, w, ht, t)) = buttons.iter().find(|v| v.0 == i) {
-            let mut buf = [0; 128];
-            let n = GetWindowTextW(ctl, buf.as_mut_ptr(), 128);
-            if !buf[..n as usize].iter().copied().eq(t.encode_utf16()) {
-                SetWindowTextW(ctl, wide(t).as_ptr());
-            }
+            access::set_text(ctl, t);
             MoveWindow(ctl, s.px(x), s.px(y), s.px(w), s.px(ht), 0);
-            let available = (!s.busy || matches!(i, 3 | 5 | 6))
+            if i >= 4 && !s.setup {
+                access::clip(ctl, &s, y, w, ht);
+            }
+            let available = (!s.busy || matches!(i, 3 | 5 | 6 | 8))
                 && (i != 2 || s.setup || s.data["enabled"].is_boolean());
             EnableWindow(ctl, available as _);
+            if focused && !available {
+                access::park(h, i);
+            }
             if i >= 4 {
                 let style = GetWindowLongW(ctl, GWL_STYLE) as u32;
                 let desired = if s.slide.is_some() {
@@ -1113,8 +1131,13 @@ unsafe fn layout_controls(h: HWND, details_only: bool) {
             ShowWindow(ctl, SW_SHOWNA);
         } else {
             ShowWindow(ctl, SW_HIDE);
+            if focused {
+                access::park(h, i);
+            }
         }
     }
+    access::scrollbar(h, &s);
+    access::restore(h);
     if details_only {
         InvalidateRect(GetDlgItem(h, 3), null(), 0);
         let band = s.rect(0, COMPACT - 5, W, EXPANDED - COMPACT + 5);
@@ -1193,6 +1216,7 @@ unsafe fn popup(h: HWND, langs: bool) {
         }
         for (i, t) in [
             (10, s.t("open")),
+            (8, s.t("guide")),
             (if s.cleanup_pending() { 14 } else { 1 }, s.check_label()),
             // Bind the requested action when the menu opens. A refresh during
             // TrackPopupMenu must never turn a pause click into an enable.
@@ -1201,7 +1225,8 @@ unsafe fn popup(h: HWND, langs: bool) {
         ] {
             AppendMenuW(
                 m,
-                if (s.busy && i != 10) || (matches!(i, 12 | 13) && !s.data["enabled"].is_boolean())
+                if (s.busy && !matches!(i, 8 | 10))
+                    || (matches!(i, 12 | 13) && !s.data["enabled"].is_boolean())
                 {
                     MF_GRAYED
                 } else {
@@ -1213,7 +1238,17 @@ unsafe fn popup(h: HWND, langs: bool) {
         }
     }
     let mut pt = POINT { x: 0, y: 0 };
-    GetCursorPos(&mut pt);
+    if langs {
+        // Open below the button, also when it was pressed from the keyboard.
+        let mut r: RECT = std::mem::zeroed();
+        GetWindowRect(GetDlgItem(h, 6), &mut r);
+        pt = POINT {
+            x: r.left,
+            y: r.bottom,
+        };
+    } else {
+        GetCursorPos(&mut pt);
+    }
     SetForegroundWindow(h);
     TrackPopupMenu(m, TPM_RIGHTBUTTON, pt.x, pt.y, 0, h, null());
     DestroyMenu(m);
@@ -1480,7 +1515,11 @@ unsafe fn slide_tick(h: HWND) {
 }
 unsafe fn action(h: HWND, i: usize) {
     let s = view();
-    if s.slide.is_some() && (4..=7).contains(&i) {
+    if i == 8 {
+        guide::open(h);
+        return;
+    }
+    if s.slide.is_some() && (4..=LAST_BUTTON as usize).contains(&i) {
         return;
     }
     if s.preview {
@@ -1614,6 +1653,17 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
             refresh();
         }
         WM_TIMECHANGE => refresh(),
+        WM_ACTIVATE if w & 0xffff == WA_INACTIVE as usize => {
+            access::remember(h);
+            return DefWindowProcW(h, msg, w, l);
+        }
+        WM_SETFOCUS => access::restore(h),
+        WM_VSCROLL if l != 0 => access::on_scroll(h, w),
+        WM_MOUSEWHEEL => access::on_wheel(h, w),
+        WM_EXITSIZEMOVE | WM_DISPLAYCHANGE => {
+            access::refit(h);
+            return DefWindowProcW(h, msg, w, l);
+        }
         WM_POWERBROADCAST if w == PBT_APMRESUMEAUTOMATIC as usize => {
             refresh();
             return 1;
@@ -1662,7 +1712,12 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
             );
             frame(h);
             refresh_tip(h);
-            layout(h)
+            layout(h);
+            access::reveal(h)
+        }
+        WM_SYSCOMMAND if w & 0xfff0 == SC_MINIMIZE as usize => {
+            access::remember(h);
+            return DefWindowProcW(h, msg, w, l);
         }
         WM_SYSCOMMAND if w & 0xfff0 == SC_RESTORE as usize => {
             let result = DefWindowProcW(h, msg, w, l);
@@ -1916,7 +1971,7 @@ pub fn run(preview: bool) -> R<()> {
             dwICC: ICC_WIN95_CLASSES,
         };
         InitCommonControlsEx(&ic);
-        for i in 1..=7 {
+        for i in BUTTON_ORDER {
             let ctl = CreateWindowExW(
                 0,
                 wide("BUTTON").as_ptr(),
@@ -1948,6 +2003,21 @@ pub fn run(preview: bool) -> R<()> {
             null(),
         );
         check(!status.is_null(), "WINDOW")?;
+        let bar = CreateWindowExW(
+            0,
+            wide("SCROLLBAR").as_ptr(),
+            null(),
+            WS_CHILD | SBS_VERT as u32,
+            0,
+            0,
+            1,
+            1,
+            h,
+            SCROLL as _,
+            instance,
+            null(),
+        );
+        check(!bar.is_null(), "WINDOW")?;
         frame(h);
         refresh_tip(h);
         focus_cue(h, false);
@@ -1977,6 +2047,12 @@ pub fn run(preview: bool) -> R<()> {
                 }
                 focus_cue(h, true)
             }
+            if msg.message == WM_KEYDOWN && msg.wParam == VK_F1 as usize {
+                if msg.lParam & (1 << 30) == 0 {
+                    guide::open(h);
+                }
+                continue;
+            }
             if msg.message == WM_KEYDOWN && msg.wParam == VK_F5 as usize && !view().setup {
                 if msg.lParam & (1 << 30) == 0 {
                     action(h, 1);
@@ -1998,9 +2074,18 @@ pub fn run(preview: bool) -> R<()> {
                 PostMessageW(h, WM_CLOSE, 0, 0);
                 continue;
             }
+            if msg.message == WM_KEYDOWN
+                && matches!(msg.wParam as u16, VK_PRIOR | VK_NEXT)
+                && access::page(h, msg.wParam == VK_NEXT as usize)
+            {
+                continue;
+            }
             if IsDialogMessageW(h, &msg) == 0 {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
+            }
+            if msg.message == WM_KEYDOWN {
+                access::reveal(h);
             }
         }
     }

@@ -1,4 +1,4 @@
-# Windows native manager · v3.0.0-beta.8
+# Windows native manager · v3.0.0-beta.9
 
 The same x64 executable is the installer, manager, tray and scheduled guard.
 The window is optional. There is no UI startup task, permanent Codex process,
@@ -14,6 +14,13 @@ Windows manages the title bar, system menu, borders and caption buttons.
 The executable embeds a monochrome reset clock icon in 11 sizes from 16 to 256 px.
 Details expands or collapses over about 140 ms using the native window frame.
 It switches immediately with animations disabled, high contrast or no DWM composition.
+When the work area is short, only the lower part of Details scrolls. Use
+the wheel, Page Up, Page Down or Tab. Focus returns to the original button
+after a check unless you move it. Setup and Details expose their text to
+screen readers.
+Press F1 or select **Quick guide** in setup, Details or the tray to see how
+automatic use works. The four examples are local. Only the **Codex setup**
+link opens the browser. The guide never appears automatically.
 F5 refreshes the schedule or runs a status check when paused. While a pause
 is pending, F5 retries local cleanup without contacting Codex.
 Closing the manager hides it in the tray. System language,
@@ -52,6 +59,15 @@ null). Windows also reports `reservationReasonExpiresAtUtc`. The display uses
 the last observed inventory. Check the usage history first if the result is
 unconfirmed. A new reservation needs 18 min 45 s on Windows or 15 min 45 s
 on Linux before expiry.
+An older unconfirmed outcome remains in Details. The current timing hint
+can appear alongside it only when the old reset has expired, was observed
+absent and can be distinguished from the current reset.
+
+On Linux a timed-out systemd query preserves the existing reservation.
+The status becomes `verifying` while the reservation can still run.
+The guard rechecks the timer, service and process identity before proceeding.
+An actual mismatch still blocks dispatch. With no successful verification
+before the cutoff, no request is sent.
 
 - A Windows task can start every minute from 8 min 45 s to 45 s before expiry,
   up to nine starts. Windows ignores overlapping starts. Reopening a task
@@ -102,16 +118,24 @@ Windows SDK installation directory for the x64 build.
 On an interactive desktop with composition enabled and high contrast off,
 `cargo test --locked windows_preview -- --ignored --nocapture` checks the
 standard frame, icon dimensions, localized buttons and DPI scaling. It measures
-100 detail toggles and exports sample PNGs under `target/ui-review/system/`.
+100 detail toggles, tests keyboard focus and all 20 localized guide pages,
+and exports sample PNGs under `target/ui-review/system/`.
 To package an unsigned Windows build with local paths remapped, run
 `pwsh -File .\native\package.ps1` from the repository root. The EXE
-and SHA256SUMS.txt are written to `dist/`.
+and SHA256SUMS.txt are written to `dist/`. Packaging links the MSVC runtime
+statically and rejects references to redistributable runtime DLLs.
 
 The Windows 11 ARM64 CI job downloads that same x64 artifact. It checks the
 checksum, process architecture, preview controls, and CLI discovery against
 unsigned placeholders. On an x64 development PC, run
 `pwsh -File tests/ci_windows_arm.ps1 -HostArchitecture X64` for a baseline.
-This cannot establish Arm compatibility or validate a signed CLI by itself.
+Add `-MeasureDetails` for a one-minute check of the packaged EXE on an
+isolated desktop. It compares GDI and USER counts after 20 and 220 toggles.
+Each Windows runner also runs `tests/ci_signed_cli.ps1` with its own platform
+package. The test verifies a pinned npm digest, PE architecture and OpenAI
+signature, then calls `check-cli` to check the version and reset schema in a
+temporary profile. No sign-in is required. On x64, `-Architecture arm64
+-InspectOnly` checks the package without executing the ARM64 CLI.
 On non-PR runs a separate Windows ARM64 job verifies the checksum of an x64
 test binary from the same workflow run and runs the five isolated COM tests.
 That test binary is excluded from release packages.
@@ -123,6 +147,8 @@ including the interactive Windows preview. With a disposable, non-root Linux
 login and a working systemd user manager, run the extra runtime-only tests with
 `RUN_SYSTEMD_SESSION_TESTS=1 python3 -B tests/ci_python_suite.py --module test_linux_systemd_session --systemd-session available`.
 These create temporary timers with unique names and use stub services.
+CI adds `--require-systemd 5` and requires the missing-Python service test
+to run. A skipped required check blocks packaging.
 
 ## Installation and commands
 
@@ -171,6 +197,13 @@ Do not share local state files or backups.
   that require attention. Each blocking error code can alert once per 24 hours
   per running manager. Open **Details** for status, including transient errors.
 - Exit the old UI from the tray before updating. Close does not exit it.
+  If a previous sync failed, try **Refresh schedule** before exiting.
+  When a native installation has a missing or disabled ManagerSync task,
+  open the downloaded EXE and review the repair message. **Update** verifies
+  the existing runner, account, CLI and outstanding reservation first.
+  It preserves the automatic-use setting. Altered task commands and missing
+  reservation tasks are rejected. An interrupted repair requires beta.9 or
+  newer to restore a previously disabled or missing task accurately.
   A Python managed v3 reservation is adopted only after checking its binding,
   clock, pinned CLI, trigger margin and complete account inventory. Older or
   uncertain jobs must finish or be resolved with the existing manager first.

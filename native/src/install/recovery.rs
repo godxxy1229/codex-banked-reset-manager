@@ -6,11 +6,15 @@ use crate::tasks::Task;
 
 mod settings;
 pub use settings::recover_settings;
+#[cfg(test)]
+mod update_tests;
 
 struct Plan {
     snapshot: Value,
     policy: Value,
     job: Option<Job>,
+    /// The state of the sync task when the backup was made.
+    sync: SyncTask,
     token: String,
 }
 
@@ -32,6 +36,32 @@ fn not_enrolling() -> R<()> {
         !state("enrollment.json")?.try_exists().map_err(|_| "READ")?,
         "BUSY",
     )
+}
+
+// A migration can replace a task with a new, hash-bound native runner.
+// Never disable, overwrite or delete an unrelated task just because its name matches.
+fn verify_runner(task: &Task, job: Option<(&Path, i64)>) -> R<()> {
+    let doc = roxmltree::Document::parse(&task.xml).map_err(|_| "RECOVERY_CHANGED")?;
+    let path = doc
+        .descendants()
+        .find(|n| n.has_tag_name("Command"))
+        .and_then(|n| n.text())
+        .map(Path::new)
+        .ok_or("RECOVERY_CHANGED")?;
+    let sha = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .and_then(|s| s.strip_prefix("CodexResetManager-"))
+        .and_then(|s| s.strip_suffix(".exe"))
+        .ok_or("RECOVERY_CHANGED")?;
+    check(
+        runtime(sha)? == path && hash(path)? == sha,
+        "RECOVERY_CHANGED",
+    )?;
+    match job {
+        Some(args) => task.verify_installed(path, args),
+        None => task.switched_on()?.verify(path, None, None),
+    }
 }
 
 impl Plan {
@@ -79,6 +109,7 @@ impl Plan {
         check(files.len() == 2 + n && entries.len() == 1 + n, "BACKUP")?;
         // Only exact, previously validated task contracts may be installed.
         let empty = saved.is_none() || p["uninstalled"] == true;
+        let mut sync = SyncTask::Missing;
         if empty {
             check(
                 job.is_none()
@@ -93,12 +124,20 @@ impl Plan {
                 let current = job.as_ref().filter(|_| i == 1);
                 let name = current.map_or(SYNC, |j| j.name.as_str());
                 check(e["name"] == name, "BACKUP")?;
-                let task = Task {
-                    name: name.into(),
-                    xml: text(e, "xml")?.into(),
-                    running: false,
-                    enabled: true,
-                };
+                if i == 0 && e.get("xml").is_some_and(Value::is_null) {
+                    // Setup accepts a missing sync task only for a native policy.
+                    check(!legacy, "BACKUP")?;
+                    continue;
+                }
+                let mut task = Task::stored(name, text(e, "xml").map_err(|_| "BACKUP")?);
+                if i == 0 {
+                    sync = if task.enabled {
+                        SyncTask::Ready
+                    } else {
+                        SyncTask::Disabled
+                    };
+                    task = task.switched_on()?;
+                }
                 let script = if !legacy {
                     None
                 } else if current.is_some() {
@@ -126,32 +165,48 @@ impl Plan {
             snapshot,
             policy: p,
             job,
+            sync,
             token: digest(token.as_bytes()),
         })
     }
 
-    fn validate(&self, tasks: &Tasks) -> R<()> {
+    fn validate(&self, tasks: &impl Scheduler) -> R<()> {
         not_enrolling()?;
         let list = tasks.list()?;
         check(!list.iter().any(|t| t.running), "BUSY")?;
-        inventory(tasks, self.job.as_ref())?;
+        inventory_of(&list, self.job.as_ref())?;
+        self.live_sync(&list)?;
         self.same_policy(&previous()?)?;
         self.job.as_ref().map_or(Ok(()), |job| self.same_job(job))
+    }
+
+    /// Restoring replaces or deletes the live sync task. It must be the one in
+    /// the backup or run a verified runner of this app, enabled or not.
+    fn live_sync(&self, list: &[Task]) -> R<()> {
+        let Some(sync) = find(list, SYNC) else {
+            return Ok(());
+        };
+        if self.policy["schemaVersion"] == 1 && sync.xml == self.snapshot["tasks"][0]["xml"] {
+            verify_sync(&self.policy, sync).map(|_| ())
+        } else {
+            verify_runner(sync, None).map_err(|_| "RECOVERY_CHANGED")
+        }
     }
 
     fn same_policy(&self, current: &Value) -> R<()> {
         let old = &self.policy;
         if self.snapshot["files"][0]["existed"] == true {
             check(policy()?.is_file(), "RECOVERY_CHANGED")?;
-            for key in [
-                "currentJob",
-                "accountEmailSha256",
-                "enabled",
-                "blocked",
-                "lastResult",
-            ] {
+            for key in ["currentJob", "accountEmailSha256", "enabled", "lastResult"] {
                 check(current.get(key) == old.get(key), "RECOVERY_CHANGED")?;
             }
+            // Setup clears an error that its own checks have resolved.
+            let cleared = current.get("blocked").is_some_and(Value::is_null)
+                && resolved(&old["blocked"], self.sync);
+            check(
+                cleared || current.get("blocked") == old.get("blocked"),
+                "RECOVERY_CHANGED",
+            )?;
         } else {
             check(
                 current["currentJob"].is_null() && current["enabled"] == false,
@@ -168,7 +223,7 @@ impl Plan {
     fn unsent(&self, job: &Job) -> R<()> {
         check(
             self.policy["enabled"] == true
-                && self.policy["blocked"].is_null()
+                && resolved(&self.policy["blocked"], self.sync)
                 && job.armed()
                 && !job
                     .path
@@ -232,7 +287,7 @@ impl Plan {
         clock.current()
     }
 
-    fn apply(&self, tasks: &Tasks, inspect_target: impl FnOnce(&Self) -> R<i64>) -> R<()> {
+    fn apply(&self, tasks: &impl Scheduler, inspect_target: impl FnOnce(&Self) -> R<i64>) -> R<()> {
         self.validate(tasks)?;
         let verified_at = inspect_target(self)?;
         // The read-only account inspection may have taken several seconds.
@@ -244,7 +299,8 @@ impl Plan {
         restore_snapshot(tasks, &self.snapshot)?;
         let restored = previous()?;
         let restored_job = Job::from(&restored)?;
-        verify_existing(tasks, &restored, restored_job.as_ref())?;
+        let sync = verify_existing(&tasks.list()?, &restored, restored_job.as_ref())?;
+        check(sync == self.sync, "RESTORE")?;
         if let Some(job) = restored_job {
             check(job.armed(), "RECOVERY_CHANGED")?;
         }
@@ -404,7 +460,7 @@ mod tests {
         isolated(|| {
             Tasks::isolated(|tasks| {
                 // First install stopped after saving settings but before setup completed.
-                backup(tasks, None).unwrap();
+                backup(&tasks.list().unwrap(), None).unwrap();
                 save(&policy().unwrap(), &blank()).unwrap();
                 let first = Plan::read().unwrap();
                 assert!(first.job.is_none());
@@ -432,8 +488,9 @@ mod tests {
                     } else {
                         set_job(&bin);
                     }
-                    verify_existing(tasks, &p, Some(&j)).unwrap();
-                    let snap = backup(tasks, Some(&j)).unwrap();
+                    let list = tasks.list().unwrap();
+                    verify_existing(&list, &p, Some(&j)).unwrap();
+                    let snap = backup(&list, Some(&j)).unwrap();
                     tasks.disable(&j.name).unwrap();
                     let mut switched = Job::from(&p).unwrap().unwrap();
                     if stage >= 1 {
@@ -520,7 +577,7 @@ mod tests {
                     .register(&j.name, &xml(&bin, Some((&j.path, j.t))).unwrap())
                     .unwrap();
                 tasks.shortcut(&bin, &shortcut().unwrap()).unwrap();
-                backup(tasks, Some(&j)).unwrap();
+                backup(&tasks.list().unwrap(), Some(&j)).unwrap();
                 let plan = Plan::read().unwrap();
                 let preview = plan.preview_settings(tasks, |_| Ok(now())).unwrap();
                 assert_eq!(preview["settingsOnly"], true);
@@ -535,5 +592,9 @@ mod tests {
                 assert!(!marker().unwrap().exists());
             });
         });
+        // A sync task that Windows itself reports as disabled or missing.
+        for state in [SyncTask::Disabled, SyncTask::Missing] {
+            isolated(|| Tasks::isolated(|tasks| update_tests::windows_repair(tasks, state)));
+        }
     }
 }

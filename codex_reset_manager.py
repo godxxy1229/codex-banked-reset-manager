@@ -33,7 +33,7 @@ from typing import Any, Callable, Mapping, Protocol, Sequence
 
 
 UTC = timezone.utc
-APP_VERSION = "3.0.0-beta.8"
+APP_VERSION = "3.0.0-beta.9"
 REMOVED_BEFORE_DISPATCH = "REMOVED_BEFORE_DISPATCH"
 POLICY_SCHEMA_VERSION = 1
 MINIMUM_SCHEDULE_MARGIN_SECONDS = 600
@@ -100,6 +100,7 @@ def _ui_tone_for_text(value: object) -> str:
 NONTERMINAL_STATES = {"UNARMED", "ARMED", "WAITING", "DISPATCHING"}
 TRANSIENT_PRE_DISPATCH_FAILURES = {
     "PRE_DISPATCH_TIME_SYNC",
+    "PRE_DISPATCH_TASK_QUERY_TIMEOUT",
     "PRE_DISPATCH_RPC_ERROR",
     "PRE_DISPATCH_TRANSPORT_ERROR",
 }
@@ -183,7 +184,15 @@ class ManagerError(Exception):
 
 
 class PreserveActiveJobError(ManagerError):
-    """A global CLI probe failure that must not cancel a verified pinned job."""
+    """A failed probe that proves no change and must not cancel the pinned job."""
+
+
+# systemd gave no answer in time. This proves neither a valid nor a changed job.
+TASK_QUERY_TIMEOUT = "TASK_QUERY_TIMEOUT"
+# Blocks that keep the reservation. Any other block reports a real mismatch.
+RESERVATION_KEEPING_BLOCKS = {
+    "TIME_NOT_SYNCHRONIZED", "CLI_VALIDATION_FAILED", "CLI_PACKAGE_MISMATCH", TASK_QUERY_TIMEOUT
+}
 
 
 def _utc_text(epoch: int | float) -> str:
@@ -1069,6 +1078,9 @@ class LinuxServices(RealServices):
 
     supports_approved_cli_cache = True
     _TASK_PATTERN = r"codex-reset-consume-[0-9a-f]{12}-[0-9a-f]{8}\.timer"
+    # Stay below the 25 second D-Bus limit of systemctl. Past that limit it exits
+    # with an error that looks the same as a rejected request.
+    _QUERY_TIMEOUT_SECONDS = 20
 
     def maintain_logs(self, path: Path, now: int, rendered: str | None = None) -> bool:
         # Use the same pinned guard and lock as the one-shot jobs.
@@ -1174,6 +1186,9 @@ class LinuxServices(RealServices):
             elapsed = getattr(guard, "SystemdTriggerElapsedError", None)
             if isinstance(elapsed, type) and isinstance(error, elapsed):
                 raise ManagerError("PRE_DISPATCH_TRIGGER_ELAPSED") from error
+            timed_out = getattr(guard, "SystemdQueryTimeoutError", None)
+            if isinstance(timed_out, type) and isinstance(error, timed_out):
+                raise ManagerError(TASK_QUERY_TIMEOUT) from error
             raise ManagerError("TASK_CONTRACT_INVALID") from error
 
     def consume_tasks(self) -> Sequence[ScheduledTask]:
@@ -1209,7 +1224,7 @@ class LinuxServices(RealServices):
                     text=True,
                     encoding="utf-8",
                     errors="replace",
-                    timeout=30,
+                    timeout=self._QUERY_TIMEOUT_SECONDS,
                     check=False,
                     env=environment,
                     creationflags=WINDOWLESS_SUBPROCESS_FLAGS,
@@ -1253,7 +1268,7 @@ class LinuxServices(RealServices):
                     text=True,
                     encoding="utf-8",
                     errors="replace",
-                    timeout=20,
+                    timeout=self._QUERY_TIMEOUT_SECONDS,
                     check=False,
                     env=environment,
                     creationflags=WINDOWLESS_SUBPROCESS_FLAGS,
@@ -1285,7 +1300,9 @@ class LinuxServices(RealServices):
             return tasks
         except ManagerError:
             raise
-        except (OSError, subprocess.TimeoutExpired) as error:
+        except subprocess.TimeoutExpired as error:
+            raise ManagerError(TASK_QUERY_TIMEOUT) from error
+        except OSError as error:
             raise ManagerError("TASK_ENUMERATION_FAILED") from error
 
     def disable_task(self, task_name: str) -> None:
@@ -2377,7 +2394,14 @@ class Controller:
 
     def _sync_locked(self, policy: dict[str, Any], jobs: Sequence[Job]) -> dict[str, Any]:
         current = self._adopt(policy, jobs)
-        self._validate_task_inventory(jobs)
+        inventory_timeout: ManagerError | None = None
+        try:
+            self._validate_task_inventory(jobs)
+        except ManagerError as error:
+            if error.code != TASK_QUERY_TIMEOUT or current is None or current.terminal:
+                raise
+            # The task check below can still prove a real change from the unit files.
+            inventory_timeout = error
 
         # Check the task first. Probe a separate, older pinned binary only
         # when global validation fails or the verified global pin differs.
@@ -2387,6 +2411,8 @@ class Controller:
             try:
                 self.services.validate_task(current)
             except ManagerError as error:
+                if error.code == TASK_QUERY_TIMEOUT:
+                    raise PreserveActiveJobError(error.code) from error
                 if error.code == "TASK_TRIGGER_IN_PROGRESS":
                     self._save_policy(policy)
                     return self._status_from(
@@ -2416,6 +2442,10 @@ class Controller:
                     "warning",
                 )
                 current = None
+        if inventory_timeout is not None:
+            if current is None:
+                raise inventory_timeout
+            raise PreserveActiveJobError(inventory_timeout.code) from inventory_timeout
         if not policy["enabled"]:
             self._save_policy(policy)
             return self._status_from(policy, current, time_state="unknown")
@@ -2599,7 +2629,11 @@ class Controller:
                     for active_job in active:
                         with contextlib.suppress(ManagerError):
                             self.services.disarm(active_job)
-                self._block(policy, error.code)
+                previous = policy["blocked"]["code"] if policy["blocked"] else None
+                # No answer is weaker evidence than a mismatch that was found before.
+                if (error.code != TASK_QUERY_TIMEOUT or previous is None
+                        or previous in RESERVATION_KEEPING_BLOCKS):
+                    self._block(policy, error.code)
                 self._save_policy(policy)
                 return self._status_from(policy, preserved, time_state=(
                     "attention" if error.code == "TIME_NOT_SYNCHRONIZED" else "unknown"
@@ -2793,7 +2827,11 @@ class Controller:
         else:
             automation = "paused"
         if reservation is None:
-            if blocked_code:
+            if (blocked_code == TASK_QUERY_TIMEOUT and current is not None and not current.terminal
+                    and current.armed and current.pre_dispatch
+                    and self.now() < current.expires_at - 15):
+                reservation = "verifying"
+            elif blocked_code:
                 reservation = "attention"
             elif current is not None and not current.terminal:
                 reservation = "scheduled" if current.armed else "preparing"
@@ -2846,6 +2884,9 @@ ERROR_MESSAGES = {
         if sys.platform.startswith("linux")
         else "The Scheduled Task configuration has changed."
     ),
+    TASK_QUERY_TIMEOUT: (
+        "systemd did not answer in time. Any existing reservation is kept and will be checked again."
+    ),
     "INSUFFICIENT_LEAD_TIME": "There is not enough time left to schedule this reset safely.",
     "LIVE_DISPATCH_ACTIVE": "A usage limit reset is being used now. Try again shortly.",
     "CONTROLLER_BUSY": "Another manager check is already running.",
@@ -2866,6 +2907,7 @@ def _human_status(status: Mapping[str, Any]) -> str:
             "preparing": "Preparing",
             "waiting": "Waiting for the next eligible reset",
             "none": "No reservation",
+            "verifying": "Kept, waiting for verification",
             "attention": "Needs attention",
         }.get(status.get("reservationStatus"))
         if reservation:
