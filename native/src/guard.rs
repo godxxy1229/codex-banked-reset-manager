@@ -17,7 +17,7 @@ use uuid::Uuid;
 // The task starts at t-525 and nothing may be sent from t-15 onwards.
 const WAIT_LIMIT: Duration = Duration::from_secs(510);
 const POLL: Duration = Duration::from_millis(250);
-// Seconds between attempts that failed before anything was sent.
+// Seconds between attempts after a transient failure. The last one repeats.
 const RETRY_DELAYS: [u64; 5] = [2, 5, 10, 20, 30];
 // Milliseconds between saves of the same final state.
 const SAVE_DELAYS: [u64; 5] = [250, 500, 1000, 2000, 4000];
@@ -96,6 +96,8 @@ trait Io {
     fn local(&self) -> i64 {
         now()
     }
+    /// Monotonic, so retries stay bounded even if the local clock is stuck.
+    fn elapsed(&self) -> Duration;
     fn sleep(&mut self, time: Duration) {
         std::thread::sleep(time)
     }
@@ -103,6 +105,7 @@ trait Io {
 struct Live<'a> {
     tasks: &'a Tasks,
     clock: Option<Clock>,
+    start: Instant,
 }
 impl Io for Live<'_> {
     type Session = Server;
@@ -134,6 +137,9 @@ impl Io for Live<'_> {
     fn disable(&mut self, j: &Job) -> R<()> {
         self.tasks.disable(&j.name)
     }
+    fn elapsed(&self) -> Duration {
+        self.start.elapsed()
+    }
 }
 /// Only the read-only steps named here can mark a failure as transient.
 /// Every other error, including any identity mismatch, is final.
@@ -160,28 +166,86 @@ fn brief<T>(result: R<T>, codes: &[&str]) -> Result<T, Fault> {
 }
 /// The final state and reason of a dispatch that was decided without an error.
 type End = (&'static str, &'static str);
-// A lost response stays uncertain after the window closes.
-fn closed(retries: i64) -> Result<End, Fault> {
-    check(retries == 0, "LOST")?;
-    Ok(("NO_ACTION", "CUTOFF"))
+/// What the requests of this run are known to have done.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Sent {
+    No,
+    /// Every request was answered with an explicit nothingToReset.
+    Nothing,
+    /// A request may have used the credit. No later nothingToReset rules that out.
+    Unknown,
 }
-fn attempt(io: &mut impl Io, j: &mut Job, live: bool, sent: &mut bool) -> Result<End, Fault> {
+/// When the next request may be sent. Slot and Delay still need a clock reading.
+#[derive(Clone, Copy)]
+enum Due {
+    Now,
+    Slot,
+    Delay(i64),
+    At(i64),
+}
+/// Survives a repeated attempt, so a retry can neither change the key nor add
+/// or advance a request. It is never saved, so a restart cannot continue it.
+struct Progress {
+    key: Uuid,
+    selected: Option<Credit>,
+    sent: Sent,
+    sends: u32,
+    retries: i64,
+    due: Due,
+}
+impl Progress {
+    fn new() -> Self {
+        Self {
+            key: Uuid::new_v4(),
+            selected: None,
+            sent: Sent::No,
+            sends: 0,
+            retries: 0,
+            due: Due::Now,
+        }
+    }
+}
+// A lost response stays uncertain after the window closes.
+fn closed(sent: Sent) -> R<End> {
+    match sent {
+        Sent::No => Ok(("NO_ACTION", "CUTOFF")),
+        Sent::Nothing => Ok(("NO_ACTION", "NOTHING_TO_RESET")),
+        Sent::Unknown => Err("LOST"),
+    }
+}
+fn stopped(j: &Job) -> bool {
+    j.cancelled() || marker().is_ok_and(|p| p.exists())
+}
+fn attempt(io: &mut impl Io, j: &mut Job, live: bool, run: &mut Progress) -> Result<End, Fault> {
     let p = io.allowed(j, live)?;
-    check(j.armed(), "NOT_ARMED")?;
+    // This run disarmed the job itself before its first request.
+    check(run.sent != Sent::No || j.armed(), "NOT_ARMED")?;
     let account = text(&p, "accountEmailSha256")?;
     let pin = &p["approvedCli"];
     let target = j.data["target"].clone();
     brief(io.sample(), CLOCK)?;
     if live {
-        let cancel = || j.cancelled() || marker().is_ok_and(|p| p.exists());
-        brief(io.wait(j.t - 300, &cancel), CLOCK)?;
+        brief(io.wait(j.t - 300, &|| stopped(j)), CLOCK)?;
     }
-    let key = Uuid::new_v4();
-    let mut selected = None;
-    let mut retries = 0;
     loop {
-        if live && brief(io.current(), CLOCK)? >= j.t - 15 {
-            return closed(retries);
+        if live {
+            let at = brief(io.current(), CLOCK)?;
+            let until = match run.due {
+                Due::Now => at,
+                Due::Slot => next(j.t, at),
+                Due::Delay(delay) => at + delay,
+                Due::At(until) => until,
+            };
+            if at.max(until) >= j.t - 15 {
+                return Ok(closed(run.sent)?);
+            }
+            if until > at {
+                // Kept until the wait succeeds, so a retry cannot send any earlier.
+                run.due = Due::At(until);
+                brief(io.wait(until, &|| stopped(j)), CLOCK)?;
+                run.due = Due::Now;
+                continue;
+            }
         }
         let mut client = brief(io.open(pin), CONNECT)?;
         brief(io.sample(), CLOCK)?;
@@ -195,81 +259,100 @@ fn attempt(io: &mut impl Io, j: &mut Job, live: bool, sent: &mut bool) -> Result
         let present = final_rows
             .iter()
             .any(|v| v.target["creditIdSha256"] == target["creditIdSha256"]);
-        if !*sent && !present {
+        if run.sent == Sent::No && !present {
             return Err(REMOVED.into());
         }
-        if retries == 0 || present {
+        if run.retries == 0 || present {
             check(
                 earliest(&final_rows)?.is_some_and(|v| v.target == target),
                 "TARGET",
             )?;
         }
-        if retries == 0 {
-            selected = final_rows.into_iter().find(|v| v.target == target);
+        if run.retries == 0 {
+            run.selected = final_rows.into_iter().find(|v| v.target == target);
         }
-        let credit = selected.as_ref().ok_or("TARGET")?;
+        let credit = run.selected.as_ref().ok_or("TARGET")?;
         let at = brief(io.current(), CLOCK)?;
         if !live {
             check(at < j.t - 15, "CUTOFF")?;
             return Ok(("CHECKED", ""));
         }
         if at < j.t - 300 {
-            brief(io.wait(j.t - 300, &|| j.cancelled()), CLOCK)?;
+            brief(io.wait(j.t - 300, &|| stopped(j)), CLOCK)?;
             continue;
         }
         if !window(j.t, at) {
-            return closed(retries);
+            return Ok(closed(run.sent)?);
         }
         // Durable before the request. A crash or power loss from here on reads as
         // indeterminate. Neither ID nor key can be reconstructed on restart.
         io.finish(j, "INDETERMINATE", "UNCONFIRMED", true)?;
-        // Nothing has been sent by this pass yet, and no failure here is retried.
+        // Nothing has been sent by this pass yet. The job is disarmed by now, so
+        // before the first request every failure here is final.
         let latest = io.policy()?;
         check(!j.cancelled(), "CANCELLED")?;
         permitted(&latest)?;
         check(latest == policy && read(&j.path)? == j.data, "JOB")?;
-        if !window(j.t, io.current()?) {
-            return closed(retries);
+        let retried = if run.sent == Sent::No { &[] } else { CLOCK };
+        if !window(j.t, brief(io.current(), retried)?) {
+            return Ok(closed(run.sent)?);
         }
-        *sent = true;
-        match classify(io.consume(client, credit, &target, key), retries)? {
+        run.sent = Sent::Unknown;
+        run.sends += 1;
+        match classify(io.consume(client, credit, &target, run.key), run.retries)? {
             Decision::Success => return Ok(("SUCCEEDED", "")),
             Decision::NextSlot => {
-                let slot = next(j.t, io.current()?);
-                if slot >= j.t - 15 {
-                    return Ok(("NO_ACTION", "NOTHING_TO_RESET"));
-                }
-                io.wait(slot, &|| j.cancelled())?;
+                run.sent = Sent::Nothing;
+                run.due = Due::Slot;
             }
             Decision::Replay(delay) => {
-                retries += 1;
-                let until = io.current()? + delay;
-                io.wait(until, &|| j.cancelled())?;
+                run.retries += 1;
+                run.due = Due::Delay(delay);
             }
         }
     }
 }
-/// Repeats a whole attempt while nothing has been sent, so every check runs again.
-/// After the first request only the replay rules inside the attempt apply.
-fn dispatch(io: &mut impl Io, j: &mut Job, live: bool, sent: &mut bool) -> R<End> {
-    let mut delays = RETRY_DELAYS.iter();
+/// Seconds until the next attempt. Close to the end the delays shrink, so that a
+/// late recovery still leaves time for another attempt.
+fn retry_delay(step: usize, left: u64) -> u64 {
+    RETRY_DELAYS[step.min(RETRY_DELAYS.len() - 1)].min((left / 4).max(2))
+}
+/// Repeats a whole attempt after a transient failure of a read-only step, so every
+/// check runs again. Requests follow only the replay rules inside the attempt.
+fn dispatch(io: &mut impl Io, j: &mut Job, live: bool, run: &mut Progress) -> R<End> {
+    let start = io.elapsed();
+    let (mut step, mut sends) = (0, 0);
     loop {
-        let fault = match attempt(io, j, live, sent) {
+        let fault = match attempt(io, j, live, run) {
             Ok(end) => return Ok(end),
             Err(fault) => fault,
         };
-        check(live && !*sent && fault.transient, fault.code)?;
-        let mut left = Duration::from_secs(*delays.next().ok_or(fault.code)?);
+        check(live && fault.transient, fault.code)?;
+        if sends != run.sends {
+            (step, sends) = (0, run.sends);
+        }
         log("guard", "RETRY");
-        while !left.is_zero() {
+        let mut delay = None;
+        loop {
             check(!j.cancelled(), "CANCELLED")?;
             check(!marker()?.exists(), "MIGRATION")?;
             // Local time can only end the retries. A send needs the corrected clock.
             let at = io.current().unwrap_or(io.local());
-            check(at < j.t - 15, fault.code)?;
+            let spent = io.elapsed().saturating_sub(start);
+            let budget = WAIT_LIMIT.saturating_sub(spent).as_millis().div_ceil(1000);
+            let left = u64::try_from(j.t - 15 - at).unwrap_or(0).min(budget as u64);
+            if left == 0 {
+                check(run.sent != Sent::No, fault.code)?;
+                return closed(run.sent);
+            }
+            let rest = delay.get_or_insert(Duration::from_secs(retry_delay(step, left)));
+            if rest.is_zero() {
+                break;
+            }
             io.sleep(POLL);
-            left = left.saturating_sub(POLL);
+            *rest = rest.saturating_sub(POLL);
         }
+        step += 1;
     }
 }
 // Ignores a cancel record, unlike Job::armed, so a paused job can still be retired.
@@ -305,14 +388,17 @@ fn settle(io: &mut impl Io, j: &mut Job, (state, reason): End, sent: bool) -> R<
 /// sent and answered. The record on disk may still hold the state from before the send.
 fn conclude(io: &mut impl Io, j: &mut Job) -> R<()> {
     check(unsent(j), "NOT_ARMED")?;
-    let mut sent = false;
-    let result = dispatch(io, j, true, &mut sent);
-    let end = match result {
-        Ok(end) => end,
-        Err("CANCELLED") if !sent && paused(j, io.policy()) => ("DISARMED", "PAUSED"),
-        Err(code) => (if sent { "INDETERMINATE" } else { "FAILED" }, code),
+    let mut run = Progress::new();
+    let result = dispatch(io, j, true, &mut run);
+    let end = match (result, run.sent) {
+        (Ok(end), _) => end,
+        (Err("CANCELLED"), Sent::No) if paused(j, io.policy()) => ("DISARMED", "PAUSED"),
+        (Err(code), Sent::No) => ("FAILED", code),
+        // This run used nothing. The reason says what ended the later checks.
+        (Err(code), Sent::Nothing) => ("NO_ACTION", code),
+        (Err(code), Sent::Unknown) => ("INDETERMINATE", code),
     };
-    let saved = settle(io, j, end, sent);
+    let saved = settle(io, j, end, run.sent != Sent::No);
     // The log and the disabled task must not depend on the save.
     log("guard", end.0);
     if let Err(code) = saved {
@@ -428,11 +514,12 @@ pub fn run(file: &Path, live: bool) -> R<()> {
     let mut io = Live {
         tasks: &tasks,
         clock: None,
+        start: Instant::now(),
     };
     if live {
         conclude(&mut io, &mut locked.job)
     } else {
-        dispatch(&mut io, &mut locked.job, false, &mut false).map(drop)
+        dispatch(&mut io, &mut locked.job, false, &mut Progress::new()).map(drop)
     }
 }
 #[test]
@@ -457,6 +544,14 @@ fn dispatch_edges() {
     assert_eq!(next(t, 1701), 1715);
     assert_eq!(next(t, 1769), 1775);
     assert_eq!(next(t, 1980), 1985)
+}
+#[test]
+fn retry_delays_are_capped_and_shrink_near_the_cutoff() {
+    let delays: Vec<_> = (0..8).map(|step| retry_delay(step, 510)).collect();
+    assert_eq!(delays, [2, 5, 10, 20, 30, 30, 30, 30]);
+    for (left, delay) in [(120, 30), (100, 25), (40, 10), (12, 3), (8, 2), (1, 2)] {
+        assert_eq!(retry_delay(9, left), delay);
+    }
 }
 
 #[cfg(test)]
@@ -742,5 +837,7 @@ with (root/'state'/'dispatch.lock').open('w+b') as f:
         // The fixture has no installed runner, so the first unlocked check fails.
         assert_eq!(run(&f.job.path, true), Err("BINARY"));
         assert_eq!(f.logged(), [r#""WAITING""#, r#""BINARY""#]);
+        // A failure this early leaves the job armed for a later trigger.
+        assert_eq!(read(&f.job.path).unwrap(), f.job.data);
     }
 }

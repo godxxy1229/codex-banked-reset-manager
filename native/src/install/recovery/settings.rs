@@ -50,7 +50,10 @@ fn verify_runner(task: &Task, job: Option<(&Path, i64)>) -> R<()> {
         runtime(sha)? == path && hash(path)? == sha,
         "RECOVERY_CHANGED",
     )?;
-    task.verify(path, job, None)
+    match job {
+        Some(args) => task.verify_installed(path, args),
+        None => task.verify(path, None, None),
+    }
 }
 
 /// Both the verified time and the local clock must have reached the expiry.

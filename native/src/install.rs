@@ -176,7 +176,11 @@ fn verify_existing(tasks: &Tasks, p: &Value, j: Option<&Job>) -> R<()> {
             Some(text(p, "runtimeGuard")?),
         )
     } else {
-        j.verify(tasks, &binding(p)?)
+        // Validate the previous runner's task before replacing it. From this
+        // point on, registration and live dispatch require the new trigger.
+        tasks
+            .get(&j.name)?
+            .verify_installed(&binding(p)?, (&j.path, j.t))
     }
 }
 pub fn check_install(apply: bool) -> R<Value> {

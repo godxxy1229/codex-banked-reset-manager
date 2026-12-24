@@ -219,7 +219,8 @@ function Test-IsolatedCom {
     Assert-Equal 'Windows architecture' (Format-Machine ([PreviewCheck]::Host())) $HostArchitecture
     $names = 'install::scheduler_rollback', 'controller::retire_before_selecting_successor',
         'install::recovery::tests::interrupted_updates',
-        'controller::pause_tests::windows_task_stays_verifiable_after_disabling'
+        'controller::pause_tests::windows_task_stays_verifiable_after_disabling',
+        'tasks::tests::windows_plans_every_start_before_the_cutoff'
     $passed = 0
     # The tests must not need the repository as the current directory.
     Set-Location -LiteralPath $root

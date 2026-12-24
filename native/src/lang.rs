@@ -135,6 +135,27 @@ pub fn tr(l: usize, k: &str) -> &'static str {
             "检查账号和重置，不会使用重置。(F5)",
             "檢查帳號和重設，不會使用重設。(F5)",
         ],
+        "INSUFFICIENT_LEAD_TIME" => [
+            "Too late to schedule",
+            "예약할 시간이 부족합니다",
+            "予約に必要な時間が足りません",
+            "剩余时间不足，无法预约",
+            "剩餘時間不足，無法預約",
+        ],
+        "manualCheck" => [
+            "Check manual use in Codex",
+            "Codex에서 직접 사용 가능한지 확인하세요",
+            "Codex で手動使用できるか確認してください",
+            "请在 Codex 中确认能否手动使用",
+            "請在 Codex 中確認能否手動使用",
+        ],
+        "checkHistory" => [
+            "Check your reset history",
+            "초기화 내역을 확인하세요",
+            "リセット履歴を確認してください",
+            "请检查重置记录",
+            "請檢查重設紀錄",
+        ],
         "pending" => [
             "Use not yet confirmed",
             "사용 결과 미확인",
@@ -401,6 +422,13 @@ pub fn tr(l: usize, k: &str) -> &'static str {
             "重置成功",
             "重設成功",
         ],
+        "notUsed" => [
+            "Reset not used",
+            "초기화권 미사용",
+            "未使用",
+            "未使用重置",
+            "未使用重設",
+        ],
         "NO_ACTION" => [
             "Nothing to reset",
             "초기화할 사용량 없음",
@@ -541,7 +569,7 @@ pub fn tr(l: usize, k: &str) -> &'static str {
             "检查 Codex CLI 版本",
             "檢查 Codex CLI 版本",
         ],
-        "RPC" | "LOST" => [
+        "RPC" | "RPC_REJECTED" | "LOST" => [
             "Check sign-in and connection",
             "로그인과 연결 확인",
             "ログインと接続を確認",

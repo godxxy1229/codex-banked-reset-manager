@@ -164,6 +164,16 @@ impl View {
     fn cleanup_pending(&self) -> bool {
         self.data["pausePending"] == true
     }
+    fn late(&self) -> bool {
+        self.on()
+            && self.data["reservationReason"] == controller::TOO_LATE
+            && self.data["lastResult"] != "INDETERMINATE"
+            && !self.data["schedule"].is_object()
+    }
+    fn late_hint(&self) -> String {
+        let (time, _) = date(val(&self.data, "reservationReasonExpiresAtUtc"));
+        format!("{} {time} · {}", self.t("expires"), self.t("manualCheck"))
+    }
     fn previous_problem(&self) -> bool {
         !self.provisional()
             && !self.elapsed()
@@ -194,6 +204,7 @@ impl View {
                 ("DISARMED", controller::REMOVED) => "removed",
                 ("DISARMED", "PAUSED") => "off",
                 ("NO_ACTION", "CUTOFF") => "cutoff",
+                ("NO_ACTION", reason) if !matches!(reason, "" | "NOTHING_TO_RESET") => "notUsed",
                 ("MISSED", _) => "pending",
                 ("", _) => return "—".into(),
                 _ => result,
@@ -213,7 +224,12 @@ impl View {
         } else if self.warning() {
             Some(self.effective())
         } else if !self.elapsed()
-            && matches!(val(&self.data, "lastResult"), "FAILED" | "INDETERMINATE")
+            && (matches!(val(&self.data, "lastResult"), "FAILED" | "INDETERMINATE")
+                || (self.data["lastResult"] == "NO_ACTION"
+                    && !matches!(
+                        val(&self.data, "lastFailureCode"),
+                        "" | "NOTHING_TO_RESET" | "CUTOFF"
+                    )))
         {
             self.data["lastFailureCode"]
                 .as_str()
@@ -234,7 +250,8 @@ impl View {
         } else if self.cleanup_pending() && matches!(self.msg, "" | "ok" | "PAUSE_PENDING") {
             "PAUSE_PENDING"
         } else if !self.msg.is_empty()
-            && !(self.msg == "ok" && (self.elapsed() || self.data["blocked"].is_string()))
+            && !(self.msg == "ok"
+                && (self.late() || self.elapsed() || self.data["blocked"].is_string()))
         {
             self.msg
         } else if let Some(s) = self.data["blocked"].as_str() {
@@ -261,6 +278,8 @@ impl View {
             "elapsed"
         } else if self.scheduled() {
             "ready"
+        } else if self.late() {
+            controller::TOO_LATE
         } else if self.data["lastResult"] == "MISSED" {
             "MISSED"
         } else {
@@ -298,7 +317,7 @@ impl View {
             "ready" => format!("{} · {}", self.t("on"), self.t("ready")),
             "off" => self.t("resumeHint").into(),
             "PAUSE_PENDING" => self.t("pausedTitle").into(),
-            "waiting" | "pending" => self.t("on").into(),
+            "waiting" | "pending" | controller::TOO_LATE => self.t("on").into(),
             "TIME" if self.elapsed() || self.scheduled() => self.t(self.summary_key()).into(),
             "elapsed" | "MISSED" => self.t("on").into(),
             _ if self.warning() && !self.scheduled() => self.t("attention").into(),
@@ -333,6 +352,8 @@ impl View {
             (self.t("cleanupTitle"), self.t("cleanupHint").into())
         } else if key == "pausing" {
             (self.t(key), String::new())
+        } else if key == controller::TOO_LATE {
+            (self.t(key), self.late_hint())
         } else if key == "TIME" && self.elapsed() {
             (self.t("clockCheck"), self.last_success())
         } else if self.warning() {
@@ -359,7 +380,13 @@ impl View {
             (self.t("pending"), self.t("auto").into())
         } else if self.previous_problem() {
             (
-                self.t(if self.on() { "waiting" } else { "pausedTitle" }),
+                self.t(if !self.on() {
+                    "pausedTitle"
+                } else if self.data["lastResult"] == "INDETERMINATE" {
+                    "checkHistory"
+                } else {
+                    "waiting"
+                }),
                 self.previous_hint(),
             )
         } else if self.on() {
@@ -438,6 +465,7 @@ impl View {
                 self.effective(),
                 "ok" | "ready"
                     | "waiting"
+                    | controller::TOO_LATE
                     | "off"
                     | "PAUSE_PENDING"
                     | "setup"
@@ -500,6 +528,8 @@ impl View {
                 tip.push_str(&format!(" · {}", self.schedule_label()));
             }
             tip.push_str(&format!(" · {day} {time}"));
+        } else if key == controller::TOO_LATE {
+            tip.push_str(&format!(" · {}", self.late_hint()));
         } else if self.previous_problem() && !self.busy {
             tip.push_str(&format!(" · {}", self.previous_hint()));
         }
@@ -1310,11 +1340,17 @@ fn read_view() -> Value {
 unsafe fn cutoff_timer(h: HWND) {
     KillTimer(h, CUTOFF_TIMER);
     let s = view();
-    if !s.preview
-        && !s.setup
-        && s.scheduled()
-        && let Ok(at) = epoch(val(&s.data["schedule"], "cutoffAtUtc"))
-    {
+    if s.preview || s.setup {
+        return;
+    }
+    let when = if s.scheduled() {
+        val(&s.data["schedule"], "cutoffAtUtc")
+    } else if s.late() {
+        val(&s.data, "reservationReasonExpiresAtUtc")
+    } else {
+        return;
+    };
+    if let Ok(at) = epoch(when) {
         let ms = ((at - now()) * 1000).clamp(100, i32::MAX as i64);
         SetTimer(h, CUTOFF_TIMER, ms as u32, None);
     }

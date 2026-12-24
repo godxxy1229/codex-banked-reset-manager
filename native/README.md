@@ -1,4 +1,4 @@
-# Windows native manager · v3.0.0-beta.7
+# Windows native manager · v3.0.0-beta.8
 
 The same x64 executable is the installer, manager, tray and scheduled guard.
 The window is optional. There is no UI startup task, permanent Codex process,
@@ -43,6 +43,36 @@ is off, a running guard can still finish an in-flight request. When
 `pausePending` is true, the next scheduled sync retries offline cleanup.
 An unverifiable task stays bound for inspection.
 
+## Timing and recovery
+
+When an available reset was seen too late to schedule, the compact view and
+tray explain the timing issue without a new notification. JSON preserves
+`reservationStatus` and adds `reservationReason` (`INSUFFICIENT_LEAD_TIME` or
+null). Windows also reports `reservationReasonExpiresAtUtc`. The display uses
+the last observed inventory. Check the usage history first if the result is
+unconfirmed. A new reservation needs 18 min 45 s on Windows or 15 min 45 s
+on Linux before expiry.
+
+- A Windows task can start every minute from 8 min 45 s to 45 s before expiry,
+  up to nine starts. Windows ignores overlapping starts. Reopening a task
+  after an interruption only works while its manifest is still armed and
+  all live checks pass. Setup recognizes the old single trigger for migration
+  and rollback. The new guard requires the repeating trigger. To return to
+  beta.7, pause and finish cleaning up the current reservation first.
+- The first request is allowed at five minutes before expiry. All sends stop
+  15 seconds before expiry. Temporary clock and read failures back off for
+  2, 5, 10, 20 and up to 30 seconds, with shorter delays near the cutoff.
+  Clock diagnostics contain bounded reason codes without raw command output.
+- The guard saves an unconfirmed state before sending. A new process cannot
+  retry a recorded send. Only the same run may reuse its request key after
+  a lost response, with at most two replays. If all replies explicitly say
+  there is nothing to reset, a later read failure does not imply a lost send.
+  Details retains the reason when further checks stopped early.
+- Linux waits for a busy dispatch lock and checks the reservation again
+  after acquiring it. A transient failure before the first request retries
+  with delays of 1, 2, 4, 8 and up to 15 seconds. The cutoff and a monotonic
+  540-second limit bound the wait. The user timer still fires only once.
+
 ## Build and test
 
 From the repository root on x64 Windows with a recent stable MSVC Rust toolchain,
@@ -60,9 +90,11 @@ The transport tests run `tests/fake_app_server.py` using `py -3.13` or the
 Python executable specified in `CODEX_RESET_TEST_PYTHON`. The installed app
 does not require Python. The optional COM tests `scheduler_rollback`,
 `retire_before_selecting_successor`, `windows_task_stays_verifiable_after_disabling`
-and `interrupted_updates`
+`interrupted_updates` and `windows_plans_every_start_before_the_cutoff`
 run with `cargo test --locked <test_name> -- --ignored`. Each creates and
 removes an isolated Task Scheduler folder and uses a temporary directory.
+On a signed-in desktop, `cargo test --locked tasks::repeat_probe::retry_after_exit -- --ignored --exact --nocapture`
+also waits for two actual starts of a harmless test binary, about 70 seconds.
 Preview uses sample data in the system language. Pause and Start switch
 between sample states in memory. No account or scheduled task is accessed.
 The Windows SDK resource compiler (`rc.exe`) must be on PATH or under the
@@ -81,7 +113,7 @@ unsigned placeholders. On an x64 development PC, run
 `pwsh -File tests/ci_windows_arm.ps1 -HostArchitecture X64` for a baseline.
 This cannot establish Arm compatibility or validate a signed CLI by itself.
 On non-PR runs a separate Windows ARM64 job verifies the checksum of an x64
-test binary from the same workflow run and runs the four isolated COM tests.
+test binary from the same workflow run and runs the five isolated COM tests.
 That test binary is excluded from release packages.
 
 The Python implementation remains available for systemd Linux and legacy
@@ -149,7 +181,7 @@ Do not share local state files or backups.
 - Installation snapshots the affected tasks, policy, shortcut and active job in
   `%LOCALAPPDATA%\CodexResetCredit\backups`. On failure it attempts rollback.
   If setup was interrupted and `state\migration.json` remains, exit the tray
-  app and open the beta 7 EXE. Choose **Check recovery** to inspect the backup
+  app and open the new EXE. Choose **Check recovery** to inspect the backup
   without changing settings or tasks. For a reservation, this also checks the
   CLI, account, available resets and clock. Review the scheduled time in the
   confirmation and choose **Restore** only if it matches. Check status again.
@@ -184,7 +216,7 @@ Do not share local state files or backups.
 상태는 **상세 정보**에서 확인하세요.
 
 기존 트레이 앱의 **관리창 종료**를 선택한 뒤 새 EXE를 실행하세요. 설치 중 중단되어
-`state\migration.json`이 남았다면 베타 6 설치창의 **복구 점검**을 누르세요.
+`state\migration.json`이 남았다면 새 설치창의 **복구 점검**을 누르세요.
 설정과 예약을 변경하지 않고 백업을 검사합니다. 예약이 있으면 계정, 사용 가능한 항목,
 CLI와 시간도 확인합니다. **복구**를 누른 뒤 확인창에서 기존 사용 예정 시각을 확인하고
 일치할 때만 진행하세요. 완료 후 예약을 다시 확인하세요. 명령줄에서 `recover --check`는

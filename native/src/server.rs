@@ -114,6 +114,55 @@ pub enum Outcome {
     Empty,
     Denied,
 }
+// Only retry upstream/internal errors and overload during read-only calls.
+// An authentication rejection can itself arrive as an internal error.
+fn read_error(e: &Value) -> &'static str {
+    let (Some(code), Some(message)) = (e["code"].as_i64(), e["message"].as_str()) else {
+        return "PROTOCOL";
+    };
+    let message = message.to_ascii_lowercase();
+    if matches!(code, 401 | 403)
+        || [
+            "401",
+            "403",
+            "unauthoriz",
+            "unauthoris",
+            "forbidden",
+            "authenticat",
+            "log in",
+            "login",
+            "logged in",
+            "sign in",
+            "token",
+        ]
+        .iter()
+        .any(|s| message.contains(s))
+    {
+        "LOGIN"
+    } else if matches!(code, -32603 | -32001) {
+        "RPC"
+    } else {
+        "RPC_REJECTED"
+    }
+}
+
+#[test]
+fn retry_only_transient_read_errors() {
+    for (code, message, expected) in [
+        (-32603, "upstream error", "RPC"),
+        (-32001, "busy", "RPC"),
+        (-32603, "HTTP 401 Unauthorized", "LOGIN"),
+        (-32603, "refresh token expired", "LOGIN"),
+        (403, "access denied", "LOGIN"),
+        (-32601, "unknown method", "RPC_REJECTED"),
+    ] {
+        assert_eq!(
+            read_error(&json!({"code":code, "message":message})),
+            expected
+        );
+    }
+    assert_eq!(read_error(&json!({"code":-32603})), "PROTOCOL");
+}
 impl Server {
     pub fn checked_pin(&self) -> R<&Value> {
         self.verified.as_ref().ok_or("CLI")?.checked_pin()
@@ -206,6 +255,10 @@ impl Server {
             }
             check(r["id"] == self.id && r.get("method").is_none(), "PROTOCOL")?;
             if let Some(e) = r.get("error") {
+                if matches!(method, "account/read" | "account/rateLimits/read") {
+                    check(r.get("result").is_none(), "PROTOCOL")?;
+                    return Err(read_error(e));
+                }
                 if e["code"] == -32603
                     && e["message"] == "rate limit reset consume timed out"
                     && r.get("result").is_none()

@@ -9,12 +9,19 @@ use serde_json::json;
 type Hook = Box<dyn FnOnce(&mut Fake)>;
 struct Fake {
     ms: i64,
+    /// Monotonic time. It also advances while the clock is frozen.
+    spent: u64,
+    frozen: bool,
+    /// One step fails with this code until the local time in milliseconds.
+    outage: Option<(&'static str, &'static str, i64)>,
     rows: Value,
     calls: Vec<String>,
     faults: Vec<(&'static str, &'static str)>,
     hooks: Vec<(&'static str, Hook)>,
     outcomes: Vec<R<Outcome>>,
     keys: Vec<Uuid>,
+    /// Local time of every request.
+    times: Vec<i64>,
 }
 fn rows(id: &str, t: i64) -> Value {
     json!({"availableCount":1,"credits":[{"id":id,"expiresAt":t,"grantedAt":1,"status":"available","resetType":"codexRateLimits"}]})
@@ -24,17 +31,31 @@ impl Fake {
     fn new(f: &Fixture, outcomes: Vec<R<Outcome>>) -> Self {
         Self {
             ms: (f.job.t - 525) * 1000,
+            spent: 0,
+            frozen: false,
+            outage: None,
             rows: rows("fake", f.job.t),
             calls: vec![],
             faults: vec![],
             hooks: vec![],
             outcomes,
             keys: vec![],
+            times: vec![],
         }
     }
     fn fail(mut self, step: &'static str, code: &'static str, times: usize) -> Self {
         self.faults.extend(vec![(step, code); times]);
         self
+    }
+    fn until(mut self, step: &'static str, code: &'static str, end: i64) -> Self {
+        self.outage = Some((step, code, end * 1000));
+        self
+    }
+    fn pass(&mut self, ms: i64) {
+        self.spent += ms as u64;
+        if !self.frozen {
+            self.ms += ms;
+        }
     }
     fn on(mut self, step: &'static str, hook: impl FnOnce(&mut Fake) + 'static) -> Self {
         self.hooks.push((step, Box::new(hook)));
@@ -44,6 +65,9 @@ impl Fake {
         self.calls.push(name.into());
         if let Some(i) = self.hooks.iter().position(|h| h.0 == name) {
             self.hooks.remove(i).1(self);
+        }
+        if let Some((_, code, _)) = self.outage.filter(|o| o.0 == name && self.ms < o.2) {
+            return Err(code);
         }
         match self.faults.iter().position(|f| f.0 == name) {
             Some(i) => Err(self.faults.remove(i).1),
@@ -79,7 +103,7 @@ impl Io for Fake {
     fn wait(&mut self, until: i64, cancel: &dyn Fn() -> bool) -> R<()> {
         self.step("wait")?;
         check(!cancel(), "CANCELLED")?;
-        self.ms = self.ms.max(until * 1000);
+        self.pass((until * 1000 - self.ms).max(0));
         Ok(())
     }
     fn open(&mut self, _: &Value) -> R<()> {
@@ -95,6 +119,7 @@ impl Io for Fake {
         let saved = read(&Job::from(&stored().unwrap()).unwrap().unwrap().path).unwrap();
         assert_eq!(saved["execution"]["phase"], "postDispatch");
         self.keys.push(key);
+        self.times.push(self.local());
         self.step("consume")?;
         self.outcomes.remove(0)
     }
@@ -108,9 +133,12 @@ impl Io for Fake {
     fn local(&self) -> i64 {
         self.ms / 1000
     }
+    fn elapsed(&self) -> Duration {
+        Duration::from_millis(self.spent)
+    }
     fn sleep(&mut self, time: Duration) {
         let _ = self.step("sleep");
-        self.ms += time.as_millis() as i64;
+        self.pass(time.as_millis() as i64);
     }
 }
 fn job() -> Job {
@@ -137,6 +165,34 @@ fn restart_never_sends(f: &Fixture) {
     assert_eq!(conclude(&mut io, &mut job()), Err("NOT_ARMED"));
     assert!(io.calls.is_empty());
     assert_eq!(read(&f.job.path).unwrap(), before);
+}
+
+#[test]
+fn a_later_trigger_resumes_only_before_the_durable_dispatch_record() {
+    for recorded_send in [false, true] {
+        let f = Fixture::new(3600);
+        // Simulate process loss by dropping both locks without running settle.
+        // The two faults bracket the durable write and occur before any send.
+        {
+            let mut first = f.wait(Duration::ZERO).unwrap();
+            let step = if recorded_send { "policy" } else { "list" };
+            let mut io = Fake::new(&f, vec![]).fail(step, "READ", 1);
+            let error = attempt(&mut io, &mut first.job, true, &mut Progress::new()).unwrap_err();
+            assert_eq!(error.code, "READ");
+            assert_eq!(io.count("consume"), 0);
+        }
+        if recorded_send {
+            recorded(&f, "INDETERMINATE", Some("UNCONFIRMED"), "postDispatch");
+        } else {
+            let mut resumed = f.wait(Duration::ZERO).unwrap();
+            let mut io = Fake::new(&f, vec![Ok(Outcome::Success)]);
+            io.pass(480_000); // Last scheduled start, 45 seconds before expiry.
+            conclude(&mut io, &mut resumed.job).unwrap();
+            assert_eq!(io.count("consume"), 1);
+            recorded(&f, "SUCCEEDED", None, "postDispatch");
+        }
+        restart_never_sends(&f);
+    }
 }
 
 #[test]
@@ -297,13 +353,62 @@ fn other_failures_are_never_retried() {
 }
 
 #[test]
-fn retries_end_at_their_limit_and_at_the_cutoff() {
+fn an_outage_of_three_minutes_still_sends_exactly_once() {
+    // Time fails from the start of the task. The CLI is only opened in the window.
+    for (step, code, start) in [
+        ("sample", "TIME", 525),
+        ("wait", "TIME", 525),
+        ("open", "LOST", 300),
+        ("list", "RPC", 300),
+    ] {
+        let f = Fixture::new(3600);
+        let end = f.job.t - start + 180;
+        let mut io = Fake::new(&f, vec![Ok(Outcome::Success)]).until(step, code, end);
+        assert_eq!(conclude(&mut io, &mut job()), Ok(()), "{step}");
+        assert_eq!((io.times.len(), io.count("INDETERMINATE")), (1, 1));
+        let first = end.max(f.job.t - 300);
+        assert!((first..=first + 30).contains(&io.times[0]), "{step}");
+        recorded(&f, "SUCCEEDED", None, "postDispatch");
+        restart_never_sends(&f);
+    }
+}
+
+#[test]
+fn a_recovery_is_used_until_the_cutoff_and_never_after_it() {
+    for left in [285, 120, 60, 31, 30, 20, 10, 5] {
+        let f = Fixture::new(3600);
+        let cutoff = f.job.t - 15;
+        let mut io =
+            Fake::new(&f, vec![Ok(Outcome::Success)]).until("sample", "TIME", cutoff - left);
+        assert_eq!(conclude(&mut io, &mut job()), Ok(()), "{left}");
+        assert_eq!(io.times.len(), 1);
+        assert!((cutoff - left..cutoff).contains(&io.times[0]), "{left}");
+    }
+    for (step, code) in [("sample", "TIME"), ("open", "COMMAND"), ("list", "LOST")] {
+        for after in [0, 60] {
+            let f = Fixture::new(3600);
+            let cutoff = f.job.t - 15;
+            let mut io = Fake::new(&f, vec![]).until(step, code, cutoff + after);
+            assert_eq!(conclude(&mut io, &mut job()), Err(code));
+            assert_eq!((io.count("consume"), io.count("INDETERMINATE")), (0, 0));
+            assert_eq!(io.local(), cutoff);
+            recorded(&f, "FAILED", Some(code), "preDispatch");
+            restart_never_sends(&f);
+        }
+    }
+}
+
+#[test]
+fn retries_end_with_a_frozen_clock_and_at_the_cutoff() {
     let f = Fixture::new(3600);
-    let mut io = Fake::new(&f, vec![]).fail("sample", "TIME", 99);
+    let mut io = Fake::new(&f, vec![]).until("sample", "TIME", i64::MAX / 1000);
+    io.frozen = true;
     assert_eq!(conclude(&mut io, &mut job()), Err("TIME"));
-    assert_eq!(io.count("sample"), RETRY_DELAYS.len() + 1);
-    let waited = RETRY_DELAYS.iter().sum::<u64>() as i64;
-    assert_eq!(io.local(), f.job.t - 525 + waited);
+    assert_eq!(io.local(), f.job.t - 525);
+    assert!(io.elapsed() <= WAIT_LIMIT);
+    assert!(io.elapsed() > WAIT_LIMIT - Duration::from_secs(2));
+    assert!((15..=40).contains(&io.count("sample")));
+    assert_eq!(io.count("consume"), 0);
     recorded(&f, "FAILED", Some("TIME"), "preDispatch");
 
     let f = Fixture::new(3600);
@@ -341,6 +446,10 @@ fn a_change_during_the_retry_delay_stops_the_send() {
         let mut j = job();
         assert!(conclude(&mut io, &mut j).is_err());
         assert_eq!((io.count("consume"), io.count("open")), (0, 1));
+        if code == "PAUSED" && f.job.cancelled() || code == "MIGRATION" {
+            // Seen at the next poll, without waiting out the delay.
+            assert_eq!(io.count("sleep"), 1);
+        }
         recorded(&f, state, Some(code), "preDispatch");
     }
     // A credit that changed or disappeared meanwhile is not sent either.
@@ -367,27 +476,187 @@ fn after_a_send_only_the_existing_replay_rules_apply() {
         assert_eq!(io.keys[0], io.keys[1]);
         recorded(&f, "SUCCEEDED", None, "postDispatch");
     }
-    // The failures that are transient before a send are final after it.
-    for (step, code) in [
-        ("wait", "TIME"),
-        ("open", "LOST"),
-        ("sample", "TIME"),
-        ("list", "RPC"),
-        ("INDETERMINATE", "WRITE"),
-    ] {
-        let f = Fixture::new(3600);
-        let mut io =
-            Fake::new(&f, vec![Err("LOST")]).on("consume", move |io| io.faults.push((step, code)));
-        assert_eq!(conclude(&mut io, &mut job()), Err(code));
-        assert_eq!((io.count("consume"), io.count("sleep")), (1, 0));
-        recorded(&f, "INDETERMINATE", Some(code), "postDispatch");
-        restart_never_sends(&f);
-    }
     // A pause after a send cannot claim that nothing was sent.
     let f = Fixture::new(3600);
     let mut io = Fake::new(&f, vec![Err("LOST")]).on("consume", |_| job().cancel().unwrap());
     assert_eq!(conclude(&mut io, &mut job()), Err("CANCELLED"));
     recorded(&f, "INDETERMINATE", Some("CANCELLED"), "postDispatch");
+}
+
+#[test]
+fn a_transient_failure_after_a_send_keeps_the_key_and_the_schedule() {
+    for (first, earliest) in [(Err("LOST"), 2), (Ok(Outcome::Empty), 15)] {
+        for (step, code) in [
+            ("current", "TIME"),
+            ("wait", "TIME"),
+            ("sample", "TIME"),
+            ("open", "LOST"),
+            ("open", "COMMAND"),
+            ("list", "LOST"),
+            ("list", "RPC"),
+        ] {
+            let f = Fixture::new(3600);
+            let answer = match &first {
+                Err(code) => Err(*code),
+                Ok(_) => Ok(Outcome::Empty),
+            };
+            let mut io = Fake::new(&f, vec![answer, Ok(Outcome::Success)])
+                .on("consume", move |io| io.faults.push((step, code)));
+            assert_eq!(conclude(&mut io, &mut job()), Ok(()), "{step} {code}");
+            assert_eq!(f.logged(), [r#""RETRY""#, r#""SUCCEEDED""#]);
+            assert_eq!(io.keys.len(), 2);
+            assert_eq!(io.keys[0], io.keys[1]);
+            // The retry never brings the second request forward.
+            assert!(io.times[1] - io.times[0] >= earliest, "{step} {code}");
+            recorded(&f, "SUCCEEDED", None, "postDispatch");
+        }
+    }
+    // The clock is read again between the record and the request.
+    let f = Fixture::new(3600);
+    let mut io =
+        Fake::new(&f, vec![Err("LOST"), Ok(Outcome::Success)]).on("consume", |io: &mut Fake| {
+            let fail = |io: &mut Fake| io.faults.push(("current", "TIME"));
+            io.hooks.push(("policy", Box::new(fail)));
+        });
+    assert_eq!(conclude(&mut io, &mut job()), Ok(()));
+    assert_eq!((io.keys.len(), io.count("INDETERMINATE")), (2, 3));
+    assert_eq!(io.keys[0], io.keys[1]);
+}
+
+#[test]
+fn retries_never_add_a_request() {
+    // Three lost responses are the limit, with or without failures in between.
+    let f = Fixture::new(3600);
+    let mut io = Fake::new(&f, vec![Err("LOST"), Err("LOST"), Err("LOST")]);
+    for _ in 0..3 {
+        io = io.on("consume", |io| {
+            io.faults.extend([("sample", "TIME"), ("list", "RPC")]);
+        });
+    }
+    assert_eq!(conclude(&mut io, &mut job()), Err("LOST"));
+    assert_eq!(io.keys.len(), 3);
+    assert!(io.keys.iter().all(|key| *key == io.keys[0]));
+    recorded(&f, "INDETERMINATE", Some("LOST"), "postDispatch");
+    restart_never_sends(&f);
+    // At most one request per slot while the answer stays nothingToReset.
+    for failing in [false, true] {
+        let f = Fixture::new(3600);
+        let mut io = Fake::new(&f, (0..19).map(|_| Ok(Outcome::Empty)).collect());
+        for _ in 0..if failing { 19 } else { 0 } {
+            io = io.on("consume", |io| io.faults.push(("open", "LOST")));
+        }
+        assert_eq!(conclude(&mut io, &mut job()), Ok(()));
+        let slots: Vec<_> = io.times.iter().map(|t| (t - f.job.t + 300) / 15).collect();
+        assert!(slots.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(io.keys.iter().all(|key| *key == io.keys[0]));
+        assert!(io.times.iter().all(|t| window(f.job.t, *t)));
+        assert!(failing || slots.len() == 19);
+        recorded(&f, "NO_ACTION", Some("NOTHING_TO_RESET"), "postDispatch");
+        restart_never_sends(&f);
+    }
+}
+
+#[test]
+fn the_final_record_separates_no_use_from_a_lost_response() {
+    let lost = || Err("LOST");
+    let empty = || Ok(Outcome::Empty);
+    type Case = (Vec<R<Outcome>>, R<()>, &'static str, &'static str);
+    // Reading fails from the last answer until after the cutoff.
+    let cases: [Case; 4] = [
+        (vec![empty()], Ok(()), "NO_ACTION", "NOTHING_TO_RESET"),
+        (
+            vec![empty(), empty()],
+            Ok(()),
+            "NO_ACTION",
+            "NOTHING_TO_RESET",
+        ),
+        (vec![lost()], Err("LOST"), "INDETERMINATE", "LOST"),
+        (vec![empty(), lost()], Err("LOST"), "INDETERMINATE", "LOST"),
+    ];
+    for (answers, result, state, code) in cases {
+        for (step, fault) in [("sample", "TIME"), ("open", "LOST"), ("list", "RPC")] {
+            let f = Fixture::new(3600);
+            let count = answers.len();
+            let copy = answers.iter().map(|answer| match answer {
+                Err(code) => Err(*code),
+                Ok(_) => Ok(Outcome::Empty),
+            });
+            let end = f.job.t;
+            let mut io = Fake::new(&f, copy.collect());
+            for n in 1..=count {
+                io = io.on("consume", move |io| {
+                    if n == count {
+                        io.outage = Some((step, fault, end * 1000));
+                    }
+                });
+            }
+            assert_eq!(conclude(&mut io, &mut job()), result, "{step}");
+            assert_eq!(io.keys.len(), count);
+            assert!(io.local() <= f.job.t - 15);
+            recorded(&f, state, Some(code), "postDispatch");
+            restart_never_sends(&f);
+        }
+    }
+    // After a lost response nothingToReset may be the effect of that request.
+    for answers in [vec![lost(), empty()], vec![empty(), lost(), empty()]] {
+        let f = Fixture::new(3600);
+        let mut io = Fake::new(&f, answers);
+        assert_eq!(conclude(&mut io, &mut job()), Err("UNCONFIRMED"));
+        recorded(&f, "INDETERMINATE", Some("UNCONFIRMED"), "postDispatch");
+        restart_never_sends(&f);
+    }
+}
+
+#[test]
+fn a_permanent_failure_after_a_send_ends_the_run_with_its_reason() {
+    for (answer, state) in [("LOST", "INDETERMINATE"), ("", "NO_ACTION")] {
+        for (step, code) in [
+            ("allowed", "JOB"),
+            ("sample", "PATH"),
+            ("open", "CLI_CHANGED"),
+            ("open", "RPC"),
+            ("list", "ACCOUNT"),
+            ("list", "LOGIN"),
+            ("list", "PROTOCOL"),
+            ("INDETERMINATE", "WRITE"),
+            ("policy", "READ"),
+        ] {
+            let f = Fixture::new(3600);
+            let first = if answer.is_empty() {
+                Ok(Outcome::Empty)
+            } else {
+                Err(answer)
+            };
+            let mut io =
+                Fake::new(&f, vec![first]).on("consume", move |io| io.faults.push((step, code)));
+            assert_eq!(conclude(&mut io, &mut job()), Err(code));
+            assert_eq!((io.count("consume"), io.count("sleep")), (1, 0));
+            recorded(&f, state, Some(code), "postDispatch");
+            restart_never_sends(&f);
+        }
+        // A pause during a retry delay ends it at the next poll.
+        let f = Fixture::new(3600);
+        let first = if answer.is_empty() {
+            Ok(Outcome::Empty)
+        } else {
+            Err(answer)
+        };
+        let mut io = Fake::new(&f, vec![first])
+            .on("consume", |io| io.faults.push(("list", "LOST")))
+            .on("sleep", |_| job().cancel().unwrap());
+        assert_eq!(conclude(&mut io, &mut job()), Err("CANCELLED"));
+        assert_eq!((io.count("consume"), io.count("sleep")), (1, 1));
+        recorded(&f, state, Some("CANCELLED"), "postDispatch");
+    }
+    // An unclear answer to a later request outweighs the earlier nothingToReset.
+    for code in ["RPC", "PROTOCOL", "OUTCOME", "CLI_CHANGED"] {
+        let f = Fixture::new(3600);
+        let mut io = Fake::new(&f, vec![Ok(Outcome::Empty), Err(code)]);
+        assert_eq!(conclude(&mut io, &mut job()), Err(code));
+        assert_eq!(io.keys.len(), 2);
+        recorded(&f, "INDETERMINATE", Some(code), "postDispatch");
+        restart_never_sends(&f);
+    }
 }
 
 #[test]

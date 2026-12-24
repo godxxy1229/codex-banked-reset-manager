@@ -52,7 +52,8 @@ jobs:
           tests/ci_rust_tests.ps1 -Mode Suite -MinimumPassed 20 -RequireIgnored
           ui::tests::windows_preview, install::scheduler_rollback,
           controller::retire_before_selecting_successor, install::recovery::tests::interrupted_updates,
-          controller::pause_tests::windows_task_stays_verifiable_after_disabling
+          controller::pause_tests::windows_task_stays_verifiable_after_disabling,
+          tasks::tests::windows_plans_every_start_before_the_cutoff
 
   com:
     name: Isolated COM test ${{ matrix.test }}
@@ -67,6 +68,7 @@ jobs:
           - controller::retire_before_selecting_successor
           - controller::pause_tests::windows_task_stays_verifiable_after_disabling
           - install::recovery::tests::interrupted_updates
+          - tasks::tests::windows_plans_every_start_before_the_cutoff
     steps:
       - uses: actions/checkout@v5
         with: { persist-credentials: false }
@@ -94,9 +96,9 @@ jobs:
           - { label: Windows x64, os: windows-latest, arch: x64, python: "3.13",
               required: test_transport test_installer_admission test_manager_subprocess }
           - { label: Ubuntu x64, os: ubuntu-24.04, arch: x64, python: "3.12",
-              required: test_transport test_linux_guard test_linux_installer test_linux_manager test_linux_logs test_linux_python_recovery }
+              required: test_transport test_linux_guard test_linux_installer test_linux_manager test_linux_logs test_linux_python_recovery test_linux_dispatch_retry test_linux_status_reason }
           - { label: Ubuntu ARM64, os: ubuntu-24.04-arm, arch: arm64, python: "3.12",
-              required: test_transport test_linux_guard test_linux_installer test_linux_manager test_linux_logs test_linux_python_recovery test_linux_arm64 }
+              required: test_transport test_linux_guard test_linux_installer test_linux_manager test_linux_logs test_linux_python_recovery test_linux_dispatch_retry test_linux_status_reason test_linux_arm64 }
     steps:
       - uses: actions/checkout@v5
         with: { persist-credentials: false }

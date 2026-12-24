@@ -114,11 +114,11 @@ impl Plan {
                     )?;
                     Some(script)
                 };
-                task.verify(
-                    &bin,
-                    current.map(|j| (j.path.as_path(), j.t)),
-                    script.as_deref(),
-                )
+                let job = current.map(|j| (j.path.as_path(), j.t));
+                match (job, script.as_deref()) {
+                    (Some(args), None) => task.verify_installed(&bin, args),
+                    _ => task.verify(&bin, job, script.as_deref()),
+                }
                 .map_err(|_| "BACKUP")?;
             }
         }
@@ -421,9 +421,18 @@ mod tests {
                         .unwrap()
                 };
                 tasks.register(SYNC, &xml(&bin, None).unwrap()).unwrap();
-                set_job(&bin);
                 tasks.shortcut(&bin, &shortcut().unwrap()).unwrap();
                 for stage in 0..=3 {
+                    // Exercise rollback on either side of replacing a beta.7 task.
+                    let old_trigger = matches!(stage, 1 | 2);
+                    if old_trigger {
+                        let old = crate::tasks::beta7_xml(&bin, (&j.path, j.t)).unwrap();
+                        tasks.register(&j.name, &old).unwrap();
+                        assert_eq!(j.verify(tasks, &bin), Err("TASK_TIME"));
+                    } else {
+                        set_job(&bin);
+                    }
+                    verify_existing(tasks, &p, Some(&j)).unwrap();
                     let snap = backup(tasks, Some(&j)).unwrap();
                     tasks.disable(&j.name).unwrap();
                     let mut switched = Job::from(&p).unwrap().unwrap();
@@ -477,6 +486,15 @@ mod tests {
                     assert_eq!(previous().unwrap(), p);
                     assert_eq!(read(&j.path).unwrap(), j.data);
                     assert!(j.armed());
+                    if old_trigger {
+                        tasks
+                            .get(&j.name)
+                            .unwrap()
+                            .verify_beta7(&bin, (&j.path, j.t))
+                            .unwrap();
+                    } else {
+                        j.verify(tasks, &bin).unwrap();
+                    }
                     assert!(tasks.get(&j.name).unwrap().enabled);
                     assert_eq!(
                         tasks

@@ -4,13 +4,15 @@ Automatically use your [Codex banked reset](https://help.openai.com/en/articles/
 
 If you have several under **Usage limit resets**, the manager schedules the one that expires first. It never buys a reset.
 
-[Windows x64 · v3.0.0-beta.7][release] · [Korean](README.ko.md)
+[Windows x64 · v3.0.0-beta.8][release] · [Korean](README.ko.md)
 
-**Beta 7** distinguishes a temporary sync issue from a reservation on hold. Windows finishes pending cleanup after a pause. Linux setup can recover when a reservation’s Python interpreter is missing.
+**Beta 8** gives Windows another chance to start an interrupted reservation before the cutoff. The manager distinguishes a reset found too late from a request with an uncertain result. On Linux, a reservation can wait for a sync to finish and then repeat its checks.
 
 ![Windows manager showing a sample reset scheduled for 09:55, five minutes before expiry](docs/images/manager-native.png)
 
 ## Windows 10/11 (x64)
+
+On Windows 11 ARM64, the same x64 app runs under emulation.
 
 1. Install Codex CLI 0.144.1+ globally with npm in the default location, then sign in.
 2. Download [`CodexResetManager-x64.exe`][exe]. This beta is unsigned, so check its SHA-256 against [`SHA256SUMS.txt`][checksums] before running it.
@@ -24,6 +26,16 @@ If you have several under **Usage limit resets**, the manager schedules the one 
 
 <details>
 <summary>Windows · Reservation status, pause and logs</summary>
+
+**Too late to schedule** means you should check whether manual use is still available in Codex. A new reservation needs 18 minutes 45 seconds before expiry on Windows or 15 minutes 45 seconds on Linux. This message adds no notification.
+
+![Time remaining and a suggestion to check manual use in Codex](docs/images/manager-native-short-lead.png)
+
+**Check your reset history** means a request may already have succeeded. Check Codex before taking further action. A restarted task cannot resend a request once dispatch may have begun.
+
+![Unconfirmed result with a reminder to check reset history](docs/images/manager-native-uncertain.png)
+
+Windows can start the task once a minute from 8 minutes 45 seconds to 45 seconds before expiry, up to nine starts. It skips overlapping starts. Requests can begin five minutes before expiry and stop 15 seconds before expiry. A late sign-in or a prolonged outage can still prevent use.
 
 **On hold** means the reservation cannot run even though its time is still visible. Check the indicated sign-in or CLI issue and press **Refresh schedule**. **Reservation kept** means a transient sync issue left the reservation in place.
 
@@ -51,7 +63,7 @@ Open **Details** to see the last successful sync, the last result and any error 
 
 ## Updating Windows
 
-Select **Exit UI** in the tray, open the new EXE and choose **Update**. Leave automatic use on to keep a compatible reservation. Check the scheduled time afterward.
+Select **Exit UI** in the tray, open the new EXE and choose **Update**. Leave automatic use on to keep a compatible reservation. Check the scheduled time afterward. To downgrade to beta 7, first pause in beta 8 and wait for reservation cleanup to finish.
 
 <details>
 <summary>Interrupted updates and troubleshooting</summary>
@@ -77,9 +89,9 @@ For Codex CLI errors, follow the instruction shown for the missing package, inst
 
 Use a logged-in systemd session with a synchronized clock, CPython 3.11+ outside a virtual environment, and a signed-in global npm installation of Codex CLI 0.144.1+. WSL and user lingering aren't supported.
 
-**Beta 7 validation** · Debian 12 on QEMU passed 156 checks per architecture on x64 and ARM64. Tests used Python 3.11.2, systemd 252, temporary timers and stub services for scheduling, pause, restart and Python recovery. Physical ARM64 devices and live resets remain untested.
+**Beta 8 validation** · Debian 12 on QEMU passed 198 checks per architecture on x64 and ARM64. Tests used Python 3.11.2 and systemd 252 to check lock contention, running service identity, restarts and Python recovery. No live reset was redeemed.
 
-Download and extract the [beta 7 source archive][source]. For a new installation, run these commands from the project folder without `sudo`.
+Download and extract the [beta 8 source archive][source]. For a new installation, run these commands from the project folder without `sudo`.
 
 ```sh
 sh setup-linux.sh
@@ -89,11 +101,13 @@ sh setup-linux.sh
 
 Use `status` to check the reservation, local times and last result. Run `doctor` for diagnostics. Scripts can continue to use `status --json`. Scheduled syncs no longer print routine status reports to the journal. Errors still appear.
 
+If a sync holds the dispatch lock, the job waits within the remaining time and rechecks the reservation, account and runtime. When there is too little time to schedule a reset, `status --json` reports `INSUFFICIENT_LEAD_TIME` in `reservationReason`.
+
 **Log retention** — The manager and individual jobs keep up to 90 days of JSONL logs, with a combined limit of 2 MB (2,000,000 bytes). Writes and scheduled syncs remove the oldest records first. This excludes reservations and the systemd journal. Copy any older logs you need outside the log folder before updating.
 
 To update, run `sh setup-linux.sh` from the new source folder. If an active reservation blocks installation, wait for it to finish and run setup again. To stop automatic use and cancel the current reservation, run `~/.local/bin/codex-reset-manager pause`.
 
-**Python recovery in the beta 7 source** — If the old Python still works, use the suggested `--python-path` to keep the reservation. If that interpreter is missing or incompatible and setup offers recovery, `sh setup-linux.sh --pause-and-replace-python` **cancels the reservation and leaves automatic use paused**. If the request may have been sent, wait for expiry. A failed installation after the pause cannot restore the cancelled reservation. After setup, run `~/.local/bin/codex-reset-manager enable` to resume.
+**Python recovery** — If the old Python still works, use the suggested `--python-path` to keep the reservation. If that interpreter is missing or incompatible and setup offers recovery, `sh setup-linux.sh --pause-and-replace-python` **cancels the reservation and leaves automatic use paused**. If the request may have been sent, wait for expiry. A failed installation after the pause cannot restore the cancelled reservation. After setup, run `~/.local/bin/codex-reset-manager enable` to resume.
 
 </details>
 
@@ -101,7 +115,7 @@ To update, run `sh setup-linux.sh` from the new source folder. If an active rese
 
 If you use a scheduled reset yourself, the next check (every 30 minutes or **Refresh schedule**) schedules the next eligible reset once the old one disappears.
 
-[release]: https://github.com/godxxy1229/codex-banked-reset-manager/releases/tag/v3.0.0-beta.7
-[source]: https://github.com/godxxy1229/codex-banked-reset-manager/archive/refs/tags/v3.0.0-beta.7.tar.gz
-[exe]: https://github.com/godxxy1229/codex-banked-reset-manager/releases/download/v3.0.0-beta.7/CodexResetManager-x64.exe
-[checksums]: https://github.com/godxxy1229/codex-banked-reset-manager/releases/download/v3.0.0-beta.7/SHA256SUMS.txt
+[release]: https://github.com/godxxy1229/codex-banked-reset-manager/releases/tag/v3.0.0-beta.8
+[source]: https://github.com/godxxy1229/codex-banked-reset-manager/archive/refs/tags/v3.0.0-beta.8.tar.gz
+[exe]: https://github.com/godxxy1229/codex-banked-reset-manager/releases/download/v3.0.0-beta.8/CodexResetManager-x64.exe
+[checksums]: https://github.com/godxxy1229/codex-banked-reset-manager/releases/download/v3.0.0-beta.8/SHA256SUMS.txt

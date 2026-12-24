@@ -17,6 +17,7 @@ use std::{
 mod pause_tests;
 
 pub const REMOVED: &str = "REMOVED_BEFORE_DISPATCH";
+pub const TOO_LATE: &str = "INSUFFICIENT_LEAD_TIME";
 // A sync holds controller.lock while it checks the account.
 const PAUSE_WAIT: Duration = Duration::from_secs(10);
 const PAUSE_POLL: Duration = Duration::from_millis(100);
@@ -149,6 +150,29 @@ fn outcome(j: &Job) -> Value {
         "expiresAtUtc": utc(j.t), "failureCode": code})
 }
 
+// Only explain a credit we last saw available. This does not authorize use
+// or remove a quarantine entry. An uncertain outcome always takes priority.
+fn late_expiry(p: &Value, at: i64) -> Option<i64> {
+    if p["enabled"] != true || !p["blocked"].is_null() {
+        return None;
+    }
+    let mut expiry = None;
+    for item in p["quarantine"].as_array()? {
+        let t = item["expiresAt"].as_i64()?;
+        if t <= at {
+            continue;
+        }
+        match item["reason"].as_str()? {
+            TOO_LATE if item["absentObservedAtUtc"].is_null() => {
+                expiry = Some(expiry.map_or(t, |previous: i64| previous.min(t)));
+            }
+            TOO_LATE | REMOVED | "SUCCEEDED" => {}
+            _ => return None,
+        }
+    }
+    expiry
+}
+
 // Local time is a display hint only. The guard and reconciliation use their
 // own verified clocks. Do not turn an elapsed window into a claim of use.
 fn status_at(p: &Value, j: Option<&Job>, at: i64) -> Value {
@@ -158,6 +182,11 @@ fn status_at(p: &Value, j: Option<&Job>, at: i64) -> Value {
         .filter(|x| x.data["execution"]["result"].is_string())
         .map(outcome);
     let result = current.as_ref().unwrap_or(&p["lastResult"]);
+    let late = if j.is_none() && result["state"] != "INDETERMINATE" {
+        late_expiry(p, at)
+    } else {
+        None
+    };
     let mut status = json!({
         "version": env!("CARGO_PKG_VERSION"), "enabled": p["enabled"],
         "blocked": p["blocked"]["code"], "lastSync": p["lastSyncAtUtc"],
@@ -165,7 +194,9 @@ fn status_at(p: &Value, j: Option<&Job>, at: i64) -> Value {
         "lastFailureCode": result["failureCode"], "cli": p["approvedCli"]["codexVersion"],
         "time": p["time"], "schedule": active.map(|x| &x.data["schedule"]),
         "windowClosed": closed, "state": j.map(|x| &x.data["state"]),
-        "pausePending": p["enabled"] == false && j.is_some()
+        "pausePending": p["enabled"] == false && j.is_some(),
+        "reservationReason": late.map(|_| TOO_LATE),
+        "reservationReasonExpiresAtUtc": late.map(utc)
     });
     status["reservationStatus"] = json!(reservation_status(&status));
     status
@@ -456,7 +487,7 @@ fn enroll(
 ) -> R<()> {
     let mut j = Job::new(p, &candidate.target)?;
     if !available(j.t, c.current()?, now()) {
-        return quarantine(p, &candidate.target, "INSUFFICIENT_LEAD_TIME");
+        return quarantine(p, &candidate.target, TOO_LATE);
     }
     notify(Stage::Registering);
     let _m = lock(&j.path.with_extension("json.lock"))?;
@@ -549,6 +580,34 @@ pub fn sync(enable: bool, notify: &dyn Fn(Stage)) -> R<()> {
     store(&mut p)?;
     res
 }
+#[test]
+fn short_lead_is_a_display_reason_not_an_execution_result() {
+    let mut p = json!({"enabled":true,"blocked":null, "quarantine":[],
+        "lastResult":{"state":"SUCCEEDED","expiresAtUtc":utc(800)}});
+    assert!(status_at(&p, None, 1000)["reservationReason"].is_null());
+    let target = json!({"expiresAt":2000,"creditIdSha256":"a".repeat(64)});
+    quarantine(&mut p, &target, TOO_LATE).unwrap();
+    let data = status_at(&p, None, 1000);
+    assert_eq!(data["reservationStatus"], "NONE");
+    assert_eq!(data["reservationReason"], TOO_LATE);
+    assert_eq!(data["reservationReasonExpiresAtUtc"], utc(2000));
+    assert_eq!(data["lastResult"], "SUCCEEDED");
+    assert!(status_at(&p, None, 2000)["reservationReason"].is_null());
+    for (k, v) in [
+        ("enabled", json!(false)),
+        ("blocked", json!({"code":"ACCOUNT"})),
+        ("lastResult", json!({"state":"INDETERMINATE"})),
+    ] {
+        let mut other = p.clone();
+        other[k] = v;
+        assert!(status_at(&other, None, 1000)["reservationReason"].is_null());
+    }
+    assert!(barrier(&mut p, &[], 1100).unwrap());
+    assert!(status_at(&p, None, 1100)["reservationReason"].is_null());
+    assert!(available(2125, 1000, 1000));
+    assert!(!available(2124, 1000, 1000));
+}
+
 #[test]
 fn expired_windows_and_terminal_evidence() {
     let temp = tempfile::tempdir().unwrap();

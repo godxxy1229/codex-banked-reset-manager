@@ -1,0 +1,665 @@
+"""Dispatch lock waits and retries before the first request on Linux.
+
+Every test is offline. The transports are fakes, and only the two classes at the
+end use real processes. The deterministic tests also run on other hosts by
+reporting Linux to the guard.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import types
+import unittest
+from datetime import datetime, timezone
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+import codex_reset_guard as guard
+
+EMAIL = "linux.dispatch@example.com"
+CREDIT = "linux-dispatch-fake-credit"
+JOB_ID = "5f03547e-c2af-46a1-8a50-b8d2f1151b8a"
+EXPIRY = 2_000_000_100
+TRIGGER = EXPIRY - guard.TASK_START_LEAD_SECONDS
+PROCESS = EXPIRY - guard.PROCESS_LEAD_SECONDS
+CUTOFF = EXPIRY - guard.CUTOFF_LEAD_SECONDS
+RESET = {"outcome": "reset"}
+
+
+def utc(epoch: int) -> str:
+    return datetime.fromtimestamp(epoch, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def account(email: str = EMAIL) -> dict:
+    return {
+        "requiresOpenaiAuth": True,
+        "account": {"type": "chatgpt", "email": email, "planType": "plus"},
+    }
+
+
+def rates(expiry: int = EXPIRY, *, present: bool = True) -> dict:
+    credits = [{
+        "id": CREDIT, "expiresAt": expiry, "grantedAt": 1_700_000_000,
+        "resetType": "codexRateLimits", "status": "available",
+        "title": None, "description": None,
+    }] if present else []
+    return {
+        "rateLimits": {}, "rateLimitsByLimitId": None,
+        "rateLimitResetCredits": {"availableCount": len(credits), "credits": credits},
+    }
+
+
+def write_job(root: Path, expiry: int = EXPIRY) -> Path:
+    path = root / "manifests" / f"managed-{JOB_ID.replace('-', '')}.json"
+    email_hash = guard.hash_account_email(EMAIL)
+    manifest = {
+        "schemaVersion": 2, "jobId": JOB_ID, "createdAtUtc": utc(expiry - 86400),
+        "armed": True, "state": "ARMED",
+        "target": {"creditIdSha256": guard.sha256_text(CREDIT), "expiresAt": expiry,
+                   "grantedAt": 1_700_000_000, "resetType": "codexRateLimits"},
+        "account": {"emailSha256": email_hash},
+        "runtime": {"codexHome": str(root), "codexExe": str(root / "codex"),
+                    "codexVersion": "codex-cli 0.144.1", "codexSha256": "a" * 64,
+                    "signerSubject": "fake"},
+        "schedule": {"triggerAtUtc": utc(expiry - guard.TASK_START_LEAD_SECONDS),
+                     "processAtUtc": utc(expiry - guard.PROCESS_LEAD_SECONDS),
+                     "cutoffAtUtc": utc(expiry - guard.CUTOFF_LEAD_SECONDS),
+                     "expiresAtUtc": utc(expiry)},
+        "task": {"name": "codex-reset-consume-0123456789ab-01234567.timer"},
+        "execution": {"phase": "preDispatch", "result": None, "failureCode": None,
+                      "terminalAt": None},
+    }
+    policy = {"enabled": True, "accountEmailSha256": email_hash,
+              "currentJob": {"jobId": JOB_ID, "manifestPath": str(path.resolve())}}
+    for target, value in ((path, manifest), (root / "state" / "policy.json", policy)):
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps(value), encoding="utf-8")
+    return path
+
+
+def observe(manifest) -> dict:
+    runtime = manifest["runtime"]
+    return {"path": runtime["codexExe"], "version": runtime["codexVersion"],
+            "sha256": runtime["codexSha256"]}
+
+
+class Clock:
+    """A clock that moves only through sleep. A hook runs after each sleep."""
+
+    def __init__(self, now: float, on_sleep=None) -> None:
+        self.value = float(now)
+        self.sleeps: list[float] = []
+        self.on_sleep = on_sleep
+
+    def now(self) -> float:
+        return self.value
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        if len(self.sleeps) > 5000:
+            raise AssertionError("the wait is not bounded")
+        self.value += seconds
+        if self.on_sleep is not None:
+            self.on_sleep(len(self.sleeps))
+
+
+class Server:
+    """Create fake app-server connections that share one scripted sequence."""
+
+    def __init__(self, consume=(RESET,), **scripts) -> None:
+        self.scripts = {"start": list(scripts.get("start", ())),
+                        "account/read": list(scripts.get("account", ())),
+                        "account/rateLimits/read": list(scripts.get("rates", ())),
+                        guard.CONSUME_METHOD: list(consume)}
+        self.defaults = {"start": {}, "account/read": account(),
+                         "account/rateLimits/read": rates()}
+        self.connections = self.closed = 0
+        self.consumed: list[dict] = []
+
+    def __call__(self, _exe: Path, _home: Path) -> "Server":
+        self.connections += 1
+        return self
+
+    def _next(self, name: str):
+        script = self.scripts[name]
+        if not script and name not in self.defaults:
+            raise AssertionError("unexpected consume request")
+        action = script.pop(0) if script else self.defaults[name]
+        if isinstance(action, BaseException):
+            raise action
+        return copy.deepcopy(action)
+
+    def start(self):
+        return self._next("start")
+
+    restart = start
+
+    def close(self) -> None:
+        self.closed += 1
+
+    def request(self, method, params=None, *, timeout=None):
+        if method == guard.CONSUME_METHOD:
+            self.consumed.append(dict(params))
+        return self._next(method)
+
+
+def network_down(after_write: bool = True) -> guard.TransportError:
+    return guard.TransportError("fake network failure", after_write=after_write)
+
+
+def rpc_error(code: int, message: str, method: str = "account/rateLimits/read"):
+    return guard.RpcError(method, {"code": code, "message": message})
+
+
+def unsynchronized() -> guard.SafetyCheckError:
+    return guard.SafetyCheckError("time", "fake unsynchronized clock", transient=True)
+
+
+class LinuxRunCase(unittest.TestCase):
+    linux = True
+
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.path = write_job(self.root)
+        self.time_actions: list[BaseException] = []
+        self.checks: list[str] = []
+        self.task_error: guard.GuardError | None = None
+        for name, options in (("_is_linux", {"return_value": self.linux}),
+                              ("_disable_task_best_effort", {"return_value": True})):
+            patcher = mock.patch.object(guard, name, **options)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def verify_time(self) -> str:
+        self.checks.append("time")
+        if self.time_actions:
+            raise self.time_actions.pop(0)
+        return "synchronized"
+
+    def verify_task(self, _name, _path, _manifest) -> None:
+        self.checks.append("task")
+        if self.task_error is not None:
+            raise self.task_error
+
+    def observe(self, manifest) -> dict:
+        self.checks.append("cli")
+        return observe(manifest)
+
+    def run_live(self, server: Server, clock: Clock, **overrides) -> guard.RunResult:
+        options = {"transport_factory": server, "sleeper": clock.sleep,
+                   "now_func": clock.now, "binary_observer": self.observe,
+                   "time_verifier": self.verify_time, "task_verifier": self.verify_task}
+        return guard.run_guard(self.path, live=True, **{**options, **overrides})
+
+    def hold_lock(self) -> guard.DispatchLock:
+        lock = guard.DispatchLock(self.path)
+        lock.__enter__()
+        self.addCleanup(lock.__exit__, None, None, None)
+        return lock
+
+    def manifest(self) -> dict:
+        return json.loads(self.path.read_text(encoding="utf-8"))
+
+    def outcome(self) -> tuple:
+        value = self.manifest()
+        return value["state"], value["execution"]["phase"], value["execution"]["failureCode"]
+
+    def events(self) -> list[dict]:
+        log = self.root / "logs" / f"{JOB_ID}.jsonl"
+        if not log.exists():
+            return []
+        return [json.loads(row) for row in log.read_text(encoding="utf-8").splitlines() if row]
+
+    def event_names(self) -> list[str]:
+        return [row["event"] for row in self.events()]
+
+
+class DispatchLockWaitTests(LinuxRunCase):
+    def test_job_survives_a_busy_lock_and_checks_everything_afterwards(self) -> None:
+        lock = self.hold_lock()
+        seen: list[list[str]] = []
+
+        def release(count: int) -> None:
+            if count == 6:
+                seen.append(list(self.checks))
+                lock.__exit__(None, None, None)
+
+        clock, server = Clock(TRIGGER, release), Server()
+        result = self.run_live(server, clock)
+
+        self.assertEqual((result.state, result.outcome), ("SUCCEEDED", "reset"))
+        self.assertEqual(seen, [[]])
+        self.assertEqual(self.checks[:3], ["cli", "task", "time"])
+        self.assertEqual(len(server.consumed), 1)
+        self.assertGreaterEqual(clock.now(), PROCESS)
+        self.assertEqual(self.event_names(),
+                         ["dispatch-lock-wait", "dispatch-lock-acquired", "succeeded"])
+        with guard.DispatchLock(self.path):
+            pass
+
+    def test_policy_and_task_changes_during_the_wait_stop_the_dispatch(self) -> None:
+        for change in ("policy", "task"):
+            with self.subTest(change=change):
+                self.path = write_job(self.root)
+                self.task_error = None
+                lock = self.hold_lock()
+
+                def release(count: int) -> None:
+                    if count != 2:
+                        return
+                    if change == "policy":
+                        policy = self.root / "state" / "policy.json"
+                        value = json.loads(policy.read_text(encoding="utf-8"))
+                        policy.write_text(json.dumps({**value, "enabled": False}), encoding="utf-8")
+                    else:
+                        self.task_error = guard.GuardError("fake unit change")
+                    lock.__exit__(None, None, None)
+
+                clock, server = Clock(PROCESS, release), Server()
+                with self.assertRaises(guard.GuardError):
+                    self.run_live(server, clock)
+                self.assertEqual(self.outcome(),
+                                 ("FAILED", "preDispatch", "PRE_DISPATCH_TASK_CONTRACT"))
+                self.assertEqual((server.connections, len(clock.sleeps)), (0, 2))
+
+    def test_pause_during_the_wait_ends_the_run(self) -> None:
+        self.hold_lock()
+        pending: list[bool] = []
+
+        def pause(count: int) -> None:
+            if count == 2:
+                pending.append(guard._disarm(self.path)[1])
+
+        clock, server = Clock(PROCESS, pause), Server()
+        self.assertEqual(self.run_live(server, clock).state, "DISARMED")
+        self.assertEqual((pending, len(clock.sleeps), server.connections), ([False], 2, 0))
+        self.assertEqual(self.manifest()["state"], "DISARMED")
+
+    def test_marker_of_a_lost_requester_is_still_completed(self) -> None:
+        self.hold_lock()
+        guard._request_cancellation(self.path, self.manifest())
+        clock, server = Clock(PROCESS), Server()
+        self.assertEqual(self.run_live(server, clock).state, "DISARMED")
+        self.assertEqual(len(clock.sleeps), guard.DISPATCH_LOCK_CANCEL_POLLS)
+        self.assertEqual(self.outcome(), ("DISARMED", "preDispatch", "USER_CANCELLED"))
+
+    def test_lock_busy_until_the_cutoff_leaves_a_recorded_result(self) -> None:
+        self.hold_lock()
+        clock, server = Clock(TRIGGER), Server()
+        self.assertEqual(self.run_live(server, clock).state, "NO_ACTION")
+        self.assertEqual(clock.now(), CUTOFF)
+        self.assertEqual(server.connections, 0)
+        self.assertEqual(self.outcome(), ("NO_ACTION", "preDispatch", "PRE_DISPATCH_CUTOFF"))
+        self.assertEqual(self.events()[-1]["reason"], "dispatch-lock-busy")
+
+    def test_wait_is_bounded_when_the_clock_does_not_advance(self) -> None:
+        self.hold_lock()
+        clock = Clock(TRIGGER)
+        self.assertEqual(self.run_live(Server(), clock, now_func=lambda: TRIGGER).state, "NO_ACTION")
+        self.assertLessEqual(sum(clock.sleeps), guard.LINUX_PRE_DISPATCH_WAIT_SECONDS)
+
+    def test_result_of_another_guard_for_the_same_job_is_never_replaced(self) -> None:
+        self.hold_lock()
+
+        def finish(_count: int) -> None:
+            value = self.manifest()
+            guard._update_manifest_state(self.path, value, "INDETERMINATE", armed=False,
+                                         phase="postDispatch",
+                                         failure_code="POST_DISPATCH_UNCONFIRMED")
+
+        clock, server = Clock(PROCESS, finish), Server()
+        with self.assertRaisesRegex(guard.GuardError, "not armed"):
+            self.run_live(server, clock)
+        self.assertEqual(self.outcome(),
+                         ("INDETERMINATE", "postDispatch", "POST_DISPATCH_UNCONFIRMED"))
+        self.assertEqual(server.connections, 0)
+
+        # At the deadline the other guard may still hold its manifest lock.
+        self.path = write_job(self.root)
+        with guard.ManifestLock(self.path), self.assertRaisesRegex(guard.GuardError, "already running"):
+            self.run_live(server, Clock(CUTOFF))
+        self.assertEqual(self.manifest()["state"], "ARMED")
+
+
+class TransientRetryTests(LinuxRunCase):
+    def test_transient_failures_recover_with_fresh_checks_and_one_request(self) -> None:
+        cases = {
+            "clock": ([unsynchronized(), unsynchronized()], {}),
+            "start": ([], {"start": [network_down(False), network_down()]}),
+            "account": ([], {"account": [network_down(), network_down()]}),
+            "second read": ([], {"rates": [rates(), network_down()]}),
+            "upstream": ([], {"rates": [rpc_error(-32603, "failed to fetch codex rate limits: "
+                                                  "error sending request")]}),
+            "overload": ([], {"account": [rpc_error(-32001, "Server overloaded; retry later.",
+                                                    "account/read")]}),
+        }
+        for name, (time_actions, scripts) in cases.items():
+            with self.subTest(name=name):
+                self.path = write_job(self.root)
+                self.checks.clear()
+                self.time_actions = list(time_actions)
+                failures = len(time_actions) or sum(
+                    isinstance(item, BaseException) for value in scripts.values() for item in value)
+                clock, server = Clock(PROCESS), Server(**scripts)
+                self.assertEqual(self.run_live(server, clock).state, "SUCCEEDED")
+                self.assertEqual(len(server.consumed), 1)
+                self.assertEqual(server.connections, server.closed)
+                self.assertEqual(self.checks.count("cli"), failures + 1)
+                self.assertEqual(self.checks.count("task"), failures + 1)
+                self.assertEqual(sum(clock.sleeps), 2 ** failures - 1)
+        self.assertIn("pre-dispatch-retry", self.event_names())
+
+    def test_lasting_outage_stops_at_the_cutoff_with_its_own_failure_code(self) -> None:
+        for name, code in (("network", "PRE_DISPATCH_TRANSPORT_ERROR"),
+                           ("clock", "PRE_DISPATCH_TIME_SYNC")):
+            with self.subTest(name=name):
+                self.path = write_job(self.root)
+                clock, server = Clock(TRIGGER), Server()
+                server.defaults["start"] = network_down()
+                self.time_actions = [unsynchronized() for _ in range(200)] if name == "clock" else []
+                with self.assertRaises(guard.GuardError):
+                    self.run_live(server, clock)
+                self.assertEqual(clock.now(), CUTOFF)
+                self.assertEqual(self.outcome(), ("FAILED", "preDispatch", code))
+                self.assertEqual(server.consumed, [])
+        retries = [row for row in self.events() if row["event"] == "pre-dispatch-retry"]
+        self.assertLess(len(retries), 60)
+        self.assertLessEqual(max(row["delaySeconds"] for row in retries),
+                             guard.PRE_DISPATCH_RETRY_MAX_SECONDS)
+        self.assertEqual(self.events()[-1]["event"], "guard-error")
+
+    def test_identity_pin_target_and_policy_failures_are_never_retried(self) -> None:
+        def wrong_pin(manifest) -> dict:
+            return {**observe(manifest), "sha256": "b" * 64}
+
+        def lingering() -> str:
+            raise guard.GuardError("Linux user lingering must be disabled")
+
+        unhealthy = network_down(False)
+        unhealthy.__cause__ = guard.ProtocolError("fake contract change")
+        cases = {
+            "account": (Server(account=[account("other@example.com")]), {}),
+            "target": (Server(rates=[rates(present=False)]), {}),
+            "metadata": (Server(rates=[rates(EXPIRY + 1)]), {}),
+            "pin": (Server(), {"binary_observer": wrong_pin}),
+            "linger": (Server(), {"time_verifier": lingering}),
+            "signed out": (Server(rates=[rpc_error(-32600, "authentication required")]), {}),
+            "rejected login": (Server(rates=[rpc_error(-32603, "failed: 401 Unauthorized")]), {}),
+            "protocol": (Server(start=[guard.ProtocolError("fake contract change")]), {}),
+            "protocol seen late": (Server(account=[unhealthy]), {}),
+        }
+        for name, (server, overrides) in cases.items():
+            with self.subTest(name=name):
+                self.path = write_job(self.root)
+                clock = Clock(PROCESS)
+                with self.assertRaises(guard.GuardError):
+                    self.run_live(server, clock, **overrides)
+                self.assertEqual((clock.sleeps, server.consumed), ([], []))
+                self.assertEqual(self.outcome()[:2], ("FAILED", "preDispatch"))
+                self.assertNotIn("pre-dispatch-retry", self.event_names())
+
+    def test_pause_during_the_backoff_ends_the_run(self) -> None:
+        clock = Clock(PROCESS, lambda count: count == 1 and guard._disarm(self.path))
+        server = Server(start=[network_down()])
+        self.assertEqual(self.run_live(server, clock).state, "DISARMED")
+        self.assertEqual((clock.sleeps, server.connections, server.consumed), ([1.0], 1, []))
+        self.assertEqual(self.manifest()["state"], "DISARMED")
+
+    def test_marker_during_the_backoff_cuts_the_delay_short(self) -> None:
+        def mark(count: int) -> None:
+            if count == 4:  # One second into the third delay of four seconds.
+                guard._request_cancellation(self.path, self.manifest())
+
+        clock, server = Clock(PROCESS, mark), Server(start=[network_down() for _ in range(3)])
+        self.assertEqual(self.run_live(server, clock).state, "DISARMED")
+        self.assertEqual((sum(clock.sleeps), server.consumed), (4.0, []))
+        self.assertEqual(self.outcome(), ("DISARMED", "preDispatch", "USER_CANCELLED"))
+
+
+class ClockCorrectionTests(LinuxRunCase):
+    def test_correction_to_before_the_trigger_waits_for_the_window(self) -> None:
+        def step_back(count: int) -> None:
+            if count == 1:
+                clock.value -= 60
+
+        clock, server = Clock(TRIGGER + 1, step_back), Server()
+        self.time_actions = [unsynchronized()]
+        self.assertEqual(self.run_live(server, clock).state, "SUCCEEDED")
+        self.assertEqual(len(server.consumed), 1)
+        self.assertGreaterEqual(clock.now(), PROCESS)
+
+    def test_correction_beyond_the_service_timeout_is_recorded(self) -> None:
+        def step_back(count: int) -> None:
+            if count == 1:
+                clock.value -= 7200
+
+        clock, server = Clock(TRIGGER + 1, step_back), Server()
+        self.time_actions = [unsynchronized()]
+        with self.assertRaises(guard.GuardError):
+            self.run_live(server, clock)
+        self.assertLessEqual(sum(clock.sleeps), guard.LINUX_PRE_DISPATCH_WAIT_SECONDS)
+        self.assertEqual(self.outcome(), ("FAILED", "preDispatch", "PRE_DISPATCH_TIME_SYNC"))
+        self.assertEqual(server.consumed, [])
+
+    def test_start_before_the_trigger_is_refused_without_a_wait(self) -> None:
+        clock, server = Clock(TRIGGER - 1), Server()
+        with self.assertRaisesRegex(guard.GuardError, "before the allowed trigger"):
+            self.run_live(server, clock)
+        self.assertEqual((clock.sleeps, server.connections), ([], 0))
+
+    def test_step_between_wall_and_monotonic_time_restarts_the_checks(self) -> None:
+        clock = Clock(PROCESS)
+        fake = types.SimpleNamespace(time=clock.now, sleep=clock.sleep,
+                                     monotonic=lambda: sum(clock.sleeps))
+        server, calls = Server(), []
+
+        def verify() -> str:
+            calls.append(clock.now())
+            if len(calls) == 2:
+                clock.value += 5
+            return "synchronized"
+
+        with mock.patch.object(guard, "time", fake):
+            result = self.run_live(server, clock, time_verifier=verify,
+                                   now_func=fake.time, sleeper=fake.sleep)
+        self.assertEqual(result.state, "SUCCEEDED")
+        self.assertEqual((len(server.consumed), len(calls), clock.sleeps), (1, 4, [1.0]))
+
+    def test_only_an_unavailable_or_unsynchronized_clock_is_transient(self) -> None:
+        def completed(output: str, code: int = 0):
+            return subprocess.CompletedProcess([], code, stdout=output, stderr="")
+
+        timeout = subprocess.TimeoutExpired("fake", 20)
+        cases = (([completed("yes\n")], False), ([timeout], True),
+                 ([completed("no\n"), completed("no\n")], True),
+                 ([completed("no\n"), completed("", 1)], True),
+                 ([completed("no\n"), timeout], True))
+        for actions, transient in cases:
+            with (self.subTest(actions=actions),
+                  mock.patch.object(guard, "_assert_supported_linux_host"),
+                  mock.patch.object(guard.shutil, "which", side_effect=lambda name: name),
+                  mock.patch.object(guard.os, "geteuid", return_value=1000, create=True),
+                  mock.patch.object(guard.subprocess, "run", side_effect=actions),
+                  self.assertRaises(guard.GuardError) as raised):
+                guard._time_status()
+            self.assertIs(getattr(raised.exception, "transient", False), transient)
+
+
+class AfterFirstRequestTests(LinuxRunCase):
+    def test_no_new_attempt_follows_a_request(self) -> None:
+        cases = {
+            "write not started": Server([network_down(False)]),
+            "nothing to reset, then offline": Server(
+                [{"outcome": "nothingToReset"}], account=[account(), account(), network_down()]),
+            "replay offline": Server([network_down()], start=[{}, network_down(False)]),
+            "all replays ambiguous": Server([network_down() for _ in range(3)]),
+        }
+        for name, server in cases.items():
+            with self.subTest(name=name):
+                self.path = write_job(self.root)
+                expected = len(server.scripts[guard.CONSUME_METHOD])
+                try:
+                    self.assertEqual(self.run_live(server, Clock(PROCESS)).state, "INDETERMINATE")
+                except guard.GuardError:
+                    pass
+                self.assertEqual(self.outcome()[:2], ("INDETERMINATE", "postDispatch"))
+                self.assertEqual((server.connections, len(server.consumed)), (1, expected))
+                self.assertEqual(len({item["idempotencyKey"] for item in server.consumed}), 1)
+        self.assertNotIn("pre-dispatch-retry", self.event_names())
+
+    def test_replay_after_a_retry_keeps_one_idempotency_key(self) -> None:
+        server = Server([network_down(), {"outcome": "alreadyRedeemed"}], start=[network_down()])
+        result = self.run_live(server, Clock(PROCESS))
+        self.assertEqual((result.state, result.outcome), ("SUCCEEDED", "alreadyRedeemed"))
+        self.assertEqual(len(server.consumed), 2)
+        self.assertEqual(server.consumed[0], server.consumed[1])
+
+    def test_failure_to_record_the_dispatch_sends_nothing_and_is_final(self) -> None:
+        server, update = Server(), guard._update_manifest_state
+
+        def fail_once(path, manifest, state, **options) -> None:
+            if options.get("phase") == "postDispatch":
+                raise unsynchronized()
+            update(path, manifest, state, **options)
+
+        clock = Clock(PROCESS)
+        with (mock.patch.object(guard, "_update_manifest_state", side_effect=fail_once),
+              self.assertRaises(guard.GuardError)):
+            self.run_live(server, clock)
+        self.assertEqual((server.consumed, server.connections, clock.sleeps), ([], 1, []))
+
+
+class OtherPlatformTests(LinuxRunCase):
+    linux = False
+
+    def test_windows_still_fails_at_once(self) -> None:
+        clock, server = Clock(PROCESS), Server(start=[network_down()])
+        with self.assertRaises(guard.TransportError):
+            self.run_live(server, clock)
+        self.assertEqual((clock.sleeps, server.connections), ([], 1))
+        self.assertEqual(self.outcome(), ("FAILED", "preDispatch", "PRE_DISPATCH_TRANSPORT_ERROR"))
+
+        self.path = write_job(self.root)
+        self.hold_lock()
+        with self.assertRaisesRegex(guard.GuardError, "another live guard is already dispatching"):
+            self.run_live(server, clock)
+        self.assertEqual((clock.sleeps, self.manifest()["state"]), ([], "ARMED"))
+
+
+def child_run(path: str, record: str) -> None:
+    """Run one live guard in this process and append each request to a file."""
+    expiry = guard._load_json(Path(path))["target"]["expiresAt"]
+
+    class Recorder(Server):
+        def request(self, method, params=None, *, timeout=None):
+            if method == guard.CONSUME_METHOD:
+                with open(record, "a", encoding="ascii") as stream:
+                    stream.write("consume\n")
+                time.sleep(1.0)  # Keep the second guard waiting on a real lock.
+            return super().request(method, params, timeout=timeout)
+
+    server = Recorder()
+    server.defaults["account/rateLimits/read"] = rates(expiry)
+    with mock.patch.object(guard, "_disable_task_best_effort"):
+        try:
+            print(guard.run_guard(Path(path), live=True, transport_factory=server,
+                                  binary_observer=observe, time_verifier=lambda: "ok",
+                                  task_verifier=lambda *_: None).state)
+        except guard.GuardError as error:
+            print(f"refused: {error}")
+
+
+@unittest.skipUnless(sys.platform.startswith("linux"), "requires Linux flock across processes")
+class LinuxProcessTests(unittest.TestCase):
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.expiry = int(time.time()) + 200  # The processing window is open now.
+        self.path = write_job(self.root, self.expiry)
+
+    def spawn(self, code: str, *arguments: str) -> subprocess.Popen:
+        setup = "import sys; sys.path[:0] = sys.argv[1:3]; import test_linux_dispatch_retry as t; "
+        process = subprocess.Popen(
+            [sys.executable, "-B", "-c", setup + code, str(ROOT), str(ROOT / "tests"), *arguments],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(process.communicate)
+        self.addCleanup(lambda: process.poll() is None and process.kill())
+        return process
+
+    def test_lock_io_error_is_not_contention(self) -> None:
+        with mock.patch("fcntl.flock", side_effect=OSError("I/O error")):
+            with self.assertRaisesRegex(guard.GuardError, "could not acquire dispatch lock"):
+                with guard.DispatchLock(self.path):
+                    self.fail("unexpected lock acquisition")
+
+    def start_holder(self):
+        holder = self.spawn(
+            "import time; from pathlib import Path; "
+            "lock = t.guard.DispatchLock(Path(sys.argv[3])); lock.__enter__(); "
+            "print('ready', flush=True); time.sleep(60)", str(self.path))
+        self.assertEqual(holder.stdout.readline().strip(), "ready")
+        return holder
+
+    def test_separate_holder_at_cutoff_sends_nothing(self) -> None:
+        holder = self.start_holder()
+        server = Server()
+        start = time.monotonic()
+        cutoff = self.expiry - guard.CUTOFF_LEAD_SECONDS
+        with mock.patch.object(guard, "_disable_task_best_effort"):
+            result = guard.run_guard(
+                self.path, live=True, transport_factory=server, binary_observer=observe,
+                now_func=lambda: cutoff - 1.2 + (time.monotonic() - start),
+                time_verifier=lambda: "ok", task_verifier=lambda *_: None)
+        self.assertIsNone(holder.poll())
+        self.assertEqual((result.state, server.connections, server.consumed), ("NO_ACTION", 0, []))
+        manifest = json.loads(self.path.read_text(encoding="utf-8"))
+        self.assertEqual(manifest["execution"]["failureCode"], "PRE_DISPATCH_CUTOFF")
+
+    def test_guard_waits_for_a_lock_held_by_another_process(self) -> None:
+        holder = self.start_holder()
+        timer = threading.Timer(1.2, holder.kill)
+        self.addCleanup(timer.cancel)
+        server = Server()
+        server.defaults["account/rateLimits/read"] = rates(self.expiry)
+        started = time.monotonic()
+        timer.start()
+        with mock.patch.object(guard, "_disable_task_best_effort"):
+            result = guard.run_guard(
+                self.path, live=True, transport_factory=server, binary_observer=observe,
+                time_verifier=lambda: "ok", task_verifier=lambda *_: None)
+        elapsed = time.monotonic() - started
+        self.assertEqual((result.state, len(server.consumed)), ("SUCCEEDED", 1))
+        self.assertGreaterEqual(elapsed, 1.0)
+        self.assertLess(elapsed, 30)
+
+    def test_two_guards_for_one_job_send_one_request(self) -> None:
+        record = self.root / "requests.txt"
+        children = [self.spawn("t.child_run(*sys.argv[3:5])", str(self.path), str(record))
+                    for _ in range(2)]
+        results = []
+        for child in children:
+            output, errors = child.communicate(timeout=60)
+            self.assertEqual(child.returncode, 0, errors)
+            results.append(output.strip())
+        self.assertEqual(record.read_text(encoding="ascii"), "consume\n")
+        self.assertEqual(results.count("SUCCEEDED"), 1, results)
+        self.assertTrue(any(item.startswith("refused: ") for item in results), results)
+        manifest = json.loads(self.path.read_text(encoding="utf-8"))
+        self.assertEqual(manifest["state"], "SUCCEEDED")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -37,7 +37,7 @@ from typing import Any, Callable, Iterable, Mapping, Sequence
 
 
 UTC = timezone.utc
-APP_VERSION = "3.0.0-beta.7"
+APP_VERSION = "3.0.0-beta.8"
 LEGACY_MANIFEST_SCHEMA_VERSION = 1
 MANIFEST_SCHEMA_VERSION = 2
 WINDOWS_MANIFEST_VERSION = 3
@@ -64,6 +64,17 @@ SYSTEMD_CONSUME_TIMER_RE = re.compile(
 )
 LINUX_LIVE_SYSTEM_PATH = "/usr/bin:/bin"
 SYSTEMD_TRIGGER_SETTLE_SECONDS = 30
+# Every wait before the first request ends at the cutoff. The second limit keeps
+# a clock that moved back from outlasting TimeoutStartSec=10min in the service.
+LINUX_PRE_DISPATCH_WAIT_SECONDS = 540.0
+DISPATCH_LOCK_POLL_SECONDS = 0.5
+DISPATCH_LOCK_CANCEL_POLLS = 10
+PRE_DISPATCH_RETRY_MAX_SECONDS = 15.0
+# Codex app-server codes for an internal or upstream failure and for overload.
+TRANSIENT_READ_RPC_CODES = {-32603, -32001}
+AUTHENTICATION_ERROR_RE = re.compile(
+    r"\b40[13]\b|unauthori[sz]ed|forbidden|authenticat|log ?in\b|token", re.I
+)
 SENSITIVE_KEYS = {
     "authorization",
     "accesstoken",
@@ -178,9 +189,14 @@ class ProtocolError(GuardError):
 class SafetyCheckError(GuardError):
     """A guard error tagged with a stable safety-check category."""
 
-    def __init__(self, check: str, message: str) -> None:
+    def __init__(self, check: str, message: str, *, transient: bool = False) -> None:
         super().__init__(message)
         self.check = check
+        self.transient = transient
+
+
+class DispatchLockBusyError(GuardError):
+    """Another process of this installation holds dispatch.lock."""
 
 
 class SystemdTriggerInProgressError(GuardError):
@@ -1080,7 +1096,11 @@ class DispatchLock:
         except OSError as error:
             self.stream.close()
             self.stream = None
-            raise GuardError("another live guard is already dispatching") from error
+            if os.name != "nt" and not isinstance(error, BlockingIOError):
+                raise GuardError("could not acquire dispatch lock") from error
+            raise DispatchLockBusyError(
+                "another live guard is already dispatching"
+            ) from error
         return self
 
     def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
@@ -1246,7 +1266,9 @@ class AppServerTransport:
         if self.process is None or self.process.stdin is None:
             raise TransportError("app-server is not running", after_write=False)
         if self._fatal is not None:
-            raise TransportError("app-server transport is unhealthy", after_write=False)
+            raise TransportError(
+                "app-server transport is unhealthy", after_write=False
+            ) from self._fatal
         with self._pending_lock:
             request_id = self._next_id
             self._next_id += 1
@@ -2301,7 +2323,9 @@ def _os_time_status() -> str:
                 creationflags=_subprocess_creationflags(),
             )
         except (OSError, subprocess.TimeoutExpired) as error:
-            raise GuardError("Linux user lingering could not be checked") from error
+            raise SafetyCheckError(
+                "time", "Linux user lingering could not be checked", transient=True
+            ) from error
         if linger.returncode != 0 or linger.stdout.strip() != "no":
             raise GuardError("Linux user lingering must be disabled")
         timedatectl = shutil.which("timedatectl")
@@ -2319,9 +2343,15 @@ def _os_time_status() -> str:
                 creationflags=_subprocess_creationflags(),
             )
         except (OSError, subprocess.TimeoutExpired) as error:
-            raise GuardError("Linux system time synchronization could not be checked") from error
+            raise SafetyCheckError(
+                "time",
+                "Linux system time synchronization could not be checked",
+                transient=True,
+            ) from error
         if completed.returncode != 0 or completed.stdout.strip() != "yes":
-            raise GuardError("Linux system time is not NTP synchronized")
+            raise SafetyCheckError(
+                "time", "Linux system time is not NTP synchronized", transient=True
+            )
         return "NTPSynchronized=yes"
     if os.name != "nt":
         raise GuardError("system time verification is supported only on Windows and Linux")
@@ -3179,12 +3209,169 @@ def _wait_until(
     *,
     sleeper: Callable[[float], None] = time.sleep,
     now_func: Callable[[], float] = time.time,
+    window: _LinuxLiveWindow | None = None,
 ) -> None:
     while True:
         remaining = epoch_seconds - now_func()
         if remaining <= 0:
             return
-        sleeper(min(remaining, 30.0))
+        if window is None:
+            sleeper(min(remaining, 30.0))
+        else:
+            budget = window.remaining()
+            if budget <= 0:
+                raise SafetyCheckError(
+                    "time", "system clock moved back during the live window", transient=True
+                )
+            window.sleep(min(remaining, 30.0, budget))
+
+
+class _LinuxLiveWindow:
+    """Bound and observe every wait of one Linux live run before its first request."""
+
+    def __init__(
+        self,
+        path: Path,
+        sleeper: Callable[[float], None],
+        now_func: Callable[[], float],
+    ) -> None:
+        self.path = path
+        self.sleeper = sleeper
+        self.now_func = now_func
+        self.manifest = _load_json(path)
+        _validate_manifest(self.manifest)
+        schedule = self.manifest["schedule"]
+        self.cutoff = _parse_iso_utc(schedule["cutoffAtUtc"])
+        # A later reading before the trigger can only be a clock correction.
+        self.began_after_trigger = now_func() >= _parse_iso_utc(schedule["triggerAtUtc"])
+        self.started = time.monotonic()
+        self.slept = 0.0
+        # Set before the crash-safe record that precedes the first request.
+        self.request_possible = False
+
+    def remaining(self) -> float:
+        elapsed = max(self.slept, time.monotonic() - self.started)
+        return min(
+            self.cutoff - self.now_func(), LINUX_PRE_DISPATCH_WAIT_SECONDS - elapsed
+        )
+
+    def sleep(self, seconds: float) -> None:
+        self.slept += seconds
+        self.sleeper(seconds)
+
+    def cancelled(self) -> bool:
+        return _cancellation_requested(self.path, self.manifest)
+
+    def log(self, event: str, **fields: Any) -> None:
+        _log_event(self.path, self.manifest, event, **fields)
+
+    def read_reservation(self) -> tuple[dict[str, Any], RunResult | None]:
+        """Read the manifest again. Only an armed reservation may keep waiting."""
+        manifest = _load_json(self.path)
+        _validate_manifest(manifest)
+        if manifest["jobId"] != self.manifest["jobId"]:
+            raise GuardError("manifest was replaced while the live run was waiting")
+        if manifest["state"] in {"DISARMED", "CLEANED"}:
+            return manifest, RunResult("DISARMED", message="cancellation requested")
+        if not manifest["armed"] or manifest["state"] != "ARMED":
+            raise GuardError("manifest is not armed for live execution")
+        return manifest, None
+
+    def finish_without_lock(self) -> RunResult:
+        """End a reservation that never obtained dispatch.lock.
+
+        A guard that runs this same job holds its manifest lock until it exits,
+        so this write can never replace the result of a dispatch.
+        """
+        with ManifestLock(self.path):
+            manifest, stopped = self.read_reservation()
+            if stopped is not None:
+                return stopped
+            if _cancellation_requested(self.path, manifest):
+                return _finish_cancelled(self.path, manifest)
+            _update_manifest_state(
+                self.path,
+                manifest,
+                "NO_ACTION",
+                armed=False,
+                failure_code=FAILURE_PRE_DISPATCH_CUTOFF,
+            )
+            _log_event(self.path, manifest, "no-action", reason="dispatch-lock-busy")
+            _disable_task_best_effort(manifest["task"]["name"])
+            return RunResult(
+                "NO_ACTION", message="dispatch lock stayed busy until the deadline"
+            )
+
+    def acquire(self, lock: DispatchLock) -> RunResult | None:
+        """Wait for dispatch.lock. Return a result when the run ends without it."""
+        cancel_polls = 0
+        while True:
+            try:
+                lock.__enter__()
+            except DispatchLockBusyError:
+                pass
+            else:
+                if self.slept:
+                    self.log("dispatch-lock-acquired", waitedSeconds=round(self.slept, 1))
+                return None
+            _manifest, stopped = self.read_reservation()
+            if stopped is not None:
+                return stopped
+            if self.cancelled():
+                # The requester records DISARMED itself right after its marker.
+                # Finish the job here only when that did not happen.
+                cancel_polls += 1
+                if cancel_polls > DISPATCH_LOCK_CANCEL_POLLS:
+                    return self.finish_without_lock()
+            remaining = self.remaining()
+            if remaining <= 0:
+                return self.finish_without_lock()
+            if not self.slept:
+                self.log("dispatch-lock-wait", remainingSeconds=int(remaining))
+            self.sleep(min(DISPATCH_LOCK_POLL_SECONDS, remaining))
+
+    def wait_to_retry(self, error: GuardError, attempt: int) -> bool:
+        """Back off after a transient failure. False makes the failure final."""
+        if self.request_possible or not _is_transient_pre_dispatch_failure(error):
+            return False
+        delay = min(2.0 ** min(attempt, 4), PRE_DISPATCH_RETRY_MAX_SECONDS, self.remaining())
+        if delay <= 0:
+            return False
+        self.log(
+            "pre-dispatch-retry",
+            attempt=attempt + 1,
+            failureCode=_guard_failure_code(error, post_dispatch=False),
+            delaySeconds=round(delay, 1),
+        )
+        while delay > 0 and not self.cancelled():
+            step = min(delay, 1.0)
+            self.sleep(step)
+            delay -= step
+        return self.remaining() > 0
+
+    def disarmed_while_waiting(self) -> RunResult | None:
+        if not self.slept or self.request_possible:
+            return None
+        with contextlib.suppress(GuardError):
+            return self.read_reservation()[1]
+        return None
+
+
+def _is_transient_pre_dispatch_failure(error: GuardError) -> bool:
+    """Allow a retry only for clock and network failures of read-only checks."""
+    if isinstance(error, SafetyCheckError):
+        return error.transient
+    if isinstance(error, TransportError):
+        return not isinstance(error.__cause__, ProtocolError)
+    if not isinstance(error, RpcError) or error.method == CONSUME_METHOD:
+        return False
+    payload = error.error
+    return (
+        isinstance(payload, Mapping)
+        and type(payload.get("code")) is int
+        and payload["code"] in TRANSIENT_READ_RPC_CODES
+        and AUTHENTICATION_ERROR_RE.search(str(payload.get("message"))) is None
+    )
 
 
 def _validate_live_context(
@@ -3299,6 +3486,7 @@ def _run_guard_impl(
     binary_observer: Callable[[Mapping[str, Any]], Mapping[str, str]] = _observe_pinned_binary,
     time_verifier: Callable[[], str] = _time_status,
     task_verifier: Callable[[str, Path, Mapping[str, Any]], None] = _validate_live_scheduled_task_contract,
+    window: _LinuxLiveWindow | None = None,
 ) -> RunResult:
     manifest_path = manifest_path.resolve()
     with ManifestLock(manifest_path):
@@ -3357,13 +3545,17 @@ def _run_guard_impl(
                         return
                     time_verifier()
                 except GuardError as error:
-                    raise SafetyCheckError("time", str(error)) from error
+                    raise SafetyCheckError(
+                        "time", str(error), transient=getattr(error, "transient", False)
+                    ) from error
                 if now_func is time.time and sleeper is time.sleep:
                     wall_elapsed = now_func() - wall_baseline
                     monotonic_elapsed = time.monotonic() - monotonic_baseline
                     if abs(wall_elapsed - monotonic_elapsed) > 2.0:
                         raise SafetyCheckError(
-                            "time", "system clock changed during the live window"
+                            "time",
+                            "system clock changed during the live window",
+                            transient=True,
                         )
             def verified_now() -> float:
                 assert clock is not None
@@ -3381,6 +3573,10 @@ def _run_guard_impl(
             now = int(now_func())
             # Windows starts the task using the local (uncorrected) clock.
             if local_now() < trigger:
+                if window is not None and window.began_after_trigger:
+                    raise SafetyCheckError(
+                        "time", "system clock moved back before the trigger", transient=True
+                    )
                 raise GuardError("live execution started before the allowed trigger")
             if now >= cutoff:
                 _update_manifest_state(
@@ -3436,7 +3632,7 @@ def _run_guard_impl(
                 return RunResult("DRY_RUN_OK", message="target and account validated")
 
             if now_func() < process_at:
-                _wait_until(process_at, sleeper=sleeper, now_func=now_func)
+                _wait_until(process_at, sleeper=sleeper, now_func=now_func, window=window)
 
             had_ambiguous = False
             while True:
@@ -3460,7 +3656,7 @@ def _run_guard_impl(
                 raw_credit_id = _validate_live_context(manifest, account, rate_limits)
                 verify_live_clock()
                 if now_func() < process_at:
-                    _wait_until(process_at, sleeper=sleeper, now_func=now_func)
+                    _wait_until(process_at, sleeper=sleeper, now_func=now_func, window=window)
                     continue
                 if _cancellation_requested(manifest_path, manifest):
                     return _finish_cancelled(manifest_path, manifest)
@@ -3478,6 +3674,8 @@ def _run_guard_impl(
                 # Persist the crash-safe terminal interpretation before the
                 # raw ID leaves this process. A successful response may
                 # replace it, but a process/PC loss leaves INDETERMINATE.
+                if window is not None:
+                    window.request_possible = True
                 _update_manifest_state(
                     manifest_path,
                     manifest,
@@ -3750,29 +3948,53 @@ def run_guard(
     task_verifier: Callable[[str, Path, Mapping[str, Any]], None] = _validate_live_scheduled_task_contract,
 ) -> RunResult:
     path = manifest_path.resolve()
+    window = _LinuxLiveWindow(path, sleeper, now_func) if live and _is_linux() else None
 
     def execute() -> RunResult:
-        try:
-            return _run_guard_impl(
-                path,
-                live=live,
-                transport_factory=transport_factory,
-                sleeper=sleeper,
-                now_func=now_func,
-                binary_observer=binary_observer,
-                time_verifier=time_verifier,
-                task_verifier=task_verifier,
-            )
-        except GuardError as error:
-            if live:
-                _record_live_guard_failure(path, error)
-            raise
+        attempt = 0
+        while True:
+            try:
+                # Each attempt repeats every check from the manifest onwards.
+                return _run_guard_impl(
+                    path,
+                    live=live,
+                    transport_factory=transport_factory,
+                    sleeper=sleeper,
+                    now_func=now_func,
+                    binary_observer=binary_observer,
+                    time_verifier=time_verifier,
+                    task_verifier=task_verifier,
+                    window=window,
+                )
+            except GuardError as error:
+                if window is not None:
+                    retry = window.wait_to_retry(error, attempt)
+                    stopped = window.disarmed_while_waiting()
+                    if stopped is not None:
+                        return stopped
+                    if retry:
+                        attempt += 1
+                        continue
+                if live:
+                    _record_live_guard_failure(path, error)
+                raise
 
     if live:
         # Lock ordering is a public invariant used by the manager:
         # controller.lock -> dispatch.lock -> manifest.lock.
-        with DispatchLock(path):
+        lock = DispatchLock(path)
+        if window is None:
+            lock.__enter__()
+        else:
+            # The manager holds the same lock for a routine sync, and this
+            # one-shot timer does not fire again.
+            stopped = window.acquire(lock)
+            if stopped is not None:
+                return stopped
+        try:
             return execute()
+        finally:
+            lock.__exit__(None, None, None)
     return execute()
 
 

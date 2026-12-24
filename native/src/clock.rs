@@ -1,43 +1,94 @@
 use crate::common::*;
-use std::time::{Duration, Instant};
-fn measure(host: &str) -> R<(f64, f64)> {
-    let path = env("SystemRoot")?.join(r"System32\w32tm.exe");
+use std::{
+    path::Path,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
+#[cfg(test)]
+mod tests;
+
+// Seconds before a w32tm process is stopped.
+const LIMIT: u64 = 6;
+// Different reasons one process may log. Repeats of a reason are never logged.
+const REASONS: usize = 8;
+static LOGGED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn first(logged: &Mutex<Vec<String>>, reason: &str) -> bool {
+    let Ok(mut logged) = logged.lock() else {
+        return false;
+    };
+    let new = logged.len() < REASONS && !logged.iter().any(|r| r == reason);
+    if new {
+        logged.push(reason.into());
+    }
+    new
+}
+/// Logs why the clock was refused. Callers only ever see TIME.
+/// Reasons are fixed codes, so no w32tm output or measured value reaches the log.
+fn refuse(reason: &str) -> &'static str {
+    // A check before installation must not create the log folder.
+    if root().is_ok_and(|r| r.join("logs").is_dir()) && first(&LOGGED, reason) {
+        log("clock", reason);
+    }
+    "TIME"
+}
+/// Delay and offset in seconds from a one-sample w32tm chart.
+fn parse(buf: &str) -> R<(f64, f64)> {
+    check(!buf.to_ascii_lowercase().contains("0x800705b4"), "NO_REPLY")?;
+    let row = buf.lines().last().ok_or("PARSE")?;
+    let cols: Vec<_> = row.split(", ").map(str::trim).collect();
+    check(
+        cols.len() == 5 && cols[..3].iter().all(|s| s.parse::<u64>().is_ok()),
+        "PARSE",
+    )?;
+    let num = |s: &str| s.replace(',', ".").parse::<f64>().map_err(|_| "PARSE");
+    Ok((num(cols[3])?, num(cols[4])?))
+}
+/// Fails with the reason of the last attempt, for the log only.
+fn measure(path: &Path, host: &str) -> R<(f64, f64)> {
+    let mut reason = "NO_REPLY";
     for i in 0..3 {
         if i > 0 {
             std::thread::sleep(Duration::from_secs(i));
         }
+        let start = Instant::now();
         let Ok(out) = output(
-            hidden(&path).args([
+            hidden(path).args([
                 "/stripchart",
                 &format!("/computer:{host}"),
                 "/samples:1",
                 "/rdtsc",
             ]),
-            6,
+            LIMIT,
         ) else {
+            reason = if start.elapsed() >= Duration::from_secs(LIMIT) {
+                "TIMEOUT"
+            } else {
+                "COMMAND"
+            };
             continue;
         };
-        let buf = String::from_utf8_lossy(&out);
-        if buf.to_ascii_lowercase().contains("0x800705b4") {
-            continue;
+        match parse(&String::from_utf8_lossy(&out)) {
+            Err("NO_REPLY") => reason = "NO_REPLY",
+            result => return result,
         }
-        let row = buf.lines().last().ok_or("TIME")?;
-        let cols: Vec<_> = row.split(", ").map(str::trim).collect();
-        check(
-            cols.len() == 5 && cols[..3].iter().all(|s| s.parse::<u64>().is_ok()),
-            "TIME",
-        )?;
-        let num = |s: &str| s.replace(',', ".").parse::<f64>().map_err(|_| "TIME");
-        return Ok((num(cols[3])?, num(cols[4])?));
     }
-    Err("TIME")
+    Err(reason)
 }
-fn offset(a: (f64, f64), b: (f64, f64)) -> R<f64> {
-    for (delay, skew) in [a, b] {
-        check((0.0..=1.0).contains(&delay) && skew.abs() <= 180.0, "TIME")?;
+fn usable((delay, skew): (f64, f64)) -> R<f64> {
+    check((0.0..=1.0).contains(&delay), "DELAY")?;
+    check(skew.abs() <= 180.0, "SKEW")?;
+    Ok(skew)
+}
+/// Needs both sources, each usable and in agreement. The error names every failed source.
+fn offset(windows: R<(f64, f64)>, cloudflare: R<(f64, f64)>) -> Result<f64, String> {
+    match (windows.and_then(usable), cloudflare.and_then(usable)) {
+        (Ok(a), Ok(b)) if (a - b).abs() <= 1.0 => Ok((a + b) / 2.0),
+        (Ok(_), Ok(_)) => Err("DISAGREE".into()),
+        (Err(a), Ok(_)) => Err(format!("WINDOWS_{a}")),
+        (Ok(_), Err(b)) => Err(format!("CLOUDFLARE_{b}")),
+        (Err(a), Err(b)) => Err(format!("WINDOWS_{a}+CLOUDFLARE_{b}")),
     }
-    check((a.1 - b.1).abs() <= 1.0, "TIME")?;
-    Ok((a.1 + b.1) / 2.0)
 }
 fn wall() -> f64 {
     time::OffsetDateTime::now_utc().unix_timestamp_nanos() as f64 / 1e9
@@ -52,11 +103,8 @@ impl Clock {
     pub fn sample() -> R<Self> {
         let tick = Instant::now();
         let base = wall();
-        let data = output(
-            hidden(&env("SystemRoot")?.join(r"System32\w32tm.exe")).args(["/query", "/status"]),
-            6,
-        )
-        .unwrap_or_default();
+        let path = env("SystemRoot")?.join(r"System32\w32tm.exe");
+        let data = output(hidden(&path).args(["/query", "/status"]), LIMIT).unwrap_or_default();
         let s = String::from_utf8_lossy(&data).to_ascii_lowercase();
         let leap = s
             .lines()
@@ -86,9 +134,11 @@ impl Clock {
         let (offset, state) = if sync {
             (0.0, "synchronized")
         } else {
-            let a = std::thread::spawn(|| measure("time.windows.com"));
-            let b = measure("time.cloudflare.com");
-            (offset(a.join().map_err(|_| "TIME")??, b?)?, "corrected")
+            let other = path.clone();
+            let a = std::thread::spawn(move || measure(&other, "time.windows.com"));
+            let b = measure(&path, "time.cloudflare.com");
+            let a = a.join().unwrap_or(Err("THREAD"));
+            (offset(a, b).map_err(|r| refuse(&r))?, "corrected")
         };
         let c = Self {
             offset,
@@ -96,14 +146,23 @@ impl Clock {
             tick,
             base,
         };
-        check(c.stable(), "TIME")?;
+        c.steady()?;
         Ok(c)
     }
     fn stable(&self) -> bool {
         (wall() - self.base - self.tick.elapsed().as_secs_f64()).abs() <= 1.0
     }
+    fn steady(&self) -> R<()> {
+        if self.stable() {
+            Ok(())
+        } else {
+            Err(refuse("WALL_JUMP"))
+        }
+    }
     pub fn current(&self) -> R<i64> {
-        check(self.stable() && self.tick.elapsed().as_secs() < 60, "TIME")?;
+        self.steady()?;
+        // An old sample is routine and only needs a new one, so it is not logged.
+        check(self.tick.elapsed().as_secs() < 60, "TIME")?;
         Ok((wall() + self.offset).floor() as i64)
     }
     pub fn wait(&mut self, until: i64, cancel: impl Fn() -> bool) -> R<()> {
@@ -129,8 +188,8 @@ impl Clock {
 }
 #[test]
 fn bounds() {
-    assert!(offset((1., 180.), (0., 179.)).is_ok());
-    assert!(offset((0., -180.), (0., -180.)).is_ok());
+    assert!(offset(Ok((1., 180.)), Ok((0., 179.))).is_ok());
+    assert!(offset(Ok((0., -180.)), Ok((0., -180.))).is_ok());
     for a in [
         (0., 181.),
         (0., -181.),
@@ -138,6 +197,6 @@ fn bounds() {
         (0., 1.1),
         (0., f64::NAN),
     ] {
-        assert!(offset(a, (0., 0.)).is_err())
+        assert!(offset(Ok(a), Ok((0., 0.))).is_err())
     }
 }

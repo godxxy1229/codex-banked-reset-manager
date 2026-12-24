@@ -1,0 +1,240 @@
+"""Linux status explains a reset that remains but cannot be scheduled in time."""
+
+from __future__ import annotations
+
+import io
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any
+from unittest import mock
+
+import codex_reset_manager as manager
+from tests.test_manager import NOW, FakeServices, credit, set_terminal, write_manifest
+
+
+LATE = "INSUFFICIENT_LEAD_TIME"
+HINT = "Reason: The remaining reset expires too soon to schedule automatic use safely."
+MINIMUM = manager.TASK_START_LEAD_SECONDS + manager.MINIMUM_SCHEDULE_MARGIN_SECONDS
+
+
+class LinuxFake(FakeServices, manager.LinuxServices):
+    supports_approved_cli_cache = False
+
+    def verify_retired(self, job: manager.Job) -> None:
+        if not manager._read_job(job.path).terminal:
+            raise AssertionError("old timer was not retired")
+
+    def maintain_logs(self, path: Path, now: int, rendered: str | None = None) -> bool:
+        return True
+
+
+class LinuxStatusReasonTests(unittest.TestCase):
+    def setUp(self) -> None:
+        platform = mock.patch.object(manager.sys, "platform", "linux")
+        platform.start()
+        self.addCleanup(platform.stop)
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        (self.root / "installers").mkdir()
+        (self.root / "installers" / "install_linux-one.py").write_text("# fake", encoding="utf-8")
+        self.clock = [float(NOW)]
+        self.late = credit("late", NOW + MINIMUM - 1)
+        self.later = credit("later", NOW + 90_000)
+        self.services = LinuxFake(self.root, [self.late, self.later])
+        self.controller = manager.Controller(
+            self.root, services=self.services, now=lambda: self.clock[0]
+        )
+
+    def policy(self) -> dict[str, Any]:
+        return json.loads(self.controller.policy_path.read_text(encoding="utf-8"))
+
+    def edit_policy(self, **changes: Any) -> None:
+        self.controller.policy_path.write_text(
+            json.dumps({**self.policy(), **changes}), encoding="utf-8"
+        )
+
+    def run_cli(self, *argv: str) -> tuple[int, str]:
+        with (
+            mock.patch.object(manager, "Controller", return_value=self.controller),
+            mock.patch.object(manager.sys, "stdout", new_callable=io.StringIO) as output,
+        ):
+            return manager.main(["--root", str(self.root), *argv]), output.getvalue()
+
+    def assert_no_reason(self, status: dict[str, Any]) -> None:
+        self.assertIn("reservationReason", status)
+        self.assertIsNone(status["reservationReason"])
+        self.assertNotIn(HINT, manager._human_status(status))
+
+    def test_remaining_reset_reports_reason_without_changing_other_fields(self) -> None:
+        synced = self.controller.enable()
+        self.assertEqual(synced["reservationReason"], LATE)
+        self.assertEqual(synced["reservationStatus"], "waiting")
+        self.assertEqual(synced["automation"], "on")
+        self.assertIsNone(synced["blockedCode"])
+        self.assertEqual(self.services.created, 0)
+
+        before = self.controller.policy_path.read_bytes()
+        code, output = self.run_cli("status", "--json")
+        status = json.loads(output)
+        self.assertEqual(code, 0)
+        self.assertEqual(status["reservationReason"], LATE)
+        self.assertEqual(set(status), {
+            "automation", "enabled", "nextExpiresAtUtc", "nextProcessAtUtc", "cliStatus",
+            "timeStatus", "lastResult", "reservationStatus", "reservationReason", "blockedCode",
+        })
+        self.assertEqual(status["reservationStatus"], "none")
+        code, output = self.run_cli("status")
+        self.assertEqual(code, 0)
+        self.assertEqual(output.count(HINT), 1)
+        self.assertEqual(self.controller.policy_path.read_bytes(), before)
+
+    def test_scheduled_sync_stays_silent_and_sends_no_notification(self) -> None:
+        self.controller.enable()
+        self.assertEqual(self.run_cli("sync", "--scheduled"), (0, ""))
+        self.assertEqual(self.services.notifications, [])
+
+    def test_exact_margin_is_scheduled_without_reason(self) -> None:
+        self.services.rows = [credit("exact", NOW + MINIMUM)]
+        status = self.controller.enable()
+        self.assertEqual(status["reservationStatus"], "scheduled")
+        self.assert_no_reason(status)
+        self.assert_no_reason(self.controller.bootstrap_status())
+
+    def test_paused_state_is_kept(self) -> None:
+        self.controller.enable()
+        for status in (self.controller.pause(), self.controller.bootstrap_status()):
+            self.assertEqual(status["automation"], "paused")
+            self.assert_no_reason(status)
+
+    def test_no_reset_has_no_reason(self) -> None:
+        self.services.rows = []
+        self.assert_no_reason(self.controller.enable())
+
+    def test_reason_ends_at_expiry_before_the_next_sync(self) -> None:
+        self.controller.enable()
+        self.clock[0] = float(self.late["expiresAt"] - 1)
+        self.assertEqual(self.controller.bootstrap_status()["reservationReason"], LATE)
+        self.clock[0] += 1
+        self.assert_no_reason(self.controller.bootstrap_status())
+        self.assert_no_reason(self.controller.sync())
+        self.services.rows = [self.later]
+        status = self.controller.sync()
+        self.assertEqual(status["reservationStatus"], "scheduled")
+        self.assert_no_reason(status)
+
+    def test_reason_ends_when_the_reset_disappears(self) -> None:
+        self.controller.enable()
+        self.services.rows = [self.later]
+        status = self.controller.sync()
+        self.assertEqual(status["reservationStatus"], "waiting")
+        self.assert_no_reason(status)
+        self.assert_no_reason(self.controller.bootstrap_status())
+
+    def test_earlier_reset_that_appears_too_late_has_the_same_reason(self) -> None:
+        self.services.rows = [self.later]
+        self.controller.enable()
+        self.services.rows = [self.late, self.later]
+        status = self.controller.sync()
+        self.assertEqual(self.policy()["quarantine"][0]["reason"], "EARLIER_CREDIT_TOO_LATE")
+        self.assertEqual(status["reservationReason"], LATE)
+        self.assertEqual(self.controller.bootstrap_status()["reservationReason"], LATE)
+
+    def test_unconfirmed_result_is_not_reported_as_lead_time(self) -> None:
+        for state, failure in (
+            ("INDETERMINATE", "POST_DISPATCH_UNCONFIRMED"),
+            ("NO_ACTION", "POST_DISPATCH_NOTHING_TO_RESET"),
+            ("FAILED", "POST_DISPATCH_NO_CREDIT"),
+        ):
+            with self.subTest(state=state):
+                self.controller.policy_path.unlink(missing_ok=True)
+                for path in self.controller.manifest_dir.glob("*.json"):
+                    path.unlink()
+                self.clock[0] = float(NOW)
+                self.services.rows = [self.later]
+                self.controller.enable()
+                path = Path(self.policy()["currentJob"]["manifestPath"])
+                set_terminal(path, state, failure_code=failure)
+                self.clock[0] = float(self.later["expiresAt"] - 60)
+                self.assert_no_reason(self.controller.bootstrap_status())
+                status = self.controller.sync()
+                self.assertEqual(status["reservationStatus"], "waiting")
+                self.assert_no_reason(status)
+
+    def test_unresolved_entry_takes_precedence_until_absence_is_confirmed(self) -> None:
+        self.controller.enable()
+        late, = self.policy()["quarantine"]
+        other = {
+            **late, "creditIdSha256": "e" * 64, "reason": "INDETERMINATE",
+            "expiresAt": NOW - 1, "absentObservedAtUtc": None,
+        }
+        self.edit_policy(quarantine=[late, other])
+        self.assert_no_reason(self.controller.bootstrap_status())
+        other["absentObservedAtUtc"] = manager._utc_text(NOW)
+        self.edit_policy(quarantine=[late, other])
+        self.assertEqual(self.controller.bootstrap_status()["reservationReason"], LATE)
+        other["expiresAt"] = NOW + 60
+        self.edit_policy(quarantine=[late, other])
+        self.assert_no_reason(self.controller.bootstrap_status())
+
+    def test_cancelled_job_needs_proof_that_nothing_was_sent(self) -> None:
+        cases = (
+            (self.late, 2, "preDispatch", LATE),
+            (self.late, 2, "postDispatch", None),
+            (self.later, 2, "postDispatch", None),
+            (self.late, 1, None, None),
+        )
+        for row, schema, phase, expected in cases:
+            with self.subTest(schema=schema, phase=phase, late=row is self.late):
+                self.controller.policy_path.unlink(missing_ok=True)
+                path = write_manifest(self.root, row, state="DISARMED", schema=schema)
+                if phase is not None:
+                    manifest = json.loads(path.read_text(encoding="utf-8"))
+                    manifest["execution"]["phase"] = phase
+                    path.write_text(json.dumps(manifest), encoding="utf-8")
+                status = self.controller.enable()
+                self.assertEqual(self.policy()["quarantine"][0]["reason"], LATE)
+                self.assertEqual(status["reservationReason"], expected)
+                self.assertEqual(HINT in manager._human_status(status), expected is not None)
+
+    def test_blocked_state_keeps_its_own_explanation(self) -> None:
+        self.controller.enable()
+        at = manager._utc_text(NOW)
+        self.edit_policy(blocked={"code": "ACCOUNT_CHANGED", "atUtc": at})
+        self.assert_no_reason(self.controller.bootstrap_status())
+        self.edit_policy(blocked={"code": LATE, "atUtc": at})
+        status = self.controller.bootstrap_status()
+        self.assertEqual(status["reservationReason"], LATE)
+        text = manager._human_status(status)
+        self.assertNotIn(HINT, text)
+        self.assertEqual(text.count(manager.ERROR_MESSAGES[LATE]), 1)
+
+    def test_unverified_clock_hides_the_reason(self) -> None:
+        self.controller.enable()
+        self.services.time_failure = "TIME_NOT_SYNCHRONIZED"
+        self.assert_no_reason(self.controller.bootstrap_status())
+
+    def test_unreadable_manifest_hides_the_reason(self) -> None:
+        self.controller.enable()
+        policy = self.policy()
+        self.controller.manifest_dir.mkdir(exist_ok=True)
+        (self.controller.manifest_dir / "bad.json").write_text("{}", encoding="utf-8")
+        self.assert_no_reason(self.controller._status_from(policy, None, time_state="unknown"))
+
+    def test_human_output_accepts_status_without_the_new_field(self) -> None:
+        self.controller.enable()
+        status = self.controller.bootstrap_status()
+        del status["reservationReason"]
+        self.assertNotIn("Reason:", manager._human_status(status))
+
+    def test_windows_human_output_is_unchanged(self) -> None:
+        self.controller.enable()
+        status = self.controller.bootstrap_status()
+        with mock.patch.object(manager.sys, "platform", "win32"):
+            self.assertNotIn("Reason:", manager._human_status(status))
+
+
+if __name__ == "__main__":
+    unittest.main()

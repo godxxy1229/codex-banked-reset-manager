@@ -15,6 +15,8 @@ use windows_sys::Win32::{
     System::Threading::{GetCurrentProcess, OpenProcessToken},
 };
 pub const SYNC: &str = "ManagerSync";
+#[cfg(test)]
+mod repeat_probe;
 pub const PREFIX: &str = r"\CodexResetCredit\";
 pub struct Tasks(ITaskFolder);
 pub struct Task {
@@ -169,12 +171,16 @@ fn esc(s: &str) -> String {
         .replace('<', "&lt;")
         .replace('>', "&gt;")
 }
+/// A reservation starts at t-525 and repeats every minute until t-45, so a start
+/// lost to a restart, a late login or a late wake is followed by another one.
+/// The duration ends with the trigger at t-15. It must never stop a running
+/// guard, which may be waiting for the answer to a request.
 pub fn xml(bin: &Path, job: Option<(&Path, i64)>) -> R<String> {
     let who = sid()?;
     let (triggers, extra, limit) = if let Some((_, t)) = job {
         (
             format!(
-                "<TimeTrigger><StartBoundary>{}</StartBoundary><EndBoundary>{}</EndBoundary></TimeTrigger>",
+                "<TimeTrigger><StartBoundary>{}</StartBoundary><EndBoundary>{}</EndBoundary><Repetition><Interval>PT1M</Interval><Duration>PT8M30S</Duration><StopAtDurationEnd>false</StopAtDurationEnd></Repetition></TimeTrigger>",
                 utc(t - 525),
                 utc(t - 15)
             ),
@@ -202,8 +208,100 @@ pub fn xml(bin: &Path, job: Option<(&Path, i64)>) -> R<String> {
 <Actions Context="Author"><Exec><Command>{cmd}</Command><Arguments>{arg}</Arguments><WorkingDirectory>{dir}</WorkingDirectory></Exec></Actions></Task>"#
     ))
 }
+/// The reservation as beta.7 registered it, with a single start.
+#[cfg(test)]
+pub fn beta7_xml(bin: &Path, job: (&Path, i64)) -> R<String> {
+    let xml = xml(bin, Some(job))?;
+    let (head, rest) = xml.split_once("<Repetition>").ok_or("TASK_XML")?;
+    let (_, tail) = rest.split_once("</Repetition>").ok_or("TASK_XML")?;
+    Ok(format!("{head}{tail}"))
+}
+fn child<'a, 'i>(node: roxmltree::Node<'a, 'i>, tag: &str) -> Option<roxmltree::Node<'a, 'i>> {
+    node.children().find(|n| n.has_tag_name(tag))
+}
+/// Every required element exactly once, each optional one at most once, no others.
+fn only(node: roxmltree::Node, required: &[&str], optional: &[&str]) -> bool {
+    let names: Vec<_> = node
+        .children()
+        .filter(|n| n.is_element())
+        .map(|n| n.tag_name().name())
+        .collect();
+    let count = |tag: &&str| names.iter().filter(|n| *n == tag).count();
+    names
+        .iter()
+        .all(|n| required.contains(n) || optional.contains(n))
+        && required.iter().all(|tag| count(tag) == 1)
+        && optional.iter().all(|tag| count(tag) <= 1)
+}
+/// Hours, minutes and seconds of an XML duration. Other forms are rejected.
+fn seconds(text: &str) -> Option<i64> {
+    let mut rest = text.strip_prefix("PT").filter(|s| !s.is_empty())?;
+    let mut total = 0;
+    for (unit, size) in [('H', 3600), ('M', 60), ('S', 1)] {
+        if let Some((n, tail)) = rest.split_once(unit) {
+            if !n.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            total += i64::from(n.parse::<u32>().ok()?) * size;
+            rest = tail;
+        }
+    }
+    rest.is_empty().then_some(total)
+}
+/// The trigger must be the one written by xml(). Windows may reorder elements,
+/// spell a duration differently or write a default value. Nothing else may differ.
+fn repeats_until_cutoff(doc: &roxmltree::Document) -> bool {
+    let Some(trigger) = doc.descendants().find(|n| n.has_tag_name("TimeTrigger")) else {
+        return false;
+    };
+    let Some(repetition) = child(trigger, "Repetition") else {
+        return false;
+    };
+    let length = |tag: &str| {
+        child(repetition, tag)
+            .and_then(|n| n.text())
+            .and_then(seconds)
+    };
+    let default = |node: roxmltree::Node, tag: &str, value: &str| {
+        child(node, tag).is_none_or(|n| n.text() == Some(value))
+    };
+    only(
+        trigger,
+        &["StartBoundary", "EndBoundary", "Repetition"],
+        &["Enabled"],
+    ) && default(trigger, "Enabled", "true")
+        && only(
+            repetition,
+            &["Interval", "Duration"],
+            &["StopAtDurationEnd"],
+        )
+        && default(repetition, "StopAtDurationEnd", "false")
+        && length("Interval") == Some(60)
+        && length("Duration") == Some(525 - 15)
+}
 impl Task {
+    /// Accepts only what this version registers. A native reservation must repeat
+    /// until the cutoff. One of the Python runner, given by legacy, starts once.
     pub fn verify(&self, bin: &Path, job: Option<(&Path, i64)>, legacy: Option<&str>) -> R<()> {
+        self.contract(bin, job, legacy, legacy.is_none())
+    }
+    /// Accepts only a native reservation with a single start, as in beta.7.
+    pub fn verify_beta7(&self, bin: &Path, job: (&Path, i64)) -> R<()> {
+        self.contract(bin, Some(job), None, false)
+    }
+    /// For installation and recovery, which can meet a reservation of this version
+    /// or of beta.7. It must match one of them in full. The guard must use verify.
+    pub fn verify_installed(&self, bin: &Path, job: (&Path, i64)) -> R<()> {
+        self.verify(bin, Some(job), None)
+            .or_else(|code| self.verify_beta7(bin, job).map_err(|_| code))
+    }
+    fn contract(
+        &self,
+        bin: &Path,
+        job: Option<(&Path, i64)>,
+        legacy: Option<&str>,
+        repeating: bool,
+    ) -> R<()> {
         let doc = roxmltree::Document::parse(&self.xml).map_err(|_| "TASK_XML")?;
         let nodes = |tag: &str| doc.descendants().filter(|n| n.has_tag_name(tag)).count();
         let val = |tag: &str| {
@@ -271,9 +369,20 @@ impl Task {
             "TASK_SETTINGS",
         )?;
         if let Some((_, t)) = job {
+            let trigger = if repeating {
+                nodes("Repetition") == 1
+                    && repeats_until_cutoff(&doc)
+                    // Nothing else may stop, restart or remove the task.
+                    && nodes("ExecutionTimeLimit") == 1
+                    && nodes("RestartOnFailure") == 0
+                    && nodes("DeleteExpiredTaskAfter") == 0
+                    && matches!(val("RunOnlyIfIdle"), "" | "false")
+            } else {
+                nodes("Repetition") == 0
+            };
             check(
                 count("Triggers") == Some(1)
-                    && nodes("Repetition") == 0
+                    && trigger
                     && val("AllowStartOnDemand") == "false"
                     && val("WakeToRun") == "true"
                     && val("ExecutionTimeLimit") == "PT15M"
@@ -355,3 +464,5 @@ fn task_contract() {
         assert!(t.verify(bin, job, None).is_err())
     }
 }
+#[cfg(test)]
+mod tests;

@@ -8,12 +8,9 @@ Safety rules kept by this module:
   production ManagerSync or one-shot consume names.
 * Unit files live in $XDG_RUNTIME_DIR/systemd/user and enable/disable always
   add --runtime, so ~/.config/systemd/user is never written.
-* Service stubs only append to marker files in a temporary install root. No
-  unit runs Codex, the guard, or the manager.
-* One-shot timers are scheduled a week ahead, so they never fire. The one
-  exception fires a marker-only shell stub once to check a real trigger.
-* The production contract check needs the exact command line with --live. That
-  unit points at a marker-only script in the temporary root and never runs.
+* Only stubs run. One validates the timer and service identity from inside
+  the service. It imports the validator but never enters the guard, manager
+  or CLI. The contract requires a literal --live argument even for this stub.
 * Cleanup stops, disables, and deletes every unit even after a failure, and a
   SIGALRM deadline bounds the whole test.
 """
@@ -21,6 +18,7 @@ Safety rules kept by this module:
 from __future__ import annotations
 
 import datetime as dt
+import json
 import os
 import re
 import shutil
@@ -250,16 +248,20 @@ class SystemdUserSessionTests(unittest.TestCase):
             "schedule": {"triggerAtUtc": guard._iso_utc(trigger)},
         }
 
-    def _install_contract_service(self, manifest_path: Path) -> None:
-        """Install the production service text around a marker-only runner."""
+    def _install_contract_service(self, manifest_path: Path, *, probe: bool = False) -> None:
+        """Install the production service text around a throwaway runner."""
         runner = self.layout.runners / "codex_reset_guard.py"
         self.assertEqual(runner.parents[1], self.root)
         runner.parent.mkdir(mode=0o700)
-        runner.write_text(
-            f"with open({str(self.job_marker)!r}, 'a') as marker:\n"
-            "    marker.write('ran\\n')\n",
-            encoding="utf-8",
-        )
+        if probe:
+            shutil.copyfile(Path(__file__).with_name("systemd_identity_probe.py"), runner)
+            shutil.copyfile(guard.__file__, runner.with_name("validator.py"))
+        else:
+            runner.write_text(
+                f"with open({str(self.job_marker)!r}, 'a') as marker:\n"
+                "    marker.write('ran\\n')\n",
+                encoding="utf-8",
+            )
         unused = self.root / "unused"
         runtime = installer.RuntimeFiles(
             python=Path(sys.executable).resolve(),
@@ -464,6 +466,27 @@ class SystemdUserSessionTests(unittest.TestCase):
             validate(manifest, live=True)
         self.assertEqual(self._show(self.job_service, "MainPID"), "0")
         self.assertFalse(self.job_marker.exists(), "the contract stub must not have run")
+
+    def test_running_service_verifies_its_own_pid_and_invocation(self) -> None:
+        manifest_path = self.root / "probe.json"
+        self._install_contract_service(manifest_path, probe=True)
+        created = int(time.time())
+        trigger = created + 8
+        manifest_path.write_text(json.dumps({
+            "timer": self.job_timer, "directory": str(self.unit_dir),
+            "manifest": self._armed_manifest(created, trigger),
+        }), encoding="utf-8")
+        self._install_unit(self.job_timer, installer._consume_timer(
+            self.job_service, dt.datetime.fromtimestamp(trigger, dt.timezone.utc)
+        ))
+        installer._systemctl("daemon-reload")
+        installer._systemctl("enable", "--now", self.job_timer)
+        self._wait_for(self.job_marker.exists, "service did not report its identity")
+        result = self.job_marker.read_text(encoding="utf-8")
+        self.assertRegex(result, r"^verified [1-9][0-9]*$")
+        self.assertNotEqual(result, f"verified {os.getpid()}")
+        self._wait_for(lambda: self._show(self.job_service, "ActiveState") == "inactive",
+                       "service did not exit normally")
 
     def test_fired_timer_is_refused_and_does_not_repeat_after_a_restart(self) -> None:
         script = self._stub_script("job-stub", self.job_marker)

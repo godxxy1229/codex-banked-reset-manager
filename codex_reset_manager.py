@@ -33,12 +33,18 @@ from typing import Any, Callable, Mapping, Protocol, Sequence
 
 
 UTC = timezone.utc
-APP_VERSION = "3.0.0-beta.7"
+APP_VERSION = "3.0.0-beta.8"
 REMOVED_BEFORE_DISPATCH = "REMOVED_BEFORE_DISPATCH"
 POLICY_SCHEMA_VERSION = 1
 MINIMUM_SCHEDULE_MARGIN_SECONDS = 600
 TASK_START_LEAD_SECONDS = 345
 WINDOWS_START_LEAD = 525
+INSUFFICIENT_LEAD_TIME = "INSUFFICIENT_LEAD_TIME"
+LEAD_TIME_QUARANTINE_REASONS = {
+    INSUFFICIENT_LEAD_TIME,
+    "EARLIER_CREDIT_TOO_LATE",
+    "CLI_CHANGED_TOO_LATE",
+}
 TERMINAL_STATES = {
     "SUCCEEDED",
     "NO_ACTION",
@@ -2731,6 +2737,45 @@ class Controller:
             issues.append(error.code)
         return {"healthy": not issues, "issues": sorted(set(issues)), "status": status}
 
+    def _reservation_reason(
+        self, policy: Mapping[str, Any], current: Job | None, blocked_code: str | None
+    ) -> str | None:
+        """Explain a remaining reset that was skipped only for lack of lead time.
+
+        Uses the last saved inventory. Any outcome that is still unresolved
+        takes precedence and yields None, as does any unreadable evidence.
+        """
+        if (not policy["enabled"] or current is not None
+                or blocked_code not in {None, INSUFFICIENT_LEAD_TIME}):
+            return None
+        now = self.now()
+        late: set[str] = set()
+        for entry in policy["quarantine"]:
+            expires = entry["expiresAt"]
+            if type(expires) is not int:
+                return None
+            absent = entry["absentObservedAtUtc"] is not None
+            if absent and (now >= expires or entry["reason"] == REMOVED_BEFORE_DISPATCH):
+                continue
+            if entry["reason"] not in LEAD_TIME_QUARANTINE_REASONS:
+                return None
+            if not absent and now < expires:
+                late.add(entry["creditIdSha256"])
+        if not late:
+            return None
+        try:
+            jobs = self._jobs()
+        except ManagerError:
+            return None
+        for job in jobs:
+            # A cancelled job may have reached dispatch first. Schema 1 only
+            # infers its phase, so it cannot prove that nothing was sent.
+            if job.schema_version >= 2 and job.pre_dispatch:
+                continue
+            if job.credit_sha256 in late or (job.state != "SUCCEEDED" and now < job.expires_at):
+                return None
+        return INSUFFICIENT_LEAD_TIME
+
     def _status_from(
         self,
         policy: Mapping[str, Any],
@@ -2769,6 +2814,7 @@ class Controller:
             "timeStatus": time_state,
             "lastResult": policy.get("lastResult"),
             "reservationStatus": reservation,
+            "reservationReason": self._reservation_reason(policy, current, blocked_code),
             "blockedCode": blocked_code,
         }
 
@@ -2824,6 +2870,10 @@ def _human_status(status: Mapping[str, Any]) -> str:
         }.get(status.get("reservationStatus"))
         if reservation:
             lines.append(f"Reservation: {reservation}")
+        # A blocked manager already prints its own explanation below.
+        if (status.get("automation") == "on"
+                and status.get("reservationReason") == INSUFFICIENT_LEAD_TIME):
+            lines.append("Reason: The remaining reset expires too soon to schedule automatic use safely.")
     expires = status.get("nextExpiresAtUtc")
     process = status.get("nextProcessAtUtc")
     if isinstance(expires, str):

@@ -411,6 +411,16 @@ pub(super) unsafe fn exercise(h: HWND) {
     let original = view().data;
     for (name, data) in [
         (
+            "short-lead",
+            json!({"enabled":true, "reservationReason":controller::TOO_LATE,
+            "reservationReasonExpiresAtUtc":"2030-01-01T01:00:00Z"}),
+        ),
+        (
+            "uncertain",
+            json!({"enabled":true, "lastResult":"INDETERMINATE",
+            "lastResultExpiresAtUtc":"2030-01-01T01:00:00Z","lastFailureCode":"LOST"}),
+        ),
+        (
             "on-hold",
             json!({"enabled":true,"blocked":"ACCOUNT","schedule":original["schedule"]}),
         ),
@@ -629,12 +639,16 @@ fn elapsed_window_never_looks_like_a_future_use() {
             ("DISARMED", "PAUSED", "off"),
             ("NO_ACTION", "CUTOFF", "cutoff"),
             ("NO_ACTION", "NOTHING_TO_RESET", "NO_ACTION"),
+            ("NO_ACTION", "ACCOUNT", "notUsed"),
             ("FAILED", "CLI_CHANGED", "FAILED"),
         ] {
             s.data["lastResult"] = json!(result);
             s.data["lastFailureCode"] = json!(code);
             assert!(s.result_line().contains(tr(l, key)));
-            assert_eq!(s.detail_code(), (result == "FAILED").then_some(code));
+            assert_eq!(
+                s.detail_code(),
+                matches!(key, "FAILED" | "notUsed").then_some(code)
+            );
         }
     }
 }
@@ -716,6 +730,30 @@ fn blocked(code: &str, extra: Value) -> View {
     View {
         data,
         ..View::default()
+    }
+}
+
+#[test]
+fn manual_hint_is_quiet_and_never_offered_for_uncertain_use() {
+    for l in 0..5 {
+        let original = View {
+            l,
+            data: json!({"enabled":true}),
+            ..View::default()
+        };
+        let mut s = original.clone();
+        s.data["reservationReason"] = json!(controller::TOO_LATE);
+        s.data["reservationReasonExpiresAtUtc"] = json!("2030-01-01T01:00:00Z");
+        s.msg = "ok";
+        assert_eq!(s.message().0, s.t(controller::TOO_LATE));
+        assert!(s.message().1.contains(s.t("manualCheck")));
+        assert!(s.tooltip().contains(&s.message().1));
+        assert!(s.notice(&original).is_none() && !s.warning());
+        s.data["lastResult"] = json!("INDETERMINATE");
+        assert!(!s.tooltip().contains(s.t("manualCheck")));
+        assert_eq!(s.message().0, s.t("checkHistory"));
+        s.data["state"] = json!("INDETERMINATE");
+        assert!(!s.message().1.contains(s.t("manualCheck")));
     }
 }
 
@@ -958,6 +996,14 @@ fn error_texts_fit_at_common_dpi() {
                     (tr(l, "kept").into(), 14, false, 157),
                     (tr(l, "finishPause").into(), 14, true, 185),
                     (tr(l, "PAUSE_PENDING").into(), 22, true, 428),
+                    (tr(l, controller::TOO_LATE).into(), 22, true, 428),
+                    (tr(l, "checkHistory").into(), 22, true, 428),
+                    (
+                        format!("{} 23:59 · {}", tr(l, "expires"), tr(l, "manualCheck")),
+                        14,
+                        false,
+                        428,
+                    ),
                     (tr(l, "cleanupTitle").into(), 22, true, 428),
                     (tr(l, "pausing").into(), 22, true, 428),
                     (tr(l, "cleanupHint").into(), 14, false, 428),
