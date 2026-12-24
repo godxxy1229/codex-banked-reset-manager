@@ -149,7 +149,7 @@ $app = Join-Path $root "runners\CodexResetManager-$($p.nativeSha256).exe"
 
 The commands above never consume a reset. Other installed commands: `ui`,
 `enable`, `pause`, `check`, `sync --scheduled`, and `uninstall`.
-Only the dedicated, enabled and running one-shot task may dispatch a live request.
+Only the dedicated, enabled and running reservation task may dispatch a live request.
 If another process holds the dispatch or manifest lock at startup, the live
 guard waits without holding either lock, until the cutoff or at most 510 seconds.
 It rechecks the current reservation and policy before continuing. This wait

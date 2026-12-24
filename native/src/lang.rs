@@ -424,7 +424,7 @@ pub fn tr(l: usize, k: &str) -> &'static str {
         ],
         "notUsed" => [
             "Reset not used",
-            "초기화권 미사용",
+            "초기화 미사용",
             "未使用",
             "未使用重置",
             "未使用重設",
