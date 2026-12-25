@@ -111,7 +111,7 @@ impl Clock {
             .find(|l| !l.trim().is_empty())
             .and_then(|l| l.split_once(':'))
             .and_then(|(_, v)| v.trim().chars().next());
-        let sync = matches!(leap, Some('0' | '1' | '2'))
+        let sync = matches!(leap, Some('0'..='2'))
             && s.lines().any(|l| {
                 l.split_once(':').is_some_and(|(_, v)| {
                     let v = v.trim();
