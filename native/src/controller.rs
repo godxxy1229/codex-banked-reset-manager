@@ -14,7 +14,7 @@ use std::{
 };
 
 #[cfg(test)]
-mod pause_tests;
+pub(crate) mod pause_tests;
 
 mod repin;
 #[cfg(test)]
@@ -23,7 +23,7 @@ pub(crate) use repin::refresh_live;
 
 pub const REMOVED: &str = "REMOVED_BEFORE_DISPATCH";
 pub const TOO_LATE: &str = "INSUFFICIENT_LEAD_TIME";
-// A sync holds controller.lock while it checks the account.
+// Only local state transitions and writing a request need to exclude pause.
 const PAUSE_WAIT: Duration = Duration::from_secs(10);
 const PAUSE_POLL: Duration = Duration::from_millis(100);
 
@@ -392,6 +392,12 @@ fn finish_pause(p: &mut Value, tasks: R<&impl JobTasks>, explicit: bool) -> R<bo
         )?;
         inventory_of(&list, Some(&j))?;
         let execution = &j.data["execution"];
+        // Enrollment binds PREPARED before registering a task. A power loss
+        // in between cannot have sent anything. Reject partially changed records.
+        let prepared = j.data["armed"] == false
+            && j.data["state"] == "PREPARED"
+            && execution
+                == &json!({"phase":"preDispatch","result":null,"terminalAt":null,"failureCode":null});
         let interrupted = j.data["armed"] == false
             && j.data["state"] == "DISARMED"
             && execution["result"] == "DISARMED"
@@ -399,7 +405,7 @@ fn finish_pause(p: &mut Value, tasks: R<&impl JobTasks>, explicit: bool) -> R<bo
         check(
             j.cancel_matches()
                 && execution["phase"] == "preDispatch"
-                && (j.pristine() || interrupted),
+                && (j.pristine() || prepared || interrupted),
             "MISSING_TASK",
         )?;
     }
@@ -432,6 +438,18 @@ fn lock_within(path: &Path, limit: Duration) -> R<File> {
         }
     }
 }
+/// A guard owns dispatch.lock, but pause can still revoke its consent.
+pub(crate) fn begin_send(j: &Job, expected: &Value) -> R<File> {
+    // No controller waits for dispatch.lock. Only hold the controller until
+    // the request has been written, never while waiting for the reply.
+    let controller = lock_within(&state("controller.lock")?, PAUSE_WAIT)?;
+    check(!j.cancelled(), "CANCELLED")?;
+    let disk = read(&policy()?)?;
+    check(disk["enabled"] == true, "CANCELLED")?;
+    check(disk == *expected && read(&j.path)? == j.data, "JOB")?;
+    Ok(controller)
+}
+
 /// Success means that automatic use is off. When the guard is still at work,
 /// status reports pausePending until a later pause or scheduled sync cleans up.
 pub fn pause() -> R<()> {
@@ -456,7 +474,13 @@ fn pause_with<T: JobTasks>(
     // Nothing else is held during this wait.
     let _controller = lock_within(&state("controller.lock")?, limit)?;
     let mut p = load()?;
-    if p["enabled"] != false {
+    // Never wait for a guard or an in-flight sync. An explicit pause while
+    // enable is verifying a still-paused policy must invalidate its snapshot.
+    let dispatch = lock(&state("dispatch.lock")?);
+    if p["enabled"] == false && matches!(dispatch, Err("BUSY")) {
+        p["pauseRevision"] = json!(uuid::Uuid::new_v4().to_string());
+        store(&mut p)?;
+    } else if p["enabled"] != false {
         p["enabled"] = json!(false);
         store(&mut p)?;
     }
@@ -466,7 +490,7 @@ fn pause_with<T: JobTasks>(
     // Cancel first, so a guard at work stops even if the scheduler fails.
     request_cancel(&j)?;
     // One attempt only. The guard can own this lock for several minutes.
-    match lock(&state("dispatch.lock")?) {
+    match dispatch {
         Ok(_dispatch) => finish_pause(&mut p, open().as_ref().map_err(|&e| e), true).map(|_| ()),
         Err("BUSY") => disable_job_task(&open()?, &j).map(|_| ()),
         Err(code) => Err(code),
@@ -545,7 +569,43 @@ fn reconcile(p: &mut Value, tasks: &Tasks, j: &mut Job, rows: &[Credit], t: i64)
     store(p)?;
     Ok(false)
 }
+// dispatch.lock still excludes other syncs, installations and guards while
+// external reads are in progress. Pause only needs controller.lock to revoke
+// consent. Never publish even an error from a stale inspection after a pause.
+struct SyncLock(Option<File>);
+
+impl SyncLock {
+    fn acquire() -> R<Self> {
+        Ok(Self(Some(lock(&state("controller.lock")?)?)))
+    }
+    fn query<T>(&mut self, job: Option<&Job>, read_remote: impl FnOnce() -> R<T>) -> R<T> {
+        self.query_with(job, load, read_remote)
+    }
+    fn query_with<T>(
+        &mut self,
+        job: Option<&Job>,
+        policy_on_disk: impl Fn() -> R<Value>,
+        read_remote: impl FnOnce() -> R<T>,
+    ) -> R<T> {
+        let before = policy_on_disk()?;
+        let cancelled = job.map(Job::cancelled);
+        drop(self.0.take().ok_or("BUSY")?);
+        let result = read_remote();
+        let controller = lock_within(&state("controller.lock")?, PAUSE_WAIT)?;
+        check(policy_on_disk()? == before, "BUSY")?;
+        if let Some(j) = job {
+            check(
+                Some(j.cancelled()) == cancelled && read(&j.path)? == j.data,
+                "BUSY",
+            )?;
+        }
+        self.0 = Some(controller);
+        result
+    }
+}
+
 fn enroll(
+    sync: &mut SyncLock,
     p: &mut Value,
     tasks: &Tasks,
     c: &Clock,
@@ -573,7 +633,9 @@ fn enroll(
         tasks.register(&j.name, &xml(&bin, Some((&j.path, j.t)))?)?;
         j.verify(tasks, &bin)?;
         notify(Stage::Confirming);
-        let confirmed = session.confirm(text(p, "accountEmailSha256")?, &candidate.target)?;
+        let confirmed = sync.query(Some(&j), || {
+            session.confirm(text(p, "accountEmailSha256")?, &candidate.target)
+        })?;
         check(
             !barrier(&mut p.clone(), &confirmed, c.current()?)?,
             "QUARANTINE",
@@ -588,14 +650,14 @@ fn enroll(
         j.data["armed"] = json!(true);
         j.save()
     })();
-    if result.is_err() {
+    if result.is_err() && sync.0.is_some() {
         let _ = tasks.disable(&j.name);
         j.finish("DISARMED", "ENROLLMENT", false)?;
         clear(p)
     }
     result
 }
-fn update(p: &mut Value, enable: bool, notify: &dyn Fn(Stage)) -> R<()> {
+fn update(sync: &mut SyncLock, p: &mut Value, enable: bool, notify: &dyn Fn(Stage)) -> R<()> {
     let tasks = Tasks::open(false)?;
     tasks.get(SYNC)?.verify(&exe()?, None, None)?;
     let mut current = Job::from(p)?;
@@ -605,7 +667,9 @@ fn update(p: &mut Value, enable: bool, notify: &dyn Fn(Stage)) -> R<()> {
         .map(|j| lock(&j.path.with_extension("json.lock")))
         .transpose()?;
     notify(Stage::Verifying);
-    let (mut session, (pin, account, rows, c)) = inspect_session(p)?;
+    let (mut session, (pin, account, rows, c)) =
+        sync.query(current.as_ref(), || inspect_session(p))?;
+    tasks.get(SYNC)?.verify(&exe()?, None, None)?;
     if enable {
         p["enabled"] = json!(true)
     }
@@ -617,9 +681,11 @@ fn update(p: &mut Value, enable: bool, notify: &dyn Fn(Stage)) -> R<()> {
     {
         // A valid task can keep its original trigger, even inside the
         // minimum lead time for creating a brand new reservation.
-        if j.data["runtime"] != pin && trust::pinned(&j.data["runtime"]).is_err() {
+        if j.data["runtime"] != pin
+            && sync.query(Some(j), || Ok(trust::pinned(&j.data["runtime"]).is_err()))?
+        {
             notify(Stage::Confirming);
-            repin::confirm(p, j, &tasks, &mut session, &c, &pin, None)?;
+            repin::confirm(p, j, &tasks, &mut session, &c, &pin, sync)?;
         }
         return Ok(());
     }
@@ -627,7 +693,7 @@ fn update(p: &mut Value, enable: bool, notify: &dyn Fn(Stage)) -> R<()> {
     if !barrier(p, &rows, c.current()?)?
         && let Some(next) = earliest(&rows)?
     {
-        enroll(p, &tasks, &c, next, &mut session, notify)?
+        enroll(sync, p, &tasks, &c, next, &mut session, notify)?
     }
     Ok(())
 }
@@ -661,16 +727,16 @@ fn transient_read_cannot_downgrade_a_hard_stop() {
     }
 }
 pub fn sync(enable: bool, notify: &dyn Fn(Stage)) -> R<()> {
-    let _controller = lock(&state("controller.lock")?)?;
+    let mut controller = SyncLock::acquire()?;
     let _dispatch = lock(&state("dispatch.lock")?)?;
     let mut p = load()?;
     if !enable && p["enabled"] == false {
         return resume_pause(&mut p, || Tasks::open(false));
     }
     let previous = p["blocked"].clone();
-    let res = update(&mut p, enable, notify);
+    let res = update(&mut controller, &mut p, enable, notify);
     if let Err(code) = res {
-        if code == "BUSY" {
+        if code == "BUSY" || controller.0.is_none() {
             return res;
         }
         p["blocked"] = next_block(previous, code);

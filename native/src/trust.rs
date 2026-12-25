@@ -1,4 +1,4 @@
-use crate::common::*;
+use crate::{common::*, server::Outcome};
 use serde_json::{Value, json};
 use std::{
     fs::{File, OpenOptions},
@@ -127,28 +127,7 @@ fn schema(exe: &Path) -> R<()> {
             && req.iter().all(|k| k == "creditId" || k == "idempotencyKey"),
         "SCHEMA",
     )?;
-    let outcome = &r["properties"]["outcome"];
-    let o = if let Some(k) = outcome["$ref"].as_str() {
-        r.pointer(k.strip_prefix('#').ok_or("SCHEMA")?)
-            .ok_or("SCHEMA")?
-    } else {
-        outcome
-    };
-    let mut names = Vec::new();
-    for row in o["oneOf"]
-        .as_array()
-        .map(Vec::as_slice)
-        .unwrap_or(std::slice::from_ref(o))
-    {
-        for val in row["enum"].as_array().ok_or("SCHEMA")? {
-            names.push(val.as_str().ok_or("SCHEMA")?)
-        }
-    }
-    names.sort();
-    check(
-        names == ["alreadyRedeemed", "noCredit", "nothingToReset", "reset"],
-        "SCHEMA",
-    )?;
+    consume_schema(&r)?;
     let d = &l["definitions"];
     let s = &d["RateLimitResetCreditsSummary"]["properties"];
     let c = &d["RateLimitResetCredit"]["properties"];
@@ -162,6 +141,62 @@ fn schema(exe: &Path) -> R<()> {
             && !c["resetType"].is_null(),
         "SCHEMA",
     )
+}
+
+fn consume_schema(r: &Value) -> R<()> {
+    // The CLI can omit additionalProperties. Only the declared result field
+    // is supported, even if a future CLI marks another field optional.
+    check(
+        r["type"] == "object"
+            && r["required"] == json!(["outcome"])
+            && r.get("additionalProperties").is_none_or(|v| v == false)
+            && ["patternProperties", "$ref", "allOf", "anyOf", "oneOf", "if"]
+                .iter()
+                .all(|key| r.get(key).is_none()),
+        "SCHEMA",
+    )?;
+    let field = Outcome::field(&r["properties"]).ok_or("SCHEMA")?;
+    let outcome = match field.get("$ref") {
+        Some(reference) => {
+            check(
+                field.get("type").is_none_or(|t| t == "string")
+                    && field.get("enum").is_none()
+                    && field.get("oneOf").is_none(),
+                "SCHEMA",
+            )?;
+            let local = reference
+                .as_str()
+                .and_then(|s| s.strip_prefix('#'))
+                .ok_or("SCHEMA")?;
+            r.pointer(local).ok_or("SCHEMA")?
+        }
+        None => field,
+    };
+    let variants = match outcome.get("oneOf") {
+        Some(rows) => {
+            check(
+                outcome.get("enum").is_none() && outcome.get("type").is_none_or(|t| t == "string"),
+                "SCHEMA",
+            )?;
+            rows.as_array().ok_or("SCHEMA")?.as_slice()
+        }
+        None => std::slice::from_ref(outcome),
+    };
+    let mut names = Vec::new();
+    for row in variants {
+        check(row.get("type").is_none_or(|t| t == "string"), "SCHEMA")?;
+        let values = row["enum"]
+            .as_array()
+            .filter(|v| !v.is_empty())
+            .ok_or("SCHEMA")?;
+        for val in values {
+            names.push(val.as_str().ok_or("SCHEMA")?)
+        }
+    }
+    names.sort_unstable();
+    let mut supported = Outcome::VALUES.map(|(name, _)| name);
+    supported.sort_unstable();
+    check(names == supported, "SCHEMA")
 }
 // A validated handle is scoped to ONE check, never kept by the tray. Disallow
 // both writes and delete/rename, including through another link to this file.
@@ -285,4 +320,81 @@ fn versions() {
         assert!(!stable(s))
     }
     assert!(stable("0.144.1"))
+}
+
+#[cfg(test)]
+mod consume_tests {
+    use super::*;
+
+    fn response() -> Value {
+        json!({
+            "type":"object", "required":["outcome"],
+            "properties":{"outcome":{"type":"string",
+                "enum":["reset","alreadyRedeemed","noCredit","nothingToReset"]}}
+        })
+    }
+
+    #[test]
+    fn accepts_inline_and_referenced_outcomes() {
+        let mut r = response();
+        assert_eq!(consume_schema(&r), Ok(()));
+        r["additionalProperties"] = json!(false);
+        r["definitions"]["Outcome"] = r["properties"]["outcome"].take();
+        r["properties"]["outcome"] = json!({"$ref":"#/definitions/Outcome"});
+        assert_eq!(consume_schema(&r), Ok(()));
+        r["definitions"]["Outcome"] = json!({"oneOf":[
+            {"type":"string","enum":["reset"]},
+            {"type":"string","enum":["nothingToReset","noCredit","alreadyRedeemed"]}
+        ]});
+        assert_eq!(consume_schema(&r), Ok(()));
+        r["definitions"]["Outcome"]["oneOf"][0]["enum"] = json!(["reset", "future"]);
+        assert_eq!(consume_schema(&r), Err("SCHEMA"));
+    }
+
+    #[test]
+    fn rejects_extra_or_missing_fields_before_dispatch() {
+        let mut r = response();
+        r["properties"]["requestId"] = json!({"type":"string"});
+        assert_eq!(consume_schema(&r), Err("SCHEMA"));
+        r["required"] = json!(["outcome", "requestId"]);
+        assert_eq!(consume_schema(&r), Err("SCHEMA"));
+        let mut r = response();
+        r.as_object_mut().unwrap().remove("required");
+        assert_eq!(consume_schema(&r), Err("SCHEMA"));
+        for required in [
+            json!([]),
+            json!(["requestId"]),
+            json!(["outcome", "requestId"]),
+            json!(["outcome", "outcome"]),
+        ] {
+            r["required"] = required;
+            assert_eq!(consume_schema(&r), Err("SCHEMA"));
+        }
+        for (key, value) in [
+            ("properties", json!({})),
+            ("type", json!("array")),
+            ("additionalProperties", json!(true)),
+            ("patternProperties", json!({".*":{"type":"string"}})),
+            ("allOf", json!([{"required":["requestId"]}])),
+        ] {
+            let mut r = response();
+            r[key] = value;
+            assert_eq!(consume_schema(&r), Err("SCHEMA"));
+        }
+    }
+
+    #[test]
+    fn rejects_unsupported_or_incomplete_outcomes() {
+        for unsupported in [
+            json!({"$ref":"#/definitions/Missing"}),
+            json!({"enum":["reset","alreadyRedeemed","noCredit"]}),
+            json!({"enum":["reset","alreadyRedeemed","noCredit","future"]}),
+            json!({"enum":["reset","alreadyRedeemed","noCredit","nothingToReset","reset"]}),
+            json!({"enum":["reset","alreadyRedeemed","noCredit",null]}),
+        ] {
+            let mut r = response();
+            r["properties"]["outcome"] = unsupported;
+            assert_eq!(consume_schema(&r), Err("SCHEMA"));
+        }
+    }
 }

@@ -151,6 +151,127 @@ fn focus_returns_without_landing_on_start_or_pause() {
     assert_eq!(landing(3, true, |id| id == 3), Some(3));
 }
 #[test]
+fn scrolling_removes_clipped_buttons_from_keyboard_activation_but_tab_reveals_them() {
+    for scale in SCALES {
+        let mut s = open(scale, 320);
+        let client = s.rect(0, 0, W, s.target());
+        let bounds = |s: &View, y| {
+            let top = s.px(y - s.scroll);
+            RECT {
+                left: s.px(18),
+                right: s.px(221),
+                top,
+                bottom: top + s.px(39),
+            }
+        };
+        for (id, y) in [
+            (4, 390),
+            (5, 390),
+            (8, 432),
+            (6, 432),
+            (7, 432),
+            (6, 432),
+            (8, 432),
+            (5, 390),
+            (4, 390),
+        ] {
+            let r = bounds(&s, y);
+            s.scroll += nudge(r.top, r.bottom, s.px(TOP), client.bottom, scale);
+            s.clamp_scroll();
+            assert!(in_view(&s, id, bounds(&s, y), client));
+        }
+        for step in [page_step(&s), wheel_step(120)] {
+            s.scroll = s.overflow();
+            assert!(in_view(&s, 7, bounds(&s, 432), client));
+            while s.scroll > 0 {
+                s.scroll = (s.scroll - step).max(0);
+            }
+            let usable = |id| {
+                in_view(
+                    &s,
+                    id,
+                    if id == 3 {
+                        s.rect(321, 142, 112, 34)
+                    } else {
+                        bounds(&s, 432)
+                    },
+                    client,
+                )
+            };
+            assert!(!usable(7));
+            assert_eq!(landing(7, false, usable), Some(3));
+        }
+        let mut r = bounds(&s, 390);
+        r.top = client.bottom;
+        assert!(!in_view(&s, 4, r, client));
+        r.top = s.px(TOP - 39);
+        r.bottom = s.px(TOP);
+        assert!(!in_view(&s, 4, r, client));
+        r.bottom += 1;
+        assert!(in_view(&s, 4, r, client));
+        s.details = false;
+        assert!(!in_view(&s, 4, r, client));
+        s.setup = true;
+        assert!(in_view(&s, 8, s.rect(163, 83, 126, 31), client));
+    }
+}
+
+#[test]
+fn high_contrast_disabled_controls_use_system_gray_and_a_distinct_outline() {
+    for (bg, fg) in [(0, 0xffffff), (0xffffff, 0)] {
+        for gray in [bg, fg, 0x808080] {
+            let colors = Colors {
+                bg,
+                fg,
+                sub: fg,
+                line: fg,
+                edge: fg,
+                good: fg,
+                warn: fg,
+                dark: false,
+                accent: 0xff00,
+                white: 0,
+                contrast_disabled: Some(gray),
+            };
+            for id in [1, 2, 4, 7] {
+                let ink = if gray == bg { fg } else { gray };
+                assert_eq!(colors.button(id, true, true, true), (bg, ink, ink, PS_DASH));
+                assert_eq!(
+                    colors.button(id, false, true, false),
+                    (bg, ink, ink, PS_DASH)
+                );
+                assert_eq!(colors.button(id, false, false, false).3, PS_SOLID);
+                assert_eq!(
+                    colors.button(id, true, false, false),
+                    (colors.accent, colors.accent, colors.white, PS_SOLID)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn paused_timing_is_read_once_in_each_language_with_or_without_details() {
+    for l in 0..5 {
+        for details in [false, true] {
+            let mut s = View {
+                l,
+                details,
+                data: json!({"enabled":false}),
+                ..View::default()
+            };
+            assert_eq!(s.status_line(), tr(l, "resumeHint"));
+            assert_eq!(s.spoken().matches(tr(l, "resumeHint")).count(), 1);
+            assert!(s.spoken().contains(tr(l, "pausedHint")));
+            s.data["pausePending"] = json!(true);
+            assert!(!s.spoken().contains(tr(l, "resumeHint")));
+            s.data = sample();
+            assert!(!s.spoken().contains(tr(l, "resumeHint")));
+        }
+    }
+}
+
+#[test]
 fn setup_text_reaches_screen_readers() {
     for l in 0..5 {
         for code in ["NO_CLI", "CLI_VERSION", "CLI_PATH", "MIGRATION"] {

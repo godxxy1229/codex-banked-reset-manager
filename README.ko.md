@@ -4,9 +4,9 @@ Codex에 저장된 [사용 한도 초기화 항목(banked reset)](https://help.o
 
 **Usage limit resets**에서 가장 먼저 만료되는 항목을 예약합니다. 새로 구매하지 않습니다.
 
-[Windows x64 다운로드 · v3.0.0-beta.10][release] · [English](README.md)
+[Windows x64 다운로드 · v3.0.0-beta.11][release] · [English](README.md)
 
-**베타 10**에서는 Codex CLI 업데이트 후에도 검증을 통과하면 Windows 예약 시각을 유지합니다. 트레이에서 일시정지에 실패하면 자동 사용이 켜져 있는지 알려 줍니다. Linux는 일시적인 systemd 연결 장애에서 기존 예약을 보호합니다.
+**베타 11**에서는 Windows에서 일시정지가 완료되면 새 사용 요청을 보내지 않습니다. 예약이 해제되거나 동기화가 늦어지면 관리창에서 이유를 확인할 수 있습니다. Linux 업데이트 도중 자동 사용을 꺼도 그 선택이 유지됩니다.
 
 ![10시 만료 항목을 9시 55분에 사용하도록 예약한 Windows 관리창 예시](docs/images/manager-native-ko.png)
 
@@ -42,6 +42,23 @@ Windows 11 ARM64에서는 같은 x64 앱을 에뮬레이션으로 실행합니�
 ![일시정지에 실패한 뒤 자동 사용이 여전히 켜져 있음을 알리는 화면](docs/images/manager-native-pause-failed-ko.png)
 
 <details>
+<summary>Windows · 예약이 사라졌거나 동기화가 늦어진 경우</summary>
+
+**예약 해제**는 사용 요청을 보내기 전에 해당 항목이 Codex 목록에서 사라졌다는 뜻입니다. 사용 여부는 Codex 내역에서 확인하세요. 새 예약이 생기면 새 사용 예정 시각이 먼저 표시됩니다.
+
+![Codex 목록에서 항목이 사라져 예약이 해제된 화면](docs/images/manager-native-removed-ko.png)
+
+**자동 사용 보류**가 표시되면 이전 항목이 다시 나타났을 수 있습니다. 중복 사용을 방지하기 위해 자동으로 다시 예약하지 않습니다. Codex 사용 내역을 확인하세요.
+
+![이전 항목이 다시 보일 때 자동 사용을 보류한 화면](docs/images/manager-native-reappeared-ko.png)
+
+**동기화 지연**은 마지막 동기화 성공 후 1시간 이상 지났을 때 표시됩니다. 로그인하거나 절전 모드에서 복귀한 뒤에는 다음 확인을 위해 30분을 기다립니다. 이 안내로 예약을 취소하거나 알림을 보내지 않습니다. 바로 확인하려면 **예약 새로고침**(F5)을 누르세요.
+
+![마지막 동기화 성공 시각과 새로고침 방법을 안내하는 화면](docs/images/manager-native-delayed-ko.png)
+
+</details>
+
+<details>
 <summary>Windows · 예약 상태, 일시정지 및 로그 보기</summary>
 
 **예약할 시간이 부족합니다**가 표시되면 Codex에서 직접 사용할 수 있는지 확인하세요. 새 예약을 만들려면 만료까지 Windows에서는 18분 45초, Linux에서는 15분 45초의 여유가 필요합니다. 이 안내는 추가 알림을 띄우지 않습니다.
@@ -72,7 +89,7 @@ Windows 기본 제목 표시줄과 무채색 초기화 시계 아이콘을 사�
 
 ![상태 확인과 자동 사용 시작 버튼이 있는 일시정지 화면](docs/images/manager-native-paused-ko.png)
 
-**상세 정보**를 펼치면 마지막 동기화 성공 시각과 처리 결과, 오류 코드를 확인할 수 있습니다. 펼침·접기 효과는 Windows 애니메이션 설정을 따릅니다. 화면이 좁으면 마우스 휠이나 Page Up, Page Down, Tab으로 하단 버튼까지 이동할 수 있습니다. 점검 중에 다른 곳으로 이동하지 않으면 작업 후 원래 버튼으로 포커스가 돌아옵니다.
+**상세 정보**를 펼치면 마지막 동기화 성공 시각과 처리 결과, 오류 코드를 확인할 수 있습니다. 펼침·접기 효과는 Windows 애니메이션 설정을 따릅니다. 화면이 좁으면 마우스 휠이나 Page Up, Page Down, Tab으로 하단 버튼까지 이동할 수 있습니다. 스크롤로 선택한 버튼이 가려지면 포커스가 화면 안의 버튼으로 이동합니다.
 
 ![마지막으로 동기화에 성공한 시각과 결과를 보여주는 상세 정보 화면](docs/images/manager-native-details-ko.png)
 
@@ -95,6 +112,10 @@ Windows 기본 제목 표시줄과 무채색 초기화 시계 아이콘을 사�
 - 설치한 앱의 실행 파일이 사라졌다면 먼저 보안 프로그램의 격리 여부를 확인하세요. 복구하려면 **이전에 설치한 파일과 SHA-256이 같은 설치본**이 필요합니다. 다른 버전으로 덮어쓰지 않습니다.
 
 ![원래 실행 파일과 일치하는 설치본으로 복구할 수 있는 화면](docs/images/manager-native-runner-ko.png)
+
+**실행 파일 복원**은 누락된 파일만 복원합니다. **이미 켜진 예약은 즉시 실행될 수 있습니다.** 동기화 작업이 없거나 꺼져 있다면 파일 복원 후 설치 화면을 다시 열어 **업데이트**를 진행하세요. 베타 11부터 설치할 때 현재 버전과 직전 버전의 복구용 파일을 로컬에 보관합니다.
+
+![누락된 동기화 작업을 만들지 않고 실행 파일만 복원하는 화면](docs/images/manager-native-file-only-ko.png)
 
 설치가 중단되면 **복구 점검**을 누르세요. 설정과 예약 작업을 변경하지 않고 백업 상태를 확인합니다. **복구**를 누른 뒤 확인창에 표시된 사용 예정 시각이 기존 예약과 일치할 때만 진행하세요. [자세한 복구 안내](native/README.md#한국어-복구-안내)
 
@@ -123,7 +144,9 @@ systemd 조회 시간이 초과되면 기존 예약을 유지합니다. 실행 �
 
 **전송 전에 중단된 예약**이 만료되고 목록에서 사라지면 계정, CLI와 이전 작업의 종료 상태를 확인한 후 다음 항목을 예약할 수 있습니다. 작업 정의 검사 실패(`PRE_DISPATCH_TASK_CONTRACT`)라면 원인을 해결한 뒤 직접 `~/.local/bin/codex-reset-manager enable`을 실행해야 합니다. 전송 여부가 불명확한 항목은 다시 사용하지 않습니다.
 
-[베타 10 소스 압축 파일][source]을 받아 압축을 풉니다. 처음 설치할 때는 프로젝트 폴더에서 `sudo` 없이 다음 명령을 실행하세요.
+업데이트 도중 일시정지하거나 예약이 바뀌면 설치를 중단하고 최신 상태를 보존합니다. systemd에 연결할 수 없으면 연결을 복구한 뒤 설치를 다시 실행하세요. Python이 교체된 경우, 전송 전 실패한 과거 작업의 종료 상태와 기존 실행 명령을 확인할 수 있어야 다음 예약으로 넘어갈 수 있습니다.
+
+[베타 11 소스 압축 파일][source]을 받아 압축을 풉니다. 처음 설치할 때는 프로젝트 폴더에서 `sudo` 없이 다음 명령을 실행하세요.
 
 ```sh
 sh setup-linux.sh
@@ -147,7 +170,7 @@ sh setup-linux.sh
 
 예약한 항목을 미리 직접 사용하면 30분마다 또는 **예약 새로고침**을 누를 때 목록에서 사라진 것을 확인하고 다음 사용 가능한 항목을 예약합니다.
 
-[release]: https://github.com/godxxy1229/codex-banked-reset-manager/releases/tag/v3.0.0-beta.10
-[source]: https://github.com/godxxy1229/codex-banked-reset-manager/archive/refs/tags/v3.0.0-beta.10.tar.gz
-[exe]: https://github.com/godxxy1229/codex-banked-reset-manager/releases/download/v3.0.0-beta.10/CodexResetManager-x64.exe
-[checksums]: https://github.com/godxxy1229/codex-banked-reset-manager/releases/download/v3.0.0-beta.10/SHA256SUMS.txt
+[release]: https://github.com/godxxy1229/codex-banked-reset-manager/releases/tag/v3.0.0-beta.11
+[source]: https://github.com/godxxy1229/codex-banked-reset-manager/archive/refs/tags/v3.0.0-beta.11.tar.gz
+[exe]: https://github.com/godxxy1229/codex-banked-reset-manager/releases/download/v3.0.0-beta.11/CodexResetManager-x64.exe
+[checksums]: https://github.com/godxxy1229/codex-banked-reset-manager/releases/download/v3.0.0-beta.11/SHA256SUMS.txt

@@ -16,6 +16,11 @@ use uuid::Uuid;
 
 // The task starts at t-525 and nothing may be sent from t-15 onwards.
 const WAIT_LIMIT: Duration = Duration::from_secs(510);
+// A verified correction can put the first trigger up to 180 seconds early.
+const MAX_RUN: Duration = Duration::from_secs(510 + 180);
+// Server owns a write/delete-denying CLI handle. Bridge only one adjacent
+// slot, and only if this session opened and answered promptly.
+const REUSE_LIMIT: Duration = Duration::from_secs(20);
 const POLL: Duration = Duration::from_millis(250);
 // Seconds between attempts after a transient failure. The last one repeats.
 const RETRY_DELAYS: [u64; 5] = [2, 5, 10, 20, 30];
@@ -84,12 +89,19 @@ trait Io {
     fn policy(&mut self) -> R<Value>;
     fn sample(&mut self) -> R<()>;
     fn current(&mut self) -> R<i64>;
-    fn wait(&mut self, until: i64, cancel: &dyn Fn() -> bool) -> R<()>;
+    fn wait(&mut self, until: i64, deadline: Duration, cancel: &dyn Fn() -> bool) -> R<()>;
     fn open(&mut self, pin: &Value) -> R<Self::Session>;
-    fn refresh_cli(&mut self, j: &mut Job, p: &Value) -> R<()>;
+    fn check_pin(&mut self, s: &Self::Session, pin: &Value) -> R<()>;
+    fn refresh_cli(&mut self, j: &mut Job, p: &Value) -> Result<(), Fault>;
     fn list(&mut self, s: &mut Self::Session, account: &str) -> R<Vec<Credit>>;
-    /// Ends the session, whatever the response was.
-    fn consume(&mut self, s: Self::Session, c: &Credit, target: &Value, key: Uuid) -> R<Outcome>;
+    fn consume(
+        &mut self,
+        s: &mut Self::Session,
+        c: &Credit,
+        target: &Value,
+        key: Uuid,
+        permit: File,
+    ) -> R<Outcome>;
     fn disable(&mut self, j: &Job) -> R<()>;
     fn finish(&mut self, j: &mut Job, state: &str, reason: &str, sent: bool) -> R<()> {
         j.finish(state, reason, sent)
@@ -123,20 +135,38 @@ impl Io for Live<'_> {
     fn current(&mut self) -> R<i64> {
         self.clock.as_ref().ok_or("TIME")?.current()
     }
-    fn wait(&mut self, until: i64, cancel: &dyn Fn() -> bool) -> R<()> {
-        self.clock.as_mut().ok_or("TIME")?.wait(until, cancel)
+    fn wait(&mut self, until: i64, deadline: Duration, cancel: &dyn Fn() -> bool) -> R<()> {
+        let result = self
+            .clock
+            .as_mut()
+            .ok_or("TIME")?
+            .wait(until, || cancel() || self.start.elapsed() >= deadline);
+        if result == Err("CANCELLED") && self.start.elapsed() >= deadline && !cancel() {
+            return Err("TIME");
+        }
+        result
     }
     fn open(&mut self, pin: &Value) -> R<Server> {
         server::open(pin)
     }
-    fn refresh_cli(&mut self, j: &mut Job, p: &Value) -> R<()> {
+    fn check_pin(&mut self, s: &Server, pin: &Value) -> R<()> {
+        check(s.checked_pin()? == pin, "CLI_CHANGED")
+    }
+    fn refresh_cli(&mut self, j: &mut Job, p: &Value) -> Result<(), Fault> {
         crate::controller::refresh_live(j, self.tasks, p)
     }
     fn list(&mut self, s: &mut Server, account: &str) -> R<Vec<Credit>> {
         Ok(s.list(Some(account))?.1)
     }
-    fn consume(&mut self, mut s: Server, c: &Credit, target: &Value, key: Uuid) -> R<Outcome> {
-        s.consume(c, target, key, 12000)
+    fn consume(
+        &mut self,
+        s: &mut Server,
+        c: &Credit,
+        target: &Value,
+        key: Uuid,
+        permit: File,
+    ) -> R<Outcome> {
+        s.consume(c, target, key, 12000, permit)
     }
     fn disable(&mut self, j: &Job) -> R<()> {
         self.tasks.disable(&j.name)
@@ -147,9 +177,17 @@ impl Io for Live<'_> {
 }
 /// Only the read-only steps named here can mark a failure as transient.
 /// Every other error, including any identity mismatch, is final.
-struct Fault {
-    code: &'static str,
+pub(crate) struct Fault {
+    pub(crate) code: &'static str,
     transient: bool,
+}
+impl Fault {
+    pub(crate) fn cli_read(code: &'static str) -> Self {
+        Self {
+            code,
+            transient: matches!(code, "TIME" | "LOST" | "RPC" | "COMMAND" | "BUSY"),
+        }
+    }
 }
 impl From<&'static str> for Fault {
     fn from(code: &'static str) -> Self {
@@ -183,13 +221,15 @@ enum Sent {
 #[derive(Clone, Copy)]
 enum Due {
     Now,
-    Slot,
-    Delay(i64),
+    Slot(i64),
+    Delay { sent_at: i64, delay: i64 },
     At(i64),
 }
 /// Survives a repeated attempt, so a retry can neither change the key nor add
 /// or advance a request. It is never saved, so a restart cannot continue it.
 struct Progress {
+    start: Duration,
+    deadline: Option<Duration>,
     key: Uuid,
     selected: Option<Credit>,
     sent: Sent,
@@ -199,8 +239,10 @@ struct Progress {
     due: Due,
 }
 impl Progress {
-    fn new() -> Self {
+    fn new(start: Duration) -> Self {
         Self {
+            start,
+            deadline: None,
             key: Uuid::new_v4(),
             selected: None,
             sent: Sent::No,
@@ -209,6 +251,14 @@ impl Progress {
             retries: 0,
             due: Due::Now,
         }
+    }
+    // Only the first verified reading can extend the local 510s budget.
+    // Later samples, retries and a CLI handover cannot restart it.
+    fn anchor(&mut self, elapsed: Duration, cutoff: i64, at: i64) -> Duration {
+        *self.deadline.get_or_insert_with(|| {
+            let left = Duration::from_secs((cutoff - at).max(0) as u64);
+            (elapsed + left).min(self.start + MAX_RUN)
+        })
     }
 }
 // A lost response stays uncertain after the window closes.
@@ -230,44 +280,81 @@ fn attempt(io: &mut impl Io, j: &mut Job, live: bool, run: &mut Progress) -> Res
     let pin = &p["approvedCli"];
     let target = j.data["target"].clone();
     brief(io.sample(), CLOCK)?;
+    let mut deadline = Duration::MAX;
     if live {
-        brief(io.wait(j.t - 300, &|| stopped(j)), CLOCK)?;
+        let at = brief(io.current(), CLOCK)?;
+        deadline = run.anchor(io.elapsed(), j.t - 15, at);
+        if at >= j.t - 15 {
+            return Ok(closed(run.sent)?);
+        }
+        brief(io.wait(j.t - 300, deadline, &|| stopped(j)), CLOCK)?;
     }
+    // Never carry a client across a failed check, replay or CLI handover.
+    let mut spare = None;
     loop {
+        let mut earliest_send = j.t - 300;
         if live {
             let at = brief(io.current(), CLOCK)?;
-            let until = match run.due {
-                Due::Now => at,
-                Due::Slot => next(j.t, at),
-                Due::Delay(delay) => at + delay,
+            earliest_send = match run.due {
+                Due::Now => j.t - 300,
+                Due::Slot(sent_at) => next(j.t, at.max(sent_at)),
+                Due::Delay { sent_at, delay } => at.max(sent_at) + delay,
                 Due::At(until) => until,
             };
-            if at.max(until) >= j.t - 15 {
+            if at.max(earliest_send) >= j.t - 15 {
                 return Ok(closed(run.sent)?);
             }
-            if until > at {
-                // Kept until the wait succeeds, so a retry cannot send any earlier.
-                run.due = Due::At(until);
-                brief(io.wait(until, &|| stopped(j)), CLOCK)?;
-                run.due = Due::Now;
+            check(io.elapsed() < deadline, "TIME")?;
+            if earliest_send > at {
+                // Keep this lower bound through retries and clock resampling.
+                run.due = Due::At(earliest_send);
+                let wake = io.elapsed() + Duration::from_secs((earliest_send - at) as u64);
+                if spare
+                    .as_ref()
+                    .is_some_and(|(_, limit, slot)| wake >= *limit || *slot != earliest_send)
+                {
+                    spare = None;
+                }
+                let limit = spare
+                    .as_ref()
+                    .map_or(deadline, |(_, limit, _)| deadline.min(*limit));
+                brief(io.wait(earliest_send, limit, &|| stopped(j)), CLOCK)?;
                 continue;
             }
         }
-        let mut client = match io.open(pin) {
-            // An npm update can replace the file after the last sync.
-            // One fully verified handover is allowed before the first send.
-            Err("CLI_CHANGED") if live && run.sent == Sent::No && !run.refreshed => {
-                // A controller holding its lock while checking dispatch.lock
-                // has not changed approval. Retry only before committing.
-                brief(io.refresh_cli(j, &p), &["BUSY"])?;
-                run.refreshed = true;
-                return attempt(io, j, live, run);
+        let opened = io.elapsed();
+        let retained = spare.take().filter(|(_, limit, _)| opened < *limit);
+        let reuse_until = retained.as_ref().map(|(_, limit, _)| *limit);
+        let mut client = if let Some((client, _, _)) = retained {
+            check(io.allowed(j, live)? == p, "JOB")?;
+            io.check_pin(&client, pin)?;
+            client
+        } else {
+            match io.open(pin) {
+                // An npm update can replace the file after the last sync.
+                // One fully verified handover is allowed before the first send.
+                Err("CLI_CHANGED") if live && run.sent == Sent::No && !run.refreshed => {
+                    io.refresh_cli(j, &p)?;
+                    run.refreshed = true;
+                    return attempt(io, j, live, run);
+                }
+                other => brief(other, CONNECT)?,
             }
-            other => brief(other, CONNECT)?,
         };
         brief(io.sample(), CLOCK)?;
+        // A slow time check or resume can outlast the short reuse window.
+        // Release the file before doing any further RPC on this connection.
+        if let Some(limit) = reuse_until
+            && (io.elapsed() >= limit || brief(io.current(), CLOCK)? >= earliest_send + 15)
+        {
+            continue;
+        }
         let final_rows = brief(io.list(&mut client, account), LIST)?;
         let policy = io.allowed(j, live)?;
+        if reuse_until.is_some() {
+            check(policy == p, "JOB")?;
+            io.check_pin(&client, pin)?;
+        }
         let at = brief(io.current(), CLOCK)?;
         check(
             !barrier(&mut policy.clone(), &final_rows, at)?,
@@ -294,13 +381,13 @@ fn attempt(io: &mut impl Io, j: &mut Job, live: bool, run: &mut Progress) -> Res
             check(at < j.t - 15, "CUTOFF")?;
             return Ok(("CHECKED", ""));
         }
-        if at < j.t - 300 {
-            brief(io.wait(j.t - 300, &|| stopped(j)), CLOCK)?;
+        if at < earliest_send {
             continue;
         }
         if !window(j.t, at) {
             return Ok(closed(run.sent)?);
         }
+        check(io.elapsed() < deadline, "TIME")?;
         // Durable before the request. A crash or power loss from here on reads as
         // indeterminate. Neither ID nor key can be reconstructed on restart.
         io.finish(j, "INDETERMINATE", "UNCONFIRMED", true)?;
@@ -309,22 +396,36 @@ fn attempt(io: &mut impl Io, j: &mut Job, live: bool, run: &mut Progress) -> Res
         let latest = io.policy()?;
         check(!j.cancelled(), "CANCELLED")?;
         permitted(&latest)?;
-        check(latest == policy && read(&j.path)? == j.data, "JOB")?;
+        check(latest == policy, "JOB")?;
         let retried = if run.sent == Sent::No { &[] } else { CLOCK };
         if !window(j.t, brief(io.current(), retried)?) {
             return Ok(closed(run.sent)?);
         }
+        // Pause and the final write must be ordered even if this process is
+        // suspended between the earlier cancellation check and sending.
+        let permit = crate::controller::begin_send(j, &latest)?;
+        let sent_at = brief(io.current(), retried)?;
+        if !window(j.t, sent_at) {
+            return Ok(closed(run.sent)?);
+        }
+        check(sent_at >= earliest_send && io.elapsed() < deadline, "TIME")?;
         run.sent = Sent::Unknown;
         run.sends += 1;
-        match classify(io.consume(client, credit, &target, run.key), run.retries)? {
+        match classify(
+            io.consume(&mut client, credit, &target, run.key, permit),
+            run.retries,
+        )? {
             Decision::Success => return Ok(("SUCCEEDED", "")),
             Decision::NextSlot => {
                 run.sent = Sent::Nothing;
-                run.due = Due::Slot;
+                run.due = Due::Slot(sent_at);
+                if reuse_until.is_none() {
+                    spare = Some((client, opened + REUSE_LIMIT, next(j.t, sent_at)));
+                }
             }
             Decision::Replay(delay) => {
                 run.retries += 1;
-                run.due = Due::Delay(delay);
+                run.due = Due::Delay { sent_at, delay };
             }
         }
     }
@@ -337,7 +438,6 @@ fn retry_delay(step: usize, left: u64) -> u64 {
 /// Repeats a whole attempt after a transient failure of a read-only step, so every
 /// check runs again. Requests follow only the replay rules inside the attempt.
 fn dispatch(io: &mut impl Io, j: &mut Job, live: bool, run: &mut Progress) -> R<End> {
-    let start = io.elapsed();
     let (mut step, mut sends) = (0, 0);
     loop {
         let fault = match attempt(io, j, live, run) {
@@ -353,11 +453,21 @@ fn dispatch(io: &mut impl Io, j: &mut Job, live: bool, run: &mut Progress) -> R<
         loop {
             check(!j.cancelled(), "CANCELLED")?;
             check(!marker()?.exists(), "MIGRATION")?;
-            // Local time can only end the retries. A send needs the corrected clock.
-            let at = io.current().unwrap_or(io.local());
-            let spent = io.elapsed().saturating_sub(start);
-            let budget = WAIT_LIMIT.saturating_sub(spent).as_millis().div_ceil(1000);
-            let left = u64::try_from(j.t - 15 - at).unwrap_or(0).min(budget as u64);
+            // An expired sample must not substitute a fast PC clock for
+            // verified time. Only the remaining monotonic budget then applies.
+            let limit = run.deadline.unwrap_or(run.start + WAIT_LIMIT);
+            let budget = limit
+                .saturating_sub(io.elapsed())
+                .as_millis()
+                .div_ceil(1000) as u64;
+            let at = if run.deadline.is_some() {
+                io.current().ok()
+            } else {
+                Some(io.local())
+            };
+            let left = at
+                .map_or(budget, |at| (j.t - 15 - at).max(0) as u64)
+                .min(budget);
             if left == 0 {
                 check(run.sent != Sent::No, fault.code)?;
                 return closed(run.sent);
@@ -405,7 +515,7 @@ fn settle(io: &mut impl Io, j: &mut Job, (state, reason): End, sent: bool) -> R<
 /// sent and answered. The record on disk may still hold the state from before the send.
 fn conclude(io: &mut impl Io, j: &mut Job) -> R<()> {
     check(unsent(j), "NOT_ARMED")?;
-    let mut run = Progress::new();
+    let mut run = Progress::new(io.elapsed());
     let result = dispatch(io, j, true, &mut run);
     let end = match (result, run.sent) {
         (Ok(end), _) => end,
@@ -536,7 +646,8 @@ pub fn run(file: &Path, live: bool) -> R<()> {
     if live {
         conclude(&mut io, &mut locked.job)
     } else {
-        dispatch(&mut io, &mut locked.job, false, &mut Progress::new()).map(drop)
+        let mut run = Progress::new(io.elapsed());
+        dispatch(&mut io, &mut locked.job, false, &mut run).map(drop)
     }
 }
 #[test]

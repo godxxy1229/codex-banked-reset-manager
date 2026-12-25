@@ -235,16 +235,10 @@ fn verify_sync(sync: &Task, native: Option<&Path>) -> R<SyncTask> {
     Ok(state)
 }
 fn sync_task(list: &[Task], p: &Value) -> R<SyncTask> {
-    installed_tasks(list, p, None).map(|(sync, _)| sync)
+    installed_tasks(list, p).map(|(sync, _)| sync)
 }
 
-/// Only setup may supply a verified replacement for a missing native runner.
-/// Removal and rollback always require the original binding.
-fn installed_tasks(
-    list: &[Task],
-    p: &Value,
-    repair: Option<&Repair>,
-) -> R<(SyncTask, Option<PathBuf>)> {
+fn installed_tasks(list: &[Task], p: &Value) -> R<(SyncTask, Option<PathBuf>)> {
     let sync = find(list, SYNC);
     if !policy()?.try_exists().map_err(|_| "READ")? {
         check(sync.is_none(), "EXTRA_TASK")?;
@@ -261,10 +255,7 @@ fn installed_tasks(
         // A Python policy has no runner binding without the sync task.
         return Ok((verify_sync(sync.ok_or("MISSING_TASK")?, None)?, None));
     }
-    let bin = match repair {
-        Some(repair) => repair.path().to_owned(),
-        None => binding(p)?,
-    };
+    let bin = binding(p)?;
     let state = match sync {
         Some(task) => verify_sync(task, Some(&bin))?,
         None => SyncTask::Missing,
@@ -273,7 +264,7 @@ fn installed_tasks(
 }
 fn verify_existing(list: &[Task], p: &Value, j: Option<&Job>) -> R<SyncTask> {
     inventory_of(list, j)?;
-    let (sync, bin) = installed_tasks(list, p, None)?;
+    let (sync, bin) = installed_tasks(list, p)?;
     if let Some(j) = j {
         verify_job(list, p, j, bin.as_deref())?;
     }
@@ -312,15 +303,9 @@ fn resolved(blocked: &Value, sync: SyncTask) -> bool {
 /// Accepts an installation that can be moved to this runner, together with its
 /// reservation. The caller has verified the account, CLI and clock. Automatic
 /// use stays on or off as it was.
-fn admit(
-    list: &[Task],
-    p: &mut Value,
-    job: Option<&Job>,
-    in_time: bool,
-    repair: Option<&Repair>,
-) -> R<SyncTask> {
+fn admit(list: &[Task], p: &mut Value, job: Option<&Job>, in_time: bool) -> R<SyncTask> {
     inventory_of(list, job)?;
-    let (sync, bin) = installed_tasks(list, p, repair)?;
+    let (sync, bin) = installed_tasks(list, p)?;
     let clear = resolved(&p["blocked"], sync);
     if let Some(j) = job {
         // Without a working sync task nothing would ever retire this reservation,
@@ -373,6 +358,7 @@ fn switch(
 ) -> R<()> {
     let sha = hash(bin)?;
     check(runtime(&sha)? == bin, "BINARY")?;
+    runner::preserve_previous(&p, &sha)?;
     let snap = backup(list, job.as_ref())?;
     let change = (|| {
         p["nativeSha256"] = json!(sha);
@@ -407,6 +393,7 @@ fn switch(
             .ok_or("MISSING_TASK")?
             .verify(bin, None, None)?;
         inventory_of(&list, Job::from(&stored)?.as_ref())?;
+        runner::preserve_current(&sha)?;
         finish()
     })();
     if let Err(code) = change {
@@ -416,6 +403,16 @@ fn switch(
     Ok(())
 }
 pub fn check_install(apply: bool) -> R<Value> {
+    install(apply, None)
+}
+
+/// Only apply the operation the user reviewed. A concurrent repair must not
+/// turn a file-only restore into a migration, or the reverse.
+pub fn apply_preview(runner_only: bool) -> R<Value> {
+    install(true, Some(runner_only))
+}
+
+fn install(apply: bool, preview: Option<bool>) -> R<Value> {
     if apply {
         prepare()?
     }
@@ -462,12 +459,19 @@ pub fn check_install(apply: bool) -> R<Value> {
     } else {
         None
     };
+    // Both controller and dispatch locks are still held here when applying.
+    check(
+        preview.is_none_or(|expected| expected == repair.is_some()),
+        "RESTORE_CHANGED",
+    )?;
+    if let Some(repair) = repair {
+        // No account inspection, migration, or creation of a missing task folder.
+        let (_, list) = setup_tasks(Tasks::open(false), job.as_ref())?;
+        return repair.restore(&list, job.as_ref(), apply);
+    }
     let (pin, account, rows, c) = inspect(&p)?;
     let waiting = barrier(&mut p, &rows, c.current()?)?;
     let mut result = json!({"ready":true,"time":c.state,"cli":pin["codexVersion"],"migration":existing,"schedule":job.as_ref().map(|j|&j.data["schedule"]),"repair":null});
-    if repair.is_some() {
-        result["repairRunner"] = json!(true);
-    }
     if !apply && !existing {
         return Ok(result);
     }
@@ -477,7 +481,7 @@ pub fn check_install(apply: bool) -> R<Value> {
         Some(j) => !waiting && available(j.t, c.current()?, now()),
         None => true,
     };
-    let sync = admit(&list, &mut p, job.as_ref(), in_time, repair.as_ref())?;
+    let sync = admit(&list, &mut p, job.as_ref(), in_time)?;
     if existing && p["uninstalled"] != true {
         result["repair"] = match sync {
             SyncTask::Ready => Value::Null,
@@ -505,8 +509,7 @@ pub fn check_install(apply: bool) -> R<Value> {
             created
         }
     };
-    // The backup must have a usable previous runner even if switch is interrupted.
-    let bin = runner::install(&src, repair.as_ref())?;
+    let bin = runner::install(&src, None)?;
     let found = Found {
         pin,
         account,

@@ -457,6 +457,30 @@ unsafe fn check_keyboard(h: HWND) {
         view().target(),
         view().overflow()
     );
+    // Force a short logical viewport even on a large monitor. Scrolling
+    // away from Uninstall must leave the next key on a visible control.
+    let scale = (access::room(h, 96) * 96 / 340).max(192);
+    edit(|s| s.scale = scale);
+    layout(h);
+    let remove = GetDlgItem(h, 7);
+    for wheel in [false, true] {
+        SetFocus(remove);
+        access::reveal(h);
+        assert!(access::usable(h, remove));
+        for _ in 0..16 {
+            if view().scroll == 0 {
+                break;
+            }
+            if wheel {
+                access::on_wheel(h, 120 << 16);
+            } else {
+                assert!(access::page(h, false));
+            }
+        }
+        assert_eq!(view().scroll, 0);
+        assert!(!access::usable(h, remove));
+        assert_eq!(GetFocus(), GetDlgItem(h, 3));
+    }
     SetFocus(h);
     edit(|s| *s = initial);
     layout(h);
@@ -593,6 +617,18 @@ pub(super) unsafe fn exercise(h: HWND) {
     edit(|v| v.failure = None);
     for (name, data) in [
         (
+            "removed",
+            json!({"enabled":true,"lastResult":"DISARMED","lastFailureCode":controller::REMOVED}),
+        ),
+        (
+            "reappeared",
+            json!({"enabled":true,"blocked":"QUARANTINE","lastResult":"DISARMED","lastFailureCode":controller::REMOVED}),
+        ),
+        (
+            "delayed",
+            json!({"enabled":true,"lastSync":utc(now()-7200)}),
+        ),
+        (
             "short-lead",
             json!({"enabled":true, "reservationReason":controller::TOO_LATE,
             "reservationReasonExpiresAtUtc":"2030-01-01T01:00:00Z"}),
@@ -615,11 +651,20 @@ pub(super) unsafe fn exercise(h: HWND) {
             json!({"enabled":false,"pausePending":true}),
         ),
     ] {
-        edit(|v| v.data = data);
+        // Preview normally suppresses age warnings. Render this sample
+        // synchronously without pumping the message loop or refreshing.
+        edit(|v| {
+            v.data = data;
+            v.preview = name != "delayed";
+        });
+        if name == "delayed" {
+            assert_eq!(view().effective(), "delayed");
+        }
         layout(h);
         let n = GetWindowTextW(GetDlgItem(h, STATUS), buf.as_mut_ptr(), 200);
         assert!(String::from_utf16_lossy(&buf[..n as usize]).starts_with(&view().tooltip()));
         localized_snapshots(h, name);
+        edit(|v| v.preview = true);
     }
     edit(|v| {
         v.data = original.clone();
@@ -758,6 +803,11 @@ pub(super) unsafe fn exercise(h: HWND) {
     localized_snapshots(h, "setup-runner");
     assert_eq!(view().setup_hint(), view().t("repairRunner"));
     edit(|v| {
+        v.data = json!({"ready":true,"migration":false,"repairRunner":true,
+        "runnerOnly":true,"repair":null,"schedule":null,"syncState":"missing"})
+    });
+    localized_snapshots(h, "setup-runner-only");
+    edit(|v| {
         v.msg = "MIGRATION";
         v.data = json!({"interrupted":true});
     });
@@ -789,12 +839,19 @@ pub(super) unsafe fn exercise(h: HWND) {
     layout(h);
     assert_eq!(IsWindowEnabled(GetDlgItem(h, 1)), 0);
     assert_eq!(IsWindowEnabled(GetDlgItem(h, 2)), 0);
+    let has_tray = !FindWindowW(wide("Shell_TrayWnd").as_ptr(), null()).is_null();
     SendMessageW(h, WM_SYSCOMMAND, SC_CLOSE as _, 0);
-    assert_eq!(IsWindowVisible(h), 0);
-    assert!(view().icon);
-    SendMessageW(h, ICON, 1, WM_LBUTTONDBLCLK as isize);
-    assert_ne!(IsWindowVisible(h), 0);
-    assert!(tray(h, true, None));
+    if has_tray {
+        assert_eq!(IsWindowVisible(h), 0);
+        assert!(view().icon);
+        SendMessageW(h, ICON, 1, WM_LBUTTONDBLCLK as isize);
+        assert_ne!(IsWindowVisible(h), 0);
+        assert!(tray(h, true, None));
+    } else {
+        // A private desktop has no Explorer. A busy window must stay reachable.
+        eprintln!("No system tray on this desktop, checking close fallback");
+        assert_ne!(IsWindowVisible(h), 0);
+    }
     assert!(!view().icon);
     edit(|v| {
         v.preview = true;
@@ -1119,6 +1176,43 @@ fn manual_success_and_transient_errors_stay_quiet() {
 }
 
 #[test]
+fn file_only_restore_keeps_the_install_route_and_explains_unchanged_tasks() {
+    for l in 0..5 {
+        for (state, note) in [
+            ("ready", "runnerNoSync"),
+            ("disabled", "runnerSyncDisabled"),
+            ("missing", "runnerSyncMissing"),
+        ] {
+            let mut s = View {
+                l,
+                setup: true,
+                data: json!({"ready":true,"migration":false,"repairRunner":true,
+                    "runnerOnly":true,"repair":null,"schedule":null,"syncState":state}),
+                ..View::default()
+            };
+            assert_eq!(s.setup_action(), "install");
+            assert_eq!(s.primary(), tr(l, "restoreRunner"));
+            assert_ne!(s.primary(), tr(l, "install"));
+            assert_eq!(s.effective(), "repairRunnerTitle");
+            assert_eq!(s.setup_hint(), tr(l, "runnerOnly"));
+            assert_eq!(s.runner_note(), Some(tr(l, note)));
+            assert_eq!(
+                s.spoken().lines().collect::<Vec<_>>(),
+                [tr(l, "repairRunnerTitle"), tr(l, "runnerOnly"), tr(l, note)]
+            );
+            assert!(!s.spoken().contains(tr(l, "attention")));
+            assert_eq!(s.tray_command(TRAY_ENABLE), None);
+            s.busy = true;
+            assert!(s.runner_note().is_none());
+            s.busy = false;
+            s.msg = "RUNNER_MISMATCH";
+            assert!(s.runner_note().is_none());
+            assert_eq!(s.setup_hint(), tr(l, "RUNNER_MISMATCH.next"));
+        }
+    }
+}
+
+#[test]
 fn setup_describes_runner_repair_and_preserves_sync_task_guidance() {
     for l in 0..5 {
         let mut s = View {
@@ -1233,6 +1327,129 @@ fn blocked(code: &str, extra: Value) -> View {
     View {
         data,
         ..View::default()
+    }
+}
+
+#[test]
+fn removal_and_hold_are_distinct_from_waiting_or_success() {
+    for l in 0..5 {
+        let mut s = View {
+            l,
+            as_of: Some(10_000),
+            data: json!({"enabled":true,"lastSync":utc(9_999)}),
+            ..View::default()
+        };
+        assert_eq!(s.message(), (tr(l, "waiting"), tr(l, "auto").into()));
+        let waiting = s.clone();
+        s.data["lastResult"] = json!("DISARMED");
+        s.data["lastFailureCode"] = json!(controller::REMOVED);
+        s.msg = "ok";
+        assert_eq!(
+            s.message(),
+            (tr(l, "DISARMED"), tr(l, "removedHint").into())
+        );
+        assert!(s.spoken().contains(tr(l, "removedHint")));
+        assert!(!s.spoken().contains(tr(l, "SUCCEEDED")));
+        assert!(s.notice(&waiting).is_none());
+        assert!(!s.warning() && s.detail_code().is_none());
+        s.data["schedule"] = schedule(20_000);
+        assert_eq!(s.effective(), "ok");
+        s.msg = "";
+        assert!(s.scheduled() && s.tooltip().contains(&s.due().0));
+        assert!(!s.spoken().contains(tr(l, "removedHint")));
+        s.data["schedule"] = Value::Null;
+        s.data["blocked"] = json!("QUARANTINE");
+        assert_eq!(
+            s.message(),
+            (tr(l, "QUARANTINE"), tr(l, "reappearedHint").into())
+        );
+        assert_eq!(s.detail_code(), Some("QUARANTINE"));
+        assert!(s.spoken().contains(tr(l, "reappearedHint")));
+        s.data["lastFailureCode"] = json!("PAUSED");
+        assert_eq!(s.message().1, tr(l, "checkHistory"));
+        assert!(!s.spoken().contains(tr(l, "reappearedHint")));
+    }
+}
+
+#[test]
+fn unchanged_snapshot_crosses_delay_and_resume_boundaries_without_alerting() {
+    let last = 1_900_000_000;
+    let threshold = last + 3600;
+    let data = json!({"enabled":true,"lastSync":utc(last)});
+    for l in 0..5 {
+        let mut s = View {
+            l,
+            data: data.clone(),
+            as_of: Some(threshold - 1),
+            ..View::default()
+        };
+        let fresh = s.clone();
+        assert_eq!(s.effective(), "waiting");
+        assert_eq!(s.display_deadline(), Some(threshold));
+        assert!(s.observe_at(data.clone(), threshold));
+        assert_eq!(s.display_deadline(), None);
+        assert!(!s.observe_at(data.clone(), threshold + 1));
+        assert_eq!(s.message().0, tr(l, "delayed"));
+        assert!(s.message().1.contains(&s.last_success()));
+        assert!(s.message().1.contains(s.check_label()));
+        assert!(s.spoken().contains(&s.message().1));
+        assert!(s.notice(&fresh).is_none() && s.detail_code().is_none());
+        assert!(!s.warning() && s.emphasized(1));
+        let wake = last + 86400;
+        s.sync_grace_until = wake + SYNC_INTERVAL;
+        s.as_of = None;
+        assert!(s.observe_at(data.clone(), wake));
+        assert_eq!(s.display_deadline(), Some(wake + 1800));
+        assert_eq!(s.effective(), "waiting");
+        assert!(s.observe_at(data.clone(), wake + 1800));
+        assert_eq!(s.effective(), "delayed");
+        let mut synced = data.clone();
+        synced["lastSync"] = json!(utc(wake + 1801));
+        assert!(s.observe_at(synced, wake + 1801));
+        assert_eq!(s.effective(), "waiting");
+        assert_eq!(s.display_deadline(), Some(wake + 1801 + 3600));
+    }
+}
+
+#[test]
+fn delay_preserves_scheduled_times_and_yields_to_actionable_status() {
+    let last = 1_900_000_000;
+    let mut s = View {
+        as_of: Some(last),
+        data: json!({"enabled":true,"lastSync":utc(last),"schedule":schedule(last+7200)}),
+        ..View::default()
+    };
+    let times = s.due();
+    assert_eq!(s.display_deadline(), Some(last + 3600));
+    assert!(s.observe_at(s.data.clone(), last + 3600));
+    assert!(s.scheduled() && !s.held());
+    assert_eq!(s.due(), times);
+    assert!(s.status_line().contains(s.t("delayed")));
+    assert!(s.tooltip().contains(&times.0) && s.tooltip().contains(s.t("delayed")));
+    assert_eq!(s.display_deadline(), Some(last + 7200 - 15));
+    s.data["schedule"] = schedule(last + 1800);
+    s.as_of = Some(last);
+    assert_eq!(s.display_deadline(), Some(last + 1800 - 15));
+    s.as_of = Some(last + 86400);
+    for (extra, key) in [
+        (json!({"blocked":"TIME"}), "TIME"),
+        (json!({"enabled":false}), "off"),
+        (json!({"windowClosed":true}), "elapsed"),
+        (
+            json!({"lastResult":"INDETERMINATE","state":"INDETERMINATE"}),
+            "pending",
+        ),
+        (json!({"lastResult":"FAILED"}), "waiting"),
+        (json!({"lastSync":null}), "waiting"),
+        (json!({"lastSync":"invalid"}), "waiting"),
+    ] {
+        s.data = json!({"enabled":true,"lastSync":utc(last)});
+        s.data
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        assert_eq!(s.effective(), key);
+        assert_eq!(s.delay_at(), None);
     }
 }
 
@@ -1497,6 +1714,28 @@ fn error_texts_fit_at_common_dpi() {
             for l in 0..5 {
                 let mut checks: Vec<(String, i32, bool, i32)> = Vec::new();
                 checks.extend([
+                    (tr(l, "restoreRunner").into(), 14, true, 185),
+                    (tr(l, "unlisted").into(), 22, true, 428),
+                    (tr(l, "delayed").into(), 22, true, 428),
+                    (tr(l, "QUARANTINE").into(), 18, true, 428),
+                    (tr(l, "removedHint").into(), 14, false, 428),
+                    (tr(l, "reappearedHint").into(), 14, false, 428),
+                    (
+                        format!("{} · {}", tr(l, "ready"), tr(l, "delayed")),
+                        14,
+                        true,
+                        280,
+                    ),
+                    (
+                        format!(
+                            "{} 2030.12.31 23:59 · {} (F5)",
+                            tr(l, "last"),
+                            tr(l, "check")
+                        ),
+                        14,
+                        false,
+                        428,
+                    ),
                     (tr(l, "onHold").into(), 14, true, 157),
                     (tr(l, "kept").into(), 14, false, 157),
                     (tr(l, "finishPause").into(), 14, true, 185),
@@ -1580,6 +1819,10 @@ fn error_texts_fit_at_common_dpi() {
                 }
                 for key in [
                     "repairRunner",
+                    "runnerOnly",
+                    "runnerNoSync",
+                    "runnerSyncDisabled",
+                    "runnerSyncMissing",
                     "repairMissing",
                     "repairDisabled",
                     "RUNNER_MISMATCH.next",

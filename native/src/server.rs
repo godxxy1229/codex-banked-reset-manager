@@ -1,6 +1,7 @@
 use crate::{common::*, trust};
 use serde_json::{Value, json};
 use std::{
+    fs::File,
     io::{BufRead, BufReader, Read, Write},
     path::Path,
     process::{Child, Command, Stdio},
@@ -113,6 +114,33 @@ pub enum Outcome {
     Success,
     Empty,
     Denied,
+}
+impl Outcome {
+    // The schema check and the live decoder share the exact wire contract.
+    pub(crate) const VALUES: [(&str, Self); 4] = [
+        ("alreadyRedeemed", Self::Success),
+        ("noCredit", Self::Denied),
+        ("nothingToReset", Self::Empty),
+        ("reset", Self::Success),
+    ];
+
+    pub(crate) fn field(object: &Value) -> Option<&Value> {
+        let fields = object.as_object()?;
+        if fields.len() != 1 {
+            return None;
+        }
+        fields.get("outcome")
+    }
+
+    fn parse(result: &Value) -> R<Self> {
+        let name = Self::field(result)
+            .and_then(Value::as_str)
+            .ok_or("OUTCOME")?;
+        Self::VALUES
+            .into_iter()
+            .find_map(|(wire, outcome)| (wire == name).then_some(outcome))
+            .ok_or("OUTCOME")
+    }
 }
 // Only retry upstream/internal errors and overload during read-only calls.
 // An authentication rejection can itself arrive as an internal error.
@@ -234,12 +262,18 @@ impl Server {
             .map_err(|_| "LOST")
     }
     fn rpc(&mut self, method: &str, params: Value, ms: u64) -> R<Value> {
+        self.send(method, params)?;
+        self.receive(method, ms)
+    }
+    fn send(&mut self, method: &str, params: Value) -> R<()> {
         self.id += 1;
         let mut msg = json!({"method":method,"id":self.id});
         if !params.is_null() {
             msg["params"] = params;
         }
-        self.write(msg)?;
+        self.write(msg)
+    }
+    fn receive(&mut self, method: &str, ms: u64) -> R<Value> {
         let start = Instant::now();
         for _ in 0..128 {
             let limit = Duration::from_millis(ms)
@@ -284,7 +318,14 @@ impl Server {
         Ok((account, parse(&l["rateLimitResetCredits"])?))
     }
     // No public method accepts an arbitrary ID, nor can callers omit it.
-    pub fn consume(&mut self, c: &Credit, expected: &Value, key: Uuid, timeout: u64) -> R<Outcome> {
+    pub fn consume(
+        &mut self,
+        c: &Credit,
+        expected: &Value,
+        key: Uuid,
+        timeout: u64,
+        permit: File,
+    ) -> R<Outcome> {
         if let Some(verified) = &self.verified {
             verified.unchanged()?;
         }
@@ -295,18 +336,14 @@ impl Server {
                 && key.get_version_num() == 4,
             "TARGET",
         )?;
-        let r = self.rpc(
-            "account/rateLimitResetCredit/consume",
+        let method = "account/rateLimitResetCredit/consume";
+        self.send(
+            method,
             json!({"creditId":c.id,"idempotencyKey":key.to_string()}),
-            timeout,
         )?;
-        check(r.as_object().is_some_and(|m| m.len() == 1), "OUTCOME")?;
-        match text(&r, "outcome")? {
-            "reset" | "alreadyRedeemed" => Ok(Outcome::Success),
-            "nothingToReset" => Ok(Outcome::Empty),
-            "noCredit" => Ok(Outcome::Denied),
-            _ => Err("OUTCOME"),
-        }
+        drop(permit);
+        let r = self.receive(method, timeout)?;
+        Outcome::parse(&r)
     }
 }
 #[cfg(test)]
@@ -330,6 +367,30 @@ mod tests {
         Server::start(&mut cmd, Path::new(r"C:\fake-codex-home")).unwrap()
     }
     #[test]
+    fn consume_requires_one_known_outcome() {
+        for (name, expected) in [
+            ("reset", Outcome::Success),
+            ("alreadyRedeemed", Outcome::Success),
+            ("nothingToReset", Outcome::Empty),
+            ("noCredit", Outcome::Denied),
+        ] {
+            assert_eq!(Outcome::parse(&json!({"outcome":name})), Ok(expected));
+            let extra = json!({"outcome":name, "requestId":"future"});
+            assert_eq!(Outcome::parse(&extra), Err("OUTCOME"));
+        }
+        for invalid in [
+            Value::Null,
+            json!([]),
+            json!({}),
+            json!({"requestId":"reset"}),
+            json!({"outcome":null}),
+            json!({"outcome":["reset"]}),
+            json!({"outcome":"future"}),
+        ] {
+            assert_eq!(Outcome::parse(&invalid), Err("OUTCOME"));
+        }
+    }
+    #[test]
     fn transport() {
         let mut s = fake(&[
             (
@@ -343,7 +404,10 @@ mod tests {
         assert!(s.list(Some(&a)).is_ok());
         let c = &v[0];
         let k = Uuid::new_v4();
-        assert_eq!(s.consume(c, &Value::Null, k, 50), Err("TARGET"));
+        assert_eq!(
+            s.consume(c, &Value::Null, k, 50, tempfile::tempfile().unwrap()),
+            Err("TARGET")
+        );
         for result in [
             Err("LOST"),
             Ok(Outcome::Empty),
@@ -352,10 +416,16 @@ mod tests {
             Ok(Outcome::Denied),
             Err("OUTCOME"),
         ] {
-            assert_eq!(s.consume(c, &c.target, k, 300), result);
+            assert_eq!(
+                s.consume(c, &c.target, k, 300, tempfile::tempfile().unwrap()),
+                result
+            );
         }
         let mut s = fake(&[("FAKE_EOF_ON_CONSUME", "1")]);
-        assert_eq!(s.consume(c, &c.target, k, 300), Err("LOST"))
+        assert_eq!(
+            s.consume(c, &c.target, k, 300, tempfile::tempfile().unwrap()),
+            Err("LOST")
+        )
     }
     #[test]
     fn enrollment_rereads_both_endpoints() {

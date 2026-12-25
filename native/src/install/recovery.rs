@@ -15,6 +15,7 @@ struct Plan {
     job: Option<Job>,
     /// The state of the sync task when the backup was made.
     sync: SyncTask,
+    repair: Option<Repair>,
     token: String,
 }
 
@@ -40,7 +41,7 @@ fn not_enrolling() -> R<()> {
 
 // A migration can replace a task with a new, hash-bound native runner.
 // Never disable, overwrite or delete an unrelated task just because its name matches.
-fn verify_runner(task: &Task, job: Option<(&Path, i64)>) -> R<()> {
+fn verify_runner(task: &Task, job: Option<(&Path, i64)>, repair: Option<&Repair>) -> R<()> {
     let doc = roxmltree::Document::parse(&task.xml).map_err(|_| "RECOVERY_CHANGED")?;
     let path = doc
         .descendants()
@@ -55,7 +56,7 @@ fn verify_runner(task: &Task, job: Option<(&Path, i64)>) -> R<()> {
         .and_then(|s| s.strip_suffix(".exe"))
         .ok_or("RECOVERY_CHANGED")?;
     check(
-        runtime(sha)? == path && hash(path)? == sha,
+        runtime(sha)? == path && (repair.is_some_and(|r| r.path() == path) || hash(path)? == sha),
         "RECOVERY_CHANGED",
     )?;
     match job {
@@ -110,6 +111,7 @@ impl Plan {
         // Only exact, previously validated task contracts may be installed.
         let empty = saved.is_none() || p["uninstalled"] == true;
         let mut sync = SyncTask::Missing;
+        let mut repair = None;
         if empty {
             check(
                 job.is_none()
@@ -119,7 +121,17 @@ impl Plan {
             )?;
         } else {
             let legacy = p["schemaVersion"] == 1;
-            let bin = if legacy { exe()? } else { binding(&p)? };
+            let bin = if legacy {
+                exe()?
+            } else if snapshot["format"] == 2 {
+                repair = runner::saved_runner(&p)?;
+                if repair.is_some() {
+                    token.push_str("/restore-runner");
+                }
+                pinned_runner(&p)?
+            } else {
+                binding(&p)?
+            };
             for (i, e) in entries.iter().enumerate() {
                 let current = job.as_ref().filter(|_| i == 1);
                 let name = current.map_or(SYNC, |j| j.name.as_str());
@@ -166,6 +178,7 @@ impl Plan {
             policy: p,
             job,
             sync,
+            repair,
             token: digest(token.as_bytes()),
         })
     }
@@ -194,7 +207,7 @@ impl Plan {
         if self.policy["schemaVersion"] == 1 && task.script().is_ok() {
             task.verify(&exe()?, args, Some(text(&self.policy, "runtimeGuard")?))
         } else {
-            verify_runner(&task, args)
+            verify_runner(&task, args, self.repair.as_ref())
         }
     }
 
@@ -207,7 +220,7 @@ impl Plan {
         if self.policy["schemaVersion"] == 1 && sync.xml == self.snapshot["tasks"][0]["xml"] {
             verify_sync(sync, None).map(|_| ())
         } else {
-            verify_runner(sync, None).map_err(|_| "RECOVERY_CHANGED")
+            verify_runner(sync, None, self.repair.as_ref()).map_err(|_| "RECOVERY_CHANGED")
         }
     }
 
@@ -258,18 +271,12 @@ impl Plan {
         check(live.is_object(), "RECOVERY_CHANGED")?;
         // A migration can change the runner and CLI metadata, never the
         // dispatch history, account, selected target, ID or schedule.
-        if live != job.data {
-            check(live["schemaVersion"] == 4, "RECOVERY_CHANGED")?;
-            let sha = text(&live, "nativeSha256").map_err(|_| "RECOVERY_CHANGED")?;
-            check(hash(&runtime(sha)?)? == sha, "RECOVERY_CHANGED")?;
-            for key in ["codexExe", "codexVersion", "codexSha256", "codexHome"] {
-                check(
-                    live["runtime"][key] == job.data["runtime"][key],
-                    "RECOVERY_CHANGED",
-                )?;
-            }
+        if live == job.data {
+            return Ok(());
         }
-        let mut normalized = live;
+        // Reject changed dispatch evidence before touching any runner. The
+        // original executable may be precisely what recovery needs to restore.
+        let mut normalized = live.clone();
         for key in ["schemaVersion", "runtime", "nativeSha256"] {
             match job.data.get(key) {
                 Some(v) => normalized[key] = v.clone(),
@@ -281,7 +288,22 @@ impl Plan {
                 }
             }
         }
-        check(normalized == job.data, "RECOVERY_CHANGED")
+        check(
+            normalized == job.data && live["schemaVersion"] == 4,
+            "RECOVERY_CHANGED",
+        )?;
+        for key in ["codexExe", "codexVersion", "codexSha256", "codexHome"] {
+            check(
+                live["runtime"][key] == job.data["runtime"][key],
+                "RECOVERY_CHANGED",
+            )?;
+        }
+        let sha = text(&live, "nativeSha256").map_err(|_| "RECOVERY_CHANGED")?;
+        let path = runtime(sha)?;
+        check(
+            self.repair.as_ref().is_some_and(|r| r.path() == path) || hash(&path)? == sha,
+            "RECOVERY_CHANGED",
+        )
     }
 
     fn verify_target(&self) -> R<i64> {
@@ -313,6 +335,9 @@ impl Plan {
         check(Self::read()?.token == self.token, "RECOVERY_CHANGED")?;
         if let Some(job) = &self.job {
             check(available(job.t, verified_at, now()), "RECOVERY_TIME")?;
+        }
+        if let Some(repair) = &self.repair {
+            repair.publish()?;
         }
         restore_snapshot(tasks, &self.snapshot)?;
         let restored = previous()?;

@@ -2,6 +2,8 @@
 # pinned npm build, with no account, installed app, task or live RPC involved.
 # -Version All checks each pin in a fresh profile. -Offline only reads the
 # Windows npm content cache and fails if the requested archive is missing.
+# Windows 11 ARM64 CI sets CODEX_RESET_TEST_X64_ON_ARM64=1 to repeat the
+# requested ARM64 versions with x64 packages under emulation.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][ValidateSet('x64','arm64')][string]$Architecture,
@@ -28,15 +30,32 @@ $integrity = [ordered]@{
         arm64 = 'Xgm/yL/aXoyP3AGMPKCGf7n0MK6svAjEr9KZCjodbGnhESTLEpxgw13Qotc4swycbqmRVLOTMvArq/jrVOFbcw=='
     }
 }
+function Get-CliArchitectures([string]$HostArch, [bool]$Windows11, [string]$Requested, [bool]$IncludeX64) {
+    $emulation = $HostArch -eq 'Arm64' -and $Windows11
+    if ($HostArch -ne $Requested -and !($emulation -and $Requested -eq 'x64')) {
+        throw "Cannot run $Requested CLI on $HostArch Windows"
+    }
+    if ($IncludeX64) {
+        if (!$emulation -or $Requested -ne 'arm64') { throw 'Both CLI builds require Windows 11 ARM64' }
+        return 'arm64', 'x64'
+    }
+    $Requested
+}
+
 $hostArch = [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
-if (!$InspectOnly -and $hostArch -ne $Architecture) { throw "Expected $Architecture Windows, found $hostArch" }
 if ($InspectOnly -and $env:GITHUB_ACTIONS) { throw 'CI requires schema execution' }
+$architectures = if ($InspectOnly) {
+    $Architecture
+} else {
+    Get-CliArchitectures $hostArch ([OperatingSystem]::IsWindowsVersionAtLeast(10, 0, 22000)) `
+        $Architecture ($env:CODEX_RESET_TEST_X64_ON_ARM64 -eq '1')
+}
 $exe = (Resolve-Path -LiteralPath $Executable).Path
 $expected = (Get-Content -LiteralPath (Join-Path (Split-Path $exe) 'SHA256SUMS.txt') -Raw).Trim()
 $sha = (Get-FileHash -LiteralPath $exe).Hash.ToLowerInvariant()
 if ($expected -cne "$sha  $(Split-Path $exe -Leaf)") { throw 'Manager checksum mismatch' }
 
-function Test-SignedCli([string]$CliVersion, [string]$Root) {
+function Test-SignedCli([string]$CliVersion, [string]$Root, [string]$Architecture) {
     $platformVersion = "$CliVersion-win32-$Architecture"
     $digest = [Convert]::ToHexString([Convert]::FromBase64String($integrity[$CliVersion][$Architecture]))
     $tgz = Join-Path $Root 'platform.tgz'
@@ -108,19 +127,25 @@ function Test-SignedCli([string]$CliVersion, [string]$Root) {
     "Verified manager CLI discovery, version and reset schema for $platformVersion on $hostArch"
 }
 
-$temp = (Get-Item -LiteralPath ([IO.Path]::GetTempPath())).FullName
-$versions = if ($Version -eq 'All') { $integrity.Keys } else { $Version }
-foreach ($itemVersion in $versions) {
+function Test-FreshProfile([string]$CliVersion, [string]$CliArch) {
     $name = "codex-reset-cli-$([guid]::NewGuid().ToString('N'))"
     $root = Join-Path $temp $name
     $null = New-Item -ItemType Directory -Path $root
     try {
-        Test-SignedCli $itemVersion $root
+        Test-SignedCli $CliVersion $root $CliArch
     } finally {
         $dir = Get-Item -LiteralPath $root
         if ($dir.LinkType -or $dir.Parent.FullName -ne $temp.TrimEnd('\') -or $dir.Name -ne $name) {
             throw 'Unexpected fixture directory'
         }
         Remove-Item -LiteralPath $dir.FullName -Recurse -Force
+    }
+}
+
+$temp = (Get-Item -LiteralPath ([IO.Path]::GetTempPath())).FullName
+$versions = if ($Version -eq 'All') { $integrity.Keys } else { $Version }
+foreach ($cliArch in $architectures) {
+    foreach ($itemVersion in $versions) {
+        Test-FreshProfile $itemVersion $cliArch
     }
 }

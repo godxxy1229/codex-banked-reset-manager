@@ -33,7 +33,7 @@ from typing import Any, Callable, Mapping, Protocol, Sequence
 
 
 UTC = timezone.utc
-APP_VERSION = "3.0.0-beta.10"
+APP_VERSION = "3.0.0-beta.11"
 REMOVED_BEFORE_DISPATCH = "REMOVED_BEFORE_DISPATCH"
 POLICY_SCHEMA_VERSION = 1
 MINIMUM_SCHEDULE_MARGIN_SECONDS = 600
@@ -619,7 +619,15 @@ def _validate_policy(policy: Mapping[str, Any]) -> None:
         raise ManagerError("POLICY_INVALID")
     current = policy.get("currentJob")
     if current is not None:
-        if not isinstance(current, Mapping) or set(current) != {"jobId", "manifestPath"}:
+        if not isinstance(current, Mapping):
+            raise ManagerError("POLICY_INVALID")
+        fields = {"jobId", "manifestPath"}
+        if "retiredPythonSha256" in current:
+            digest = current["retiredPythonSha256"]
+            if not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
+                raise ManagerError("POLICY_INVALID")
+            fields.add("retiredPythonSha256")
+        if set(current) != fields:
             raise ManagerError("POLICY_INVALID")
         try:
             uuid.UUID(str(current["jobId"]))
@@ -1183,6 +1191,7 @@ class LinuxServices(RealServices):
                 if isinstance(error, ManagerError):
                     raise
                 for name, code in (
+                    ("RetiredPythonError", "RETIRED_PYTHON_UNVERIFIED"),
                     ("SystemdQueryTimeoutError", TASK_QUERY_TIMEOUT),
                     ("SystemdTriggerInProgressError", "TASK_TRIGGER_IN_PROGRESS"),
                     ("SystemdTriggerElapsedError", "PRE_DISPATCH_TRIGGER_ELAPSED"),
@@ -1298,16 +1307,19 @@ class LinuxServices(RealServices):
         if disabled is not True:
             raise ManagerError("TASK_DISABLE_FAILED")
 
-    def verify_retired(self, job: Job) -> None:
+    def verify_retired(self, job: Job, *, installing: bool = False) -> str | None:
         """A disabled timer alone does not prove its service has stopped."""
         guard = self._guard_module()
 
-        def verify() -> None:
+        def verify() -> str | None:
             if job.failed_before_dispatch:
                 validator = getattr(guard, "_validate_retired_systemd_task_contract", None)
                 if not callable(validator):
                     raise ManagerError("GUARD_RUNTIME_OUTDATED")
-                validator(job.task_name, job.path, guard._load_json(job.path))
+                manifest = guard._load_json(job.path)
+                if installing:
+                    return validator(job.task_name, job.path, manifest, installing=True)
+                validator(job.task_name, job.path, manifest)
                 return
             timer, service = guard._systemd_unit_names(job.task_name)
             timer_state = guard._systemd_show(timer, {"Id", "UnitFileState", "ActiveState"})
@@ -1319,7 +1331,7 @@ class LinuxServices(RealServices):
                 raise ManagerError("DISARM_FAILED")
 
         failure = "TASK_CONTRACT_INVALID" if job.failed_before_dispatch else "DISARM_FAILED"
-        self._read_systemd(verify, failure, guard)
+        return self._read_systemd(verify, failure, guard)
 
     def create_child(
         self,
@@ -1956,6 +1968,10 @@ class Controller:
         referenced: Job | None = None
         if policy["currentJob"] is not None:
             referenced = self._ref_job(policy, jobs)
+            if ("retiredPythonSha256" in policy["currentJob"]
+                    and (not isinstance(self.services, LinuxServices) or referenced is None
+                         or not referenced.failed_before_dispatch)):
+                raise ManagerError("TASK_CONTRACT_INVALID")
             if (isinstance(self.services, LinuxServices) and referenced is not None
                     and referenced.failed_before_dispatch):
                 # A legacy active manifest must not replace the failed reference.
@@ -2675,6 +2691,18 @@ class Controller:
             if self.enrollment.exists():
                 raise ManagerError("ENROLLMENT_PENDING")
             current = self._adopt(policy, self._jobs())
+            if (isinstance(self.services, LinuxServices) and current is not None
+                    and current.failed_before_dispatch):
+                # Setup still has the previous ManagerSync and wrapper here.
+                # Preserve evidence only. Expiry, inventory and explicit enable
+                # remain mandatory where applicable during reconciliation.
+                marker = current.path.with_suffix(".json.cancel")
+                if (not current.matches_linux_timer() or current.path.parent != self.manifest_dir.resolve()
+                        or marker.exists() or marker.is_symlink()):
+                    raise ManagerError("TASK_CONTRACT_INVALID")
+                digest = self.services.verify_retired(current, installing=True)
+                if digest is not None:
+                    policy["currentJob"]["retiredPythonSha256"] = digest
             self._save_policy(policy)
             return self._status_from(policy, current, time_state="unknown")
 
@@ -2934,6 +2962,11 @@ ERROR_MESSAGES = {
     "CONTROLLER_BUSY": "Another manager check is already running.",
     "SYSTEMD_UNAVAILABLE": "The systemd user manager is unavailable.",
     "GUARD_RUNTIME_OUTDATED": "Update the Linux installation to verify the previous failed job.",
+    "RETIRED_PYTHON_UNVERIFIED": (
+        "The previous job's Python path could not be verified. Have an administrator restore "
+        "the original ManagerSync unit and wrapper from a trusted backup. "
+        "Run setup again, then 'codex-reset-manager enable' after expiry."
+    ),
     "UI_UNAVAILABLE_ON_LINUX": "The manager UI is not available on Linux.",
 }
 
@@ -3470,7 +3503,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
         return 0 if result.get("automation") != "attention" else 1
     except ManagerError as error:
-        _console_print(f"error: {error.code}", error=True)
+        detail = ERROR_MESSAGES[error.code] if error.code == "RETIRED_PYTHON_UNVERIFIED" else ""
+        _console_print(f"error: {error.code} {detail}".rstrip(), error=True)
         return 1
 
 

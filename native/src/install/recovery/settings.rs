@@ -27,12 +27,17 @@ impl Plan {
         let job = self.reservation()?;
         let list = exclusive(tasks, Some(job))?;
         self.live_sync(&list)?;
+        if self.repair.is_some()
+            && let Some(task) = list.iter().find(|t| t.name == job.name && !t.enabled)
+        {
+            self.live_job(job, task).map_err(|_| "RECOVERY_CHANGED")?;
+        }
         if let Some(task) = list.iter().find(|t| t.name == job.name && t.enabled) {
             let arg = Some((job.path.as_path(), job.t));
             if self.policy["schemaVersion"] == 1 && task.xml == self.snapshot["tasks"][1]["xml"] {
                 task.verify(&exe()?, arg, Some(text(&self.policy, "runtimeGuard")?))?;
             } else {
-                verify_runner(task, arg).map_err(|_| "RECOVERY_CHANGED")?;
+                verify_runner(task, arg, self.repair.as_ref()).map_err(|_| "RECOVERY_CHANGED")?;
             }
             return Ok(true);
         }
@@ -155,6 +160,9 @@ impl Plan {
         let at = json!(utc(now()));
         let (retired, paused) = (self.retired(&at)?, self.paused(&at)?);
 
+        if let Some(repair) = &self.repair {
+            repair.publish()?;
+        }
         if self.settings_tasks(tasks)? {
             tasks.disable(&job.name)?;
             check(!self.settings_tasks(tasks)?, "TASK")?;
@@ -323,6 +331,20 @@ mod tests {
                     .all(|c| !c.starts_with("register") || c == "register ManagerSync")
             );
         }
+    }
+
+    #[test]
+    fn expired_recovery_restores_the_runner_without_rearming() {
+        isolated(|| {
+            let c = Case::new(now() - 60, 0);
+            let bin = binding(&c.policy).unwrap();
+            runner::preserve_previous(&c.policy, &digest(b"next")).unwrap();
+            fs::remove_file(&bin).unwrap();
+            assert_eq!(c.preview().unwrap()["settingsOnly"], true);
+            assert!(!bin.exists());
+            c.run().unwrap();
+            c.assert_restored();
+        });
     }
 
     #[test]

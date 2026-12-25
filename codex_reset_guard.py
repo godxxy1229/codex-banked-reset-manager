@@ -37,7 +37,7 @@ from typing import Any, Callable, Iterable, Mapping, Sequence
 
 
 UTC = timezone.utc
-APP_VERSION = "3.0.0-beta.10"
+APP_VERSION = "3.0.0-beta.11"
 LEGACY_MANIFEST_SCHEMA_VERSION = 1
 MANIFEST_SCHEMA_VERSION = 2
 WINDOWS_MANIFEST_VERSION = 3
@@ -216,6 +216,10 @@ class SystemdQueryTimeoutError(GuardError):
 
 class SystemdBusUnavailableError(GuardError):
     """A read-only query could not connect to the local user bus."""
+
+
+class RetiredPythonError(GuardError):
+    """The previous installation cannot attest to this job's interpreter."""
 
 
 class RpcError(GuardError):
@@ -2976,12 +2980,105 @@ def _parse_task_boundary(value: str) -> int:
 
 
 # setup keeps terminal service files when it switches the runtimeGuard pin.
-# These are the LF and CRLF copies of the beta.9 guard at 4be20ab2. Only read
-# these files as evidence for a retired job, never import or execute them.
+# LF and CRLF copies. Read these only as evidence, never import or execute them.
 _RETIRED_GUARD_DIGESTS = {
+    # beta.9 (4be20ab2)
     "117bacff3a848f72bb47b07b425e46e2b0034a5a4b9b8b9bb6c4bbe9d42b7d6c",
     "748baa5603498bd6fb8b6f1d75361ae2e84c28a729f6a525b3855687bc88c2d7",
+    # beta.10 (17bd248)
+    "b8afc1b9efccb53a356ca58719c550c2a20f16b4bfbd79f97ab8e21f3f50420e",
+    "c109cb73dd4f1d3550b08947b6a7a3528650cc1178cf123b8a89ecee2106c6ad",
 }
+
+
+def _check_previous_manager_python(root: Path, python: str) -> None:
+    """Cross-check both setup outputs before bootstrap replaces either one."""
+    unit = _systemd_user_unit_directory() / "codex-reset-manager-sync.service"
+    wrapper = Path.home().resolve() / ".local" / "bin" / "codex-reset-manager"
+    _secure_systemd_unit_file(unit)
+    _validate_safe_linux_path(wrapper.parent, label="manager bin", directory=True)
+    _validate_safe_linux_path(wrapper, label="manager wrapper", directory=False)
+    loaded = _validate_linux_unit_loaded(
+        unit.name, unit, require_enabled_active=False, extra_properties={"Id", "MainPID"}
+    )
+    if (loaded["Id"] != unit.name or loaded["ActiveState"] not in {"inactive", "failed"}
+            or loaded["MainPID"] != "0"):
+        raise RetiredPythonError("previous manager is not stopped")
+    # ManagerSync has multiple Environment directives. Require the single
+    # installer-generated ExecStart and the matching final wrapper command.
+    lines = unit.read_text(encoding="utf-8").splitlines()
+    commands = [line for line in lines if line.partition("=")[0].strip() == "ExecStart"]
+    if (len(commands) != 1 or [line for line in lines if line.startswith("[")] != ["[Unit]", "[Service]"]
+            or lines.index(commands[0]) < lines.index("[Service]") or any(line.endswith("\\") for line in lines)):
+        raise RetiredPythonError("ambiguous previous manager command")
+    words = shlex.split(commands[0].removeprefix("ExecStart="), posix=True)
+    if len(words) != 7:
+        raise RetiredPythonError("invalid previous manager command")
+    manager = Path(_decode_systemd_literal_percent(words[2], "ExecStart"))
+    match = re.fullmatch(r"codex_reset_manager-([0-9a-f]{64})\.py", manager.name)
+    if not match or manager.parent != root / "runners":
+        raise RetiredPythonError("invalid previous manager path")
+    _validate_safe_linux_path(manager, label="previous manager", directory=False)
+    if _sha256_file(manager) != match[1]:
+        raise RetiredPythonError("previous manager content changed")
+    expected = [python, "-I", str(manager), "--root", str(root)]
+    script = wrapper.read_text(encoding="utf-8").splitlines()
+    if (commands[0] != "ExecStart=" + _installed_exec_start([*expected, "sync", "--scheduled"])
+            or len(script) != 9 or script[0] != "#!/bin/sh"
+            or script[4] != f"if [ ! -x {shlex.quote(python)} ]; then"
+            or script[-1] != f'exec {shlex.join(expected)} "$@"'):
+        raise RetiredPythonError("previous manager Python does not match")
+
+
+def _installed_exec_start(words: Sequence[str]) -> str:
+    # Exact install_linux._unit_quote spelling, including literal percent signs.
+    return " ".join('"' + word.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%") + '"'
+                    for word in words)
+
+
+def _check_retired_python(
+    manifest_path: Path, manifest: Mapping[str, Any], command: list[str],
+    *, installing: bool, changed: bool,
+) -> str | None:
+    """Compare a job-specific digest. Never stat, resolve or run the old Python."""
+    root = manifest_path.parent.parent
+    state = root / "state"
+    policy_path = state / "policy.json"
+    try:
+        _validate_safe_linux_path(state, label="manager state", directory=True)
+        _validate_safe_linux_path(policy_path, label="manager policy", directory=False)
+        policy = _load_json(policy_path)
+        current = policy.get("currentJob")
+        if (not isinstance(current, dict) or current.get("jobId") != manifest["jobId"]
+                or current.get("manifestPath") != str(manifest_path)
+                or policy.get("accountEmailSha256") != manifest["account"]["emailSha256"]):
+            raise RetiredPythonError("previous reservation changed")
+        if not changed and "retiredPythonSha256" not in current:
+            return None
+        python = Path(command[0])
+        job = uuid.UUID(manifest["jobId"]).hex
+        suffix = f"{manifest['target']['creditIdSha256'][:12]}-{job[:8]}"
+        if (manifest_path != root / "manifests" / f"managed-{job}.json"
+                or manifest["task"]["name"] != f"codex-reset-consume-{suffix}.timer"
+                or Path(command[2]).parent != root / "runners"
+                or not python.is_absolute() or str(python) != command[0] or ".." in python.parts
+                or command[0].startswith("//") or not command[0].isprintable() or "$" in command[0]
+                or not re.fullmatch(r"python(?:3(?:\.(?:1[1-9]|[2-9][0-9]))?)?", python.name)):
+            raise RetiredPythonError("invalid retired Python binding")
+        data = json.dumps([manifest, command], sort_keys=True, separators=(",", ":")).encode()
+        digest = hashlib.sha256(data).hexdigest()
+        if "retiredPythonSha256" in current:
+            if current["retiredPythonSha256"] != digest:
+                raise RetiredPythonError("retired Python record changed")
+        elif installing:
+            _check_previous_manager_python(root, command[0])
+        else:
+            raise RetiredPythonError("missing retired Python record")
+        return digest
+    except (SystemdBusUnavailableError, SystemdQueryTimeoutError):
+        raise
+    except (GuardError, OSError, ValueError) as error:
+        raise RetiredPythonError("unverified retired Python") from error
 
 
 def _validate_systemd_task_files(
@@ -2990,7 +3087,8 @@ def _validate_systemd_task_files(
     manifest: Mapping[str, Any],
     *,
     retired: bool = False,
-) -> tuple[Path, Path]:
+    installing: bool = False,
+) -> tuple[Path, Path, str | None]:
     timer_name, service_name = _systemd_unit_names(task_name)
     unit_directory = _systemd_user_unit_directory()
     _secure_systemd_unit_directory(unit_directory)
@@ -3060,8 +3158,15 @@ def _validate_systemd_task_files(
         str(manifest_path.resolve()),
         "--live",
     ]
-    if actual_command != expected_command:
+    changed = actual_command != expected_command
+    if changed and (not retired or len(actual_command) != 7 or actual_command[1:] != expected_command[1:]):
         raise GuardError("systemd consume service command changed")
+    digest = None
+    if retired and (changed or manifest_path.name.startswith("managed-")):
+        _validate_failed_reservation(task_name, manifest)
+        digest = _check_retired_python(manifest_path, manifest, actual_command, installing=installing, changed=changed)
+        if digest and service_directives["ExecStart"] != _installed_exec_start(actual_command):
+            raise GuardError("systemd consume service command changed")
     expected_working_directory = str(runner.parent.parent.resolve())
     if service_directives["WorkingDirectory"] != expected_working_directory:
         raise GuardError("systemd consume service working directory changed")
@@ -3082,13 +3187,10 @@ def _validate_systemd_task_files(
     for key, expected in expected_service.items():
         if service_directives[key] != expected:
             raise GuardError(f"systemd consume service {key} changed")
-    return timer_path, service_path
+    return timer_path, service_path, digest
 
 
-def _validate_retired_systemd_task_contract(
-    task_name: str, manifest_path: Path, manifest: Mapping[str, Any]
-) -> None:
-    """Recheck both unit files and their loaded state without rearming the timer."""
+def _validate_failed_reservation(task_name: str, manifest: Mapping[str, Any]) -> None:
     _validate_manifest(manifest)
     execution = manifest.get("execution", {})
     if (manifest["schemaVersion"] != 2 or manifest["armed"] or manifest["state"] != "FAILED"
@@ -3096,7 +3198,16 @@ def _validate_retired_systemd_task_contract(
             or execution["failureCode"] not in {FAILURE_PRE_DISPATCH_CLI, FAILURE_PRE_DISPATCH_TASK}
             or manifest["task"]["name"] != task_name):
         raise GuardError("invalid failed reservation")
-    timer, service = _validate_systemd_task_files(task_name, manifest_path, manifest, retired=True)
+
+
+def _validate_retired_systemd_task_contract(
+    task_name: str, manifest_path: Path, manifest: Mapping[str, Any], *, installing: bool = False
+) -> str | None:
+    """Recheck both unit files and their loaded state without rearming the timer."""
+    _validate_failed_reservation(task_name, manifest)
+    timer, service, digest = _validate_systemd_task_files(
+        task_name, manifest_path, manifest, retired=True, installing=installing
+    )
     for path in (timer, service):
         properties = _validate_linux_unit_loaded(
             path.name, path, require_enabled_active=False,
@@ -3117,6 +3228,8 @@ def _validate_retired_systemd_task_contract(
                 or not SYSTEMD_CONSUME_TIMER_RE.fullmatch(fields[0].removesuffix(".service") + ".timer")
                 or fields[1] != "loaded" or fields[2] not in {"inactive", "failed"}):
             raise GuardError("unexpected systemd consume service")
+    # Setup commits the evidence together with the new runtime pins.
+    return digest
 
 
 def _validate_systemd_task_contract(
@@ -3126,7 +3239,7 @@ def _validate_systemd_task_contract(
     *,
     require_live_identity: bool,
 ) -> None:
-    timer_path, service_path = _validate_systemd_task_files(task_name, manifest_path, manifest)
+    timer_path, service_path, _ = _validate_systemd_task_files(task_name, manifest_path, manifest)
     timer_name, service_name = timer_path.name, service_path.name
     timer_properties = _validate_linux_unit_loaded(
         timer_name,

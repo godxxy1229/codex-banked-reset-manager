@@ -245,6 +245,7 @@ function Test-IsolatedCom {
     Assert-Equal 'Windows architecture' (Format-Machine ([PreviewCheck]::Host())) $HostArchitecture
     $names = 'install::scheduler_rollback', 'controller::retire_before_selecting_successor',
         'install::recovery::tests::interrupted_updates',
+        'install::recovery::update_tests::windows_file_only_repair',
         'controller::pause_tests::windows_task_stays_verifiable_after_disabling',
         'tasks::tests::windows_plans_every_start_before_the_cutoff',
         'controller::pause_tests::confirmed_missing_tasks_can_be_retired_by_direct_pause',

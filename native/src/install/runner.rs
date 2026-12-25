@@ -1,5 +1,5 @@
-//! A missing native runner can only be supplied by an explicit installation
-//! of the exact bytes already pinned in the policy. Preview is read-only.
+//! Only explicit setup or confirmed migration recovery may supply the exact
+//! bytes already pinned in the policy. Preview is read-only.
 use super::*;
 use std::{io::Write, os::windows::fs::MetadataExt};
 use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
@@ -21,34 +21,120 @@ fn present(path: &Path) -> R<bool> {
     Ok(true)
 }
 
-pub(super) struct Repair(PathBuf);
+pub(super) struct Repair {
+    bin: PathBuf,
+    src: PathBuf,
+}
 
 impl Repair {
     pub(super) fn check_source(p: &Value, src: &Path) -> R<Option<Self>> {
         if p["schemaVersion"] != 2 || p["uninstalled"] == true {
             return Ok(None);
         }
-        let sha = text(p, "nativeSha256")?;
-        let bin = runtime(sha)?;
+        let bin = pinned_runner(p)?;
         if present(&bin)? {
             return Ok(None); // The usual binding check must succeed.
         }
-        // Keep the policy requirements of model::binding even without a file.
-        check(
-            p["enabled"].is_boolean()
-                && valid_hash(text(p, "accountEmailSha256")?)
-                && p["quarantine"].is_array()
-                && p.get("currentJob").is_some()
-                && p.get("blocked").is_some(),
-            "POLICY",
-        )?;
-        check(hash(src)? == sha, "RUNNER_MISMATCH")?;
-        Ok(Some(Self(bin)))
+        check(p["nativeSha256"] == hash(src)?, "RUNNER_MISMATCH")?;
+        Ok(Some(Self {
+            bin,
+            src: src.to_owned(),
+        }))
     }
 
     pub(super) fn path(&self) -> &Path {
-        &self.0
+        &self.bin
     }
+
+    pub(super) fn publish(&self) -> R<()> {
+        install(&self.src, Some(self)).map(drop)
+    }
+
+    /// Restore only the bytes. Never clear blocks, register a task or replay
+    /// a manifest. checked_list has confirmed any absence by name. A disabled
+    /// task must still have its exact original action and trigger.
+    pub(super) fn restore(&self, list: &[Task], job: Option<&Job>, apply: bool) -> R<Value> {
+        inventory_of(list, job)?;
+        let sync = match find(list, SYNC) {
+            Some(task) => verify_sync(task, Some(self.path()))?,
+            None => SyncTask::Missing,
+        };
+        if let Some(j) = job
+            && let Some(task) = find(list, &j.name)
+        {
+            check(!task.running, "BUSY")?;
+            task.switched_on()?
+                .verify_installed(self.path(), (&j.path, j.t))?;
+        }
+        if apply {
+            self.publish()?;
+        }
+        let state = match sync {
+            SyncTask::Ready => "ready",
+            SyncTask::Disabled => "disabled",
+            SyncTask::Missing => "missing",
+        };
+        Ok(
+            json!({"ready":true,"migration":false,"repairRunner":true,"runnerOnly":true,
+            "repair":null,"schedule":null,"syncState":state}),
+        )
+    }
+}
+
+// Keep a usable installer even if a release disappears. The two slots are
+// independent of task/policy snapshots and contain no dispatch state.
+const PREVIOUS: &str = "runner-previous.exe";
+const CURRENT: &str = "runner-current.exe";
+
+fn preserve(slot: &str, sha: &str) -> R<()> {
+    let src = runtime(sha)?;
+    check(present(&src)? && hash(&src)? == sha, "BINARY")?;
+    let dst = root()?.join("backups").join(slot);
+    if !present(&dst)? || hash(&dst)? != sha {
+        let bytes = fs::read(&src).map_err(|_| "BACKUP")?;
+        check(digest(&bytes) == sha, "BINARY")?;
+        atomic(&dst, &bytes)?;
+    }
+    check(hash(&dst)? == sha, "BACKUP")?;
+    atomic(&dst.with_extension("exe.sha256"), sha.as_bytes())
+}
+
+pub(super) fn preserve_previous(p: &Value, next: &str) -> R<()> {
+    if p["schemaVersion"] == 2
+        && p["uninstalled"] != true
+        && let Some(old) = p["nativeSha256"].as_str()
+        && old != next
+    {
+        preserve(PREVIOUS, old)?;
+    }
+    Ok(())
+}
+
+pub(super) fn preserve_current(sha: &str) -> R<()> {
+    preserve(CURRENT, sha)
+}
+
+/// Only an already validated migration snapshot can select a recovery copy.
+/// Neither a filename nor its checksum can supply the trusted hash.
+pub(super) fn saved_runner(p: &Value) -> R<Option<Repair>> {
+    let bin = pinned_runner(p)?;
+    if present(&bin)? {
+        binding(p)?;
+        return Ok(None);
+    }
+    let sha = text(p, "nativeSha256")?;
+    for slot in [PREVIOUS, CURRENT] {
+        let src = root()?.join("backups").join(slot);
+        let record = src.with_extension("exe.sha256");
+        if present(&src)?
+            && present(&record)?
+            && fs::read(&record).is_ok_and(|s| s == sha.as_bytes())
+        {
+            check(hash(&src)? == sha, "RUNNER_MISMATCH")?;
+            return Ok(Some(Repair { bin, src }));
+        }
+    }
+    Err("BACKUP")
 }
 
 /// Publish a complete, verified file only if the destination is still absent.
@@ -62,8 +148,11 @@ pub(super) fn install(src: &Path, repair: Option<&Repair>) -> R<PathBuf> {
     if present(&bin)? {
         check(repair.is_none(), "BINARY")?;
     } else {
-        let mut tmp =
-            tempfile::NamedTempFile::new_in(bin.parent().ok_or("PATH")?).map_err(|_| "WRITE")?;
+        let dir = bin.parent().ok_or("PATH")?;
+        // Recovery, unlike installation, does not run prepare().
+        fs::create_dir_all(dir).map_err(|_| "WRITE")?;
+        check(!present(&bin)?, "BINARY")?;
+        let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(|_| "WRITE")?;
         let bytes = fs::read(src).map_err(|_| "READ")?;
         check(digest(&bytes) == sha, "BINARY")?;
         tmp.write_all(&bytes)

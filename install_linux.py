@@ -24,6 +24,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 from pathlib import Path
@@ -31,7 +32,7 @@ from types import ModuleType
 from typing import Any, Iterator, Mapping, Sequence
 
 
-APP_VERSION = "3.0.0-beta.10"
+APP_VERSION = "3.0.0-beta.11"
 MINIMUM_CODEX_VERSION = (0, 144, 1)
 MANAGER_SERVICE = "codex-reset-manager-sync.service"
 MANAGER_TIMER = "codex-reset-manager-sync.timer"
@@ -862,13 +863,48 @@ def _consume_timer(service_name: str, trigger: dt.datetime) -> bytes:
 
 
 def _systemctl(*arguments: str, check: bool = True) -> subprocess.CompletedProcess[str]:
-    return _run(["systemctl", "--user", *arguments], timeout=30, check=check)
+    result = _run(["systemctl", "--user", *arguments], timeout=30, check=check)
+    # These queries use nonzero exit codes for ordinary negative answers.
+    # Even with check=False require the matching machine-readable answer.
+    if arguments[0] == "is-enabled":
+        expected = {"enabled": 0, "enabled-runtime": 0, "disabled": 1}
+    elif arguments[0] == "is-active":
+        expected = {"active": 0, "inactive": 3, "failed": 3}
+    else:
+        return result
+    if expected.get(result.stdout.strip()) != result.returncode:
+        raise InstallError(f"Cannot confirm {arguments[0]} for {arguments[-1]}.")
+    return result
+
+
+def _unit_activity(name: str) -> str | None:
+    """None means systemd explicitly reported an absent, inactive unit."""
+    result = _systemctl(
+        "show", "--no-pager", "--property=LoadState", "--property=ActiveState",
+        name, check=False,
+    )
+    lines = sorted(result.stdout.splitlines())
+    if not result.stderr.strip():
+        if result.returncode in (0, 4) and lines == ["ActiveState=inactive", "LoadState=not-found"]:
+            return None
+        if (result.returncode == 0 and len(lines) == 2 and lines[1] == "LoadState=loaded"
+                and lines[0].startswith("ActiveState=")):
+            return lines[0].removeprefix("ActiveState=")
+    raise InstallError(f"Cannot confirm the systemd state of {name}.")
 
 
 def _unit_state(name: str) -> UnitState:
-    enabled = _systemctl("is-enabled", "--quiet", name, check=False).returncode == 0
-    active = _systemctl("is-active", "--quiet", name, check=False).returncode == 0
-    return UnitState(enabled=enabled, active=active)
+    activity = _unit_activity(name)
+    if activity is None:
+        return UnitState(False, False)
+    if activity not in {"inactive", "active", "failed"}:
+        raise InstallError(f"Cannot confirm the systemd state of {name}.")
+    enabled = _systemctl("is-enabled", name, check=False)
+    active = _systemctl("is-active", name, check=False)
+    if (enabled.stderr.strip() or active.stderr.strip()
+            or (active.stdout and active.stdout.strip() != activity)):
+        raise InstallError(f"Cannot confirm the systemd state of {name}.")
+    return UnitState(enabled.returncode == 0, active.returncode == 0)
 
 
 def _loaded_unit_properties(name: str) -> dict[str, str]:
@@ -913,14 +949,13 @@ def _validate_loaded_unit(name: str, path: Path, expected: bytes) -> None:
 
 
 def _restore_unit_state(name: str, state: UnitState) -> None:
-    if state.enabled:
-        _systemctl("enable", name)
-    else:
-        _systemctl("disable", name, check=False)
-    if state.active:
-        _systemctl("start", name)
-    else:
-        _systemctl("stop", name, check=False)
+    current = _unit_state(name)
+    if current.enabled != state.enabled:
+        _systemctl("enable" if state.enabled else "disable", name)
+    if current.active != state.active:
+        _systemctl("start" if state.active else "stop", name)
+    if _unit_state(name) != state:
+        raise InstallError(f"Could not restore the systemd state of {name}.")
 
 
 def _wait_manager_inactive(
@@ -933,8 +968,8 @@ def _wait_manager_inactive(
     # A Type=oneshot service is "activating" while ExecStart is running.
     # is-active --quiet alone reports that state as inactive.
     while True:
-        active = _systemctl("show", "--property=ActiveState", "--value", MANAGER_SERVICE).stdout.strip()
-        if active in {"inactive", "failed"}:
+        active = _unit_activity(MANAGER_SERVICE)
+        if active in {None, "inactive", "failed"}:
             return
         if not active:
             raise InstallError("Cannot confirm the ManagerSync service state.")
@@ -1203,6 +1238,7 @@ def _pause_for_python_change(layout: Layout, runtime: RuntimeFiles) -> None:
         if service_path.read_bytes() == _consume_service(runtime, layout, path):
             return
         installed, _ = _plan_python_recovery(layout, runtime, path, manifest, service_path)
+        _unit_state(task_name)
     # The manager takes these locks itself, so they are released for this call.
     try:
         _invoke_manager(installed, layout, ["pause"])
@@ -1290,6 +1326,29 @@ def _wrapper(runtime: RuntimeFiles, layout: Layout) -> bytes:
     ).encode()
 
 
+def _bootstrap_policy(
+    layout: Layout, runtime: RuntimeFiles, original: FileSnapshot
+) -> dict[str, Any]:
+    # The manager locks and writes its own state directory. Give it a private
+    # copy so even a timeout after its save cannot publish uncommitted pins.
+    # Jobs resolve to their original paths for the manager's currentJob check.
+    with tempfile.TemporaryDirectory(dir=layout.state, prefix=".bootstrap-") as directory:
+        root = Path(directory)
+        staged = dataclasses.replace(layout, root=root, state=root / "state", manifests=root / "manifests")
+        policy_path = staged.state / "policy.json"
+        if original.exists:
+            _atomic_write(policy_path, original.data, 0o600)
+        if os.name == "nt":
+            # Windows test hosts can create a junction without symlink privileges.
+            import _winapi
+
+            _winapi.CreateJunction(str(layout.manifests), str(staged.manifests))
+        else:
+            staged.manifests.symlink_to(layout.manifests, target_is_directory=True)
+        _invoke_manager(runtime, staged, ["status", "--json", "--install-bootstrap"])
+        return _read_json(policy_path, "Manager policy")
+
+
 def _rollback_normal_install(
     layout: Layout,
     snapshots: Mapping[Path, FileSnapshot],
@@ -1297,22 +1356,35 @@ def _rollback_normal_install(
     active_files: Mapping[Path, str],
     active_states: Mapping[str, UnitState],
     manager_path: Path,
+    written: Mapping[Path, bytes],
 ) -> None:
+    """Undo only our own writes, still holding controller then dispatch."""
     policy_path = layout.state / "policy.json"
+    errors: list[str] = []
+    timer_path = layout.unit_dir / MANAGER_TIMER
+    # Undo partial enable --now before removing a first install's unit files.
+    if timer_path in written and not snapshots[timer_path].exists:
+        try:
+            _restore_unit_state(MANAGER_TIMER, prior_state)
+        except Exception as error:
+            errors.append(f"ManagerSync state: {type(error).__name__}")
     active_unchanged = True
     try:
         _assert_snapshots_unchanged(active_files, active_states)
-    except InstallError:
+    except (InstallError, OSError):
         active_unchanged = False
-    errors: list[str] = []
-    for path, snapshot in snapshots.items():
-        if path == policy_path and not active_unchanged:
-            continue
+    block_policy = False
+    for path, data in written.items():
         try:
-            _restore(path, snapshot)
+            if _snapshot(path).data != data:
+                errors.append(f"{path.name} changed during installation; kept the newer state")
+            elif path == policy_path and not active_unchanged:
+                block_policy = True
+            else:
+                _restore(path, snapshots[path])
         except Exception as error:
             errors.append(f"{path.name}: {type(error).__name__}")
-    if not active_unchanged:
+    if block_policy:
         # Restoring a policy snapshot with a stale currentJob reference could
         # allow succession after a one-shot changed concurrently.  Keep the
         # restored runtime pins, but force a schema-valid paused/block state.
@@ -1334,18 +1406,21 @@ def _rollback_normal_install(
             safe_policy["updatedAtUtc"] = timestamp
             _validate_policy_with_manager(manager_path, safe_policy)
             rendered = (json.dumps(safe_policy, indent=2, sort_keys=True) + "\n").encode()
+            if _snapshot(policy_path).data != written[policy_path]:
+                raise InstallError("The rollback policy changed.")
             _atomic_write(policy_path, rendered, 0o600)
             if policy_path.read_bytes() != rendered:
                 raise InstallError("Safe rollback policy readback changed.")
+            errors.append("active one-shot changed; automation was paused and blocked")
         except Exception as error:
             errors.append(f"safe blocked policy: {type(error).__name__}")
     try:
-        _systemctl("daemon-reload")
-        _restore_unit_state(MANAGER_TIMER, prior_state)
+        if any(path.parent == layout.unit_dir for path in written):
+            _systemctl("daemon-reload")
+        if timer_path not in written or snapshots[timer_path].exists:
+            _restore_unit_state(MANAGER_TIMER, prior_state)
     except Exception as error:
         errors.append(f"ManagerSync state: {type(error).__name__}")
-    if not active_unchanged:
-        errors.append("active one-shot changed; automation was paused and blocked")
     if errors:
         raise InstallError("Installation rollback was incomplete: " + "; ".join(errors))
 
@@ -1379,60 +1454,70 @@ def _install_normal(args: argparse.Namespace) -> dict[str, Any]:
     # Everything setup can check in advance has passed. Cancel only on request,
     # and before the snapshots so a rollback cannot restore the old reservation.
     if args.pause_and_replace_python:
+        _unit_state(MANAGER_TIMER)
         _pause_for_python_change(layout, runtime)
 
     policy_path = layout.state / "policy.json"
     service_path = layout.unit_dir / MANAGER_SERVICE
     timer_path = layout.unit_dir / MANAGER_TIMER
     paths = (policy_path, service_path, timer_path, layout.wrapper)
-    snapshots = {path: _snapshot(path) for path in paths}
-    prior_state = _unit_state(MANAGER_TIMER)
-    active_files, active_states = _active_manifest_snapshot(layout, runtime)
+    enrollment = layout.state / "enrollment.json"
+    _wait_manager_inactive()
+    with _installer_locks(layout):
+        if enrollment.exists():
+            raise InstallError("The manager was still creating a reservation.")
+        snapshots = {path: _snapshot(path) for path in paths}
+        prior_state = _unit_state(MANAGER_TIMER)
+        active_files, active_states = _active_manifest_snapshot(layout, runtime)
 
-    _systemctl("stop", MANAGER_TIMER, check=False)
-    try:
-        _wait_manager_inactive()
-        # Bootstrap through the manager before retaining its own locks; a
-        # manager process must acquire those same locks to write a valid
-        # schema.  ManagerSync is stopped and active one-shot bytes/state are
-        # checked on both sides of this short handoff.
-        _assert_snapshots_unchanged(active_files, active_states)
-        _invoke_manager(runtime, layout, ["status", "--json", "--install-bootstrap"])
-        with _installer_locks(layout):
-            if _active_manifest_snapshot(layout, runtime) != (active_files, active_states):
-                raise InstallError("The active reservation changed during installation.")
-            policy = _read_json(policy_path, "Manager policy")
-            if policy.get("runtimeInstaller") != str(installer) or policy.get("runtimeGuard") != str(guard):
-                raise InstallError("Manager policy did not pin the installed immutable runtimes.")
-            if snapshots[policy_path].exists:
-                old_policy = json.loads(snapshots[policy_path].data)
-                if policy.get("enabled") is not old_policy.get("enabled"):
-                    raise InstallError("Installation changed the existing automatic-use state.")
-            elif policy.get("enabled") is not False:
-                raise InstallError("A new Linux installation must start paused.")
-            policy["approvedCli"] = {
-                "codexExe": str(Path(str(trusted_cli["path"])).resolve()),
-                "codexVersion": str(trusted_cli["version"]),
-                "codexSha256": str(trusted_cli["sha256"]).lower(),
-                "signerSubject": str(trusted_cli["signerSubject"]),
-                "approvedAtUtc": dt.datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            }
-            policy["updatedAtUtc"] = dt.datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-            _validate_policy_with_manager(manager, policy)
-            rendered_policy = (json.dumps(policy, indent=2, sort_keys=True) + "\n").encode()
-            _atomic_write(
-                policy_path,
-                rendered_policy,
-                0o600,
-            )
+    original = snapshots[policy_path]
+    policy = _bootstrap_policy(layout, runtime, original)
+    if policy.get("runtimeInstaller") != str(installer) or policy.get("runtimeGuard") != str(guard):
+        raise InstallError("Manager policy did not pin the installed immutable runtimes.")
+    if original.exists:
+        if policy.get("enabled") is not json.loads(original.data).get("enabled"):
+            raise InstallError("Installation changed the existing automatic-use state.")
+    elif policy.get("enabled") is not False:
+        raise InstallError("A new Linux installation must start paused.")
+    timestamp = dt.datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    policy["approvedCli"] = {
+        "codexExe": str(Path(str(trusted_cli["path"])).resolve()),
+        "codexVersion": str(trusted_cli["version"]),
+        "codexSha256": str(trusted_cli["sha256"]).lower(),
+        "signerSubject": str(trusted_cli["signerSubject"]),
+        "approvedAtUtc": timestamp,
+    }
+    policy["updatedAtUtc"] = timestamp
+    _validate_policy_with_manager(manager, policy)
+    rendered_policy = (json.dumps(policy, indent=2, sort_keys=True) + "\n").encode()
+    expected_service = _manager_service(runtime, layout)
+    expected_timer = _manager_timer()
+    written: dict[Path, bytes] = {}
+
+    def commit(path: Path, data: bytes, mode: int) -> None:
+        if _snapshot(path) != snapshots[path]:
+            raise InstallError(f"{path.name} changed during installation.")
+        _atomic_write(path, data, mode)
+        written[path] = data
+
+    # Nothing live has been changed during bootstrap. A busy lock, pause or
+    # new reservation here must abort without rolling back another writer.
+    with _installer_locks(layout):
+        if (enrollment.exists() or any(_snapshot(path) != snapshots[path] for path in paths)
+                or _active_manifest_snapshot(layout, runtime) != (active_files, active_states)
+                or _unit_state(MANAGER_TIMER) != prior_state):
+            raise InstallError("Manager state changed during installation. Retry setup.")
+        try:
+            if prior_state.active:
+                _systemctl("stop", MANAGER_TIMER)
+            _wait_manager_inactive(timeout=0)
+            commit(policy_path, rendered_policy, 0o600)
             if policy_path.read_bytes() != rendered_policy:
                 raise InstallError("Manager policy readback differs from the committed bytes.")
             _validate_policy_with_manager(manager, _read_json(policy_path, "Manager policy"))
-            expected_service = _manager_service(runtime, layout)
-            expected_timer = _manager_timer()
-            _atomic_write(service_path, expected_service, 0o600)
-            _atomic_write(timer_path, expected_timer, 0o600)
-            _atomic_write(layout.wrapper, _wrapper(runtime, layout), 0o700)
+            commit(service_path, expected_service, 0o600)
+            commit(timer_path, expected_timer, 0o600)
+            commit(layout.wrapper, _wrapper(runtime, layout), 0o700)
             _systemctl("daemon-reload")
             _validate_loaded_unit(MANAGER_SERVICE, service_path, expected_service)
             _validate_loaded_unit(MANAGER_TIMER, timer_path, expected_timer)
@@ -1440,8 +1525,9 @@ def _install_normal(args: argparse.Namespace) -> dict[str, Any]:
             if _unit_state(MANAGER_TIMER) != UnitState(enabled=True, active=True):
                 raise InstallError("ManagerSync timer was not enabled and active.")
             _assert_snapshots_unchanged(active_files, active_states)
-    except Exception as installation_error:
-        try:
+            if _snapshot(policy_path).data != rendered_policy:
+                raise InstallError("Manager policy changed during installation.")
+        except Exception:
             _rollback_normal_install(
                 layout,
                 snapshots,
@@ -1449,10 +1535,9 @@ def _install_normal(args: argparse.Namespace) -> dict[str, Any]:
                 active_files,
                 active_states,
                 manager,
+                written,
             )
-        except InstallError as rollback_error:
-            raise rollback_error from installation_error
-        raise
+            raise
 
     return {
         "installRoot": str(layout.root),

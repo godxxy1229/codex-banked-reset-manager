@@ -440,3 +440,95 @@ fn confirmed_missing_tasks_can_be_retired_by_direct_pause() {
         assert!(tasks.list().unwrap().is_empty());
     });
 }
+
+#[test]
+fn stop_wins_over_an_in_flight_sync_even_on_network_error() {
+    for (enabled, result) in [(true, Ok(())), (true, Err("TIME")), (false, Ok(()))] {
+        let f = Fixture::new();
+        if !enabled {
+            f.pause().unwrap();
+            f.assert_clean();
+        }
+        let mut sync = SyncLock::acquire().unwrap();
+        let dispatch = lock(&f.state("dispatch.lock")).unwrap();
+        let observed = sync.query_with(enabled.then_some(&f.job), stored, || {
+            // A user action runs while a probe is outstanding. No sleeps:
+            // even a zero timeout must suffice to revoke consent.
+            f.pause().unwrap();
+            result
+        });
+        assert_eq!(observed, Err("BUSY"));
+        assert!(sync.0.is_none());
+        assert_eq!(stored().unwrap()["enabled"], false);
+        drop(dispatch);
+        if enabled {
+            f.assert_pending();
+            f.resume().unwrap();
+        }
+        f.assert_clean();
+    }
+}
+
+#[test]
+fn inspection_checks_both_snapshot_and_manifest_before_relocking() {
+    let f = Fixture::new();
+    let _dispatch = lock(&f.state("dispatch.lock")).unwrap();
+    let mut sync = SyncLock::acquire().unwrap();
+    assert_eq!(
+        sync.query_with(Some(&f.job), stored, || Err::<(), _>("TIME")),
+        Err("TIME")
+    );
+    assert!(sync.0.is_some());
+    assert_eq!(
+        sync.query_with(Some(&f.job), stored, || {
+            f.finish("FAILED", "ACCOUNT", false);
+            Ok(())
+        }),
+        Err("BUSY")
+    );
+    assert!(sync.0.is_none());
+    assert_eq!(f.manifest()["execution"]["failureCode"], "ACCOUNT");
+}
+
+#[test]
+fn only_an_intact_prepared_record_can_be_cancelled_when_registration_was_interrupted() {
+    for kind in ["clean", "posted", "outcome", "armed", "invalid"] {
+        let mut f = Fixture::new();
+        f.fake.task.take();
+        f.fake.enabled.set(false);
+        let j = &mut f.job;
+        j.data["state"] = json!("PREPARED");
+        j.data["armed"] = json!(kind == "armed");
+        match kind {
+            "posted" => j.data["execution"]["phase"] = json!("postDispatch"),
+            "outcome" => j.data["execution"]["result"] = json!("FAILED"),
+            "invalid" => j.data["execution"]["failureCode"] = json!("OTHER"),
+            _ => {}
+        }
+        j.save().unwrap();
+        if kind == "clean" {
+            f.pause().unwrap();
+            f.assert_clean();
+            assert_eq!(f.manifest()["execution"]["failureCode"], "PAUSED");
+            assert_eq!(stored().unwrap()["quarantine"], json!([]));
+        } else {
+            assert_eq!(f.pause(), Err("MISSING_TASK"), "{kind}");
+            f.assert_pending();
+            assert_eq!(f.manifest(), f.job.data);
+        }
+    }
+}
+
+// The send-path fixture already has a bound, running job and both file locks.
+pub(crate) fn pause_running_job() {
+    let fake = Fake::default();
+    let j = Job::from(&stored().unwrap()).unwrap().unwrap();
+    let action = xml(&exe().unwrap(), Some((&j.path, j.t))).unwrap();
+    fake.task.replace(Some((j.name.clone(), action)));
+    fake.enabled.set(true);
+    fake.running.set(true);
+    pause_with(Duration::ZERO, stored, || Ok(&fake)).unwrap();
+    assert_eq!(stored().unwrap()["enabled"], false);
+    assert!(!fake.enabled.get());
+    assert!(j.cancelled());
+}

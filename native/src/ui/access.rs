@@ -44,6 +44,7 @@ impl View {
         let mut parts = Vec::new();
         if self.setup {
             parts.extend([self.t(key).to_string(), self.setup_hint().into()]);
+            parts.extend(self.runner_note().map(String::from));
         } else {
             parts.push(self.tooltip());
             if self.scheduled() {
@@ -53,6 +54,9 @@ impl View {
             } else {
                 let (title, hint) = self.message();
                 parts.extend([title.into(), hint]);
+                if key == "off" {
+                    parts.push(self.status_line());
+                }
             }
             if self.details {
                 for (name, value) in self.detail_rows() {
@@ -118,10 +122,7 @@ pub(super) unsafe fn restore(h: HWND) {
         }
         return;
     }
-    let target = landing(s.focus, s.busy, |id| {
-        let ctl = GetDlgItem(h, id);
-        IsWindowVisible(ctl) != 0 && IsWindowEnabled(ctl) != 0
-    });
+    let target = landing(s.focus, s.busy, |id| usable(h, GetDlgItem(h, id)));
     if let Some(id) = target {
         edit(|v| v.focus = 0);
         SetFocus(GetDlgItem(h, id));
@@ -133,6 +134,59 @@ fn landing(saved: i32, busy: bool, usable: impl Fn(i32) -> bool) -> Option<i32> 
         return usable(saved).then_some(saved);
     }
     [saved, 3, 1].into_iter().find(|id| usable(*id))
+}
+
+// WS_VISIBLE stays set even for a button clipped entirely by the divider or
+// the client edge. Keep those buttons in the Tab order, but never activate one.
+fn in_view(s: &View, id: i32, r: RECT, client: RECT) -> bool {
+    let mut top = client.top;
+    if !s.setup && id >= 4 {
+        if !s.details || s.slide.is_some() {
+            return false;
+        }
+        top = top.max(s.px(TOP));
+    }
+    r.left.max(client.left) < r.right.min(client.right)
+        && r.top.max(top) < r.bottom.min(client.bottom)
+}
+
+pub(super) unsafe fn usable(h: HWND, ctl: HWND) -> bool {
+    if ctl.is_null()
+        || GetParent(ctl) != h
+        || IsWindowVisible(ctl) == 0
+        || IsWindowEnabled(ctl) == 0
+    {
+        return false;
+    }
+    let id = GetDlgCtrlID(ctl);
+    let mut r: RECT = std::mem::zeroed();
+    let mut client: RECT = std::mem::zeroed();
+    if !(1..=LAST_BUTTON).contains(&id)
+        || GetWindowRect(ctl, &mut r) == 0
+        || GetClientRect(h, &mut client) == 0
+    {
+        return false;
+    }
+    MapWindowPoints(null_mut(), h, (&mut r as *mut RECT).cast(), 2);
+    UI.with_borrow(|s| in_view(s, id, r, client))
+}
+
+unsafe fn keep_focus_visible(h: HWND) {
+    let ctl = GetFocus();
+    if ctl.is_null()
+        || GetParent(ctl) != h
+        || !(4..=LAST_BUTTON).contains(&GetDlgCtrlID(ctl))
+        || usable(h, ctl)
+    {
+        return;
+    }
+    // The user deliberately scrolled. Moving focus must not undo that scroll.
+    let target = [3, 1]
+        .into_iter()
+        .map(|id| GetDlgItem(h, id))
+        .find(|&c| usable(h, c));
+    edit(|s| s.focus = 0);
+    SetFocus(target.unwrap_or(h));
 }
 
 // Work area. Text keeps the size chosen in Windows and Details scrolls.
@@ -267,6 +321,7 @@ pub(super) unsafe fn scroll_to(h: HWND, y: i32) {
     if s.slide.is_none() && y != s.scroll {
         edit(|v| v.scroll = y);
         layout_controls(h, true);
+        keep_focus_visible(h);
     }
 }
 /// Bring a focused Details button into view.

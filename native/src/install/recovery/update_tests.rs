@@ -107,7 +107,10 @@ struct Host {
 type World = (Vec<Option<Vec<u8>>>, Vec<(String, String, bool)>);
 impl Host {
     fn new(state: SyncTask) -> Self {
-        let (_, job, old) = fixture_at(now() + 7200);
+        Self::at(state, now() + 7200)
+    }
+    fn at(state: SyncTask, expiry: i64) -> Self {
+        let (_, job, old) = fixture_at(expiry);
         fs::write(shortcut().unwrap(), "original link").unwrap();
         let bytes = b"updated placeholder";
         let next = runtime(&digest(bytes)).unwrap();
@@ -169,7 +172,19 @@ impl Host {
         let job = Job::from(&p)?;
         let repair = Repair::check_source(&p, src)?;
         let (_, list) = setup_tasks(Ok(tasks), job.as_ref())?;
-        let sync = admit(&list, &mut p, job.as_ref(), in_time, repair.as_ref())?;
+        if let Some(repair) = repair {
+            let result = repair.restore(&list, job.as_ref(), apply)?;
+            assert_eq!(result["runnerOnly"], true);
+            assert_eq!(result["migration"], false);
+            assert!(result["repair"].is_null() && result["schedule"].is_null());
+            return Ok(match text(&result, "syncState")? {
+                "ready" => Ready,
+                "disabled" => Disabled,
+                "missing" => Missing,
+                _ => panic!("unknown sync state"),
+            });
+        }
+        let sync = admit(&list, &mut p, job.as_ref(), in_time)?;
         if !apply {
             return Ok(sync);
         }
@@ -179,7 +194,7 @@ impl Host {
             time: "synchronized",
             at: &|| Ok(now()),
         };
-        let bin = runner::install(src, repair.as_ref())?;
+        let bin = runner::install(src, None)?;
         switch(&tasks, &list, p, job, &bin, found)?;
         Ok(sync)
     }
@@ -269,7 +284,7 @@ fn missing_sync_and_consume_require_a_completed_pause() {
             let (folder, list) = setup_tasks::<&Fake>(Err("NOT_INSTALLED"), None).unwrap();
             assert!(folder.is_none() && list.is_empty());
             assert_eq!(
-                admit(&list, &mut previous().unwrap(), None, true, None),
+                admit(&list, &mut previous().unwrap(), None, true),
                 Ok(Missing)
             );
             assert_eq!(host.update(), Ok(Missing));
@@ -336,7 +351,9 @@ fn only_matching_explicit_setup_restores_an_absent_runner() {
                     assert!(job.armed());
                 }
                 let tasks = &host.fake.tasks.borrow();
-                assert_eq!(verify_existing(tasks, &p, job.as_ref()), Ok(Ready));
+                assert_eq!(verify_existing(tasks, &p, job.as_ref()), Ok(state));
+                assert_eq!(host.world(), before);
+                assert!(host.fake.calls.borrow().is_empty());
                 assert_eq!(
                     tasks.iter().filter(|t| t.enabled && t.name != SYNC).count(),
                     usize::from(!paused)
@@ -344,6 +361,98 @@ fn only_matching_explicit_setup_restores_an_absent_runner() {
             });
         }
     }
+}
+
+#[test]
+fn file_only_repair_ignores_migration_margin_and_preserves_dispatch_evidence() {
+    for left in [1125, 1124, 300, 0, -120] {
+        isolated(|| {
+            let at = now();
+            let host = Host::at(Ready, at + left);
+            let src = host.missing_runner();
+            let in_time = available(host.job.t, at, at);
+            host.edit("blocked", blocked("TIME"));
+            host.edit("quarantine", json!([{"reason":"INDETERMINATE"}]));
+            let before = host.world();
+            assert_eq!(host.install_from(&src, in_time, false), Ok(Ready));
+            assert!(!host.old.exists());
+            assert_eq!(host.install_from(&src, in_time, true), Ok(Ready));
+            assert_eq!(binding(&previous().unwrap()).unwrap(), host.old);
+            assert_eq!(host.world(), before);
+            assert!(!marker().unwrap().exists() && host.fake.calls.borrow().is_empty());
+            if !in_time {
+                assert_eq!(host.update_in_time(false), Err("NOT_MIGRATABLE"));
+                assert_eq!(host.world(), before);
+            }
+        });
+    }
+}
+
+#[test]
+fn file_only_repair_never_resumes_a_pause_or_an_uncertain_job() {
+    for sent in [false, true] {
+        for missing in [false, true] {
+            isolated(|| {
+                let mut host = Host::at(Disabled, now() - 120);
+                let src = host.missing_runner();
+                if sent {
+                    host.job.finish("INDETERMINATE", "LOST", true).unwrap();
+                } else {
+                    host.edit("enabled", json!(false));
+                    host.job.cancel().unwrap();
+                }
+                if missing {
+                    host.fake.tasks.borrow_mut().retain(|t| t.name == SYNC);
+                } else {
+                    (&host.fake).disable(&host.job.name).unwrap();
+                    host.fake.calls.borrow_mut().clear();
+                }
+                let cancel = host.job.path.with_extension("json.cancel");
+                let cancelled = fs::read(&cancel).ok();
+                let before = host.world();
+                assert_eq!(host.install_from(&src, false, true), Ok(Disabled));
+                assert_eq!(fs::read(cancel).ok(), cancelled);
+                assert_eq!(host.world(), before);
+                assert!(!Job::from(&previous().unwrap()).unwrap().unwrap().armed());
+                assert!(host.fake.calls.borrow().is_empty());
+            });
+        }
+    }
+}
+
+#[test]
+fn file_only_repair_checks_disabled_tasks_inventory_and_lookup_failures() {
+    isolated(|| {
+        let host = Host::new(Disabled);
+        let src = host.missing_runner();
+        host.edit("enabled", json!(false));
+        let refuse = |code| {
+            let before = host.world();
+            assert_eq!(host.install_from(&src, false, true), Err(code));
+            assert_eq!(host.world(), before);
+            assert!(!host.old.exists() && host.fake.calls.borrow().is_empty());
+        };
+        let action = xml(&host.old, Some((&host.job.path, host.job.t))).unwrap();
+        let off = switched_off(&action);
+        host.fake.set(
+            &host.job.name,
+            &off.replace("--live", "--wrong"),
+            false,
+            false,
+        );
+        refuse("TASK_ACTION");
+        host.fake.set(&host.job.name, &off, false, true);
+        refuse("BUSY");
+        host.fake.set(&host.job.name, &off, false, false);
+        host.fake.set("Consume-Other", "", true, false);
+        refuse("EXTRA_TASK");
+        host.fake.tasks.borrow_mut().retain(|t| t.name == SYNC);
+        host.fake.broken.set("get");
+        refuse("TASK");
+        host.fake.broken.set("");
+        host.edit("jobBinding", json!(digest(b"wrong binding")));
+        refuse("JOB_BINDING");
+    });
 }
 
 #[test]
@@ -390,8 +499,6 @@ fn a_rejected_reservation_does_not_publish_the_runner() {
         let host = Host::new(Ready);
         let src = host.missing_runner();
         let before = host.world();
-        assert_eq!(host.install_from(&src, false, true), Err("NOT_MIGRATABLE"));
-        assert_eq!(host.world(), before);
         let wrong = xml(&host.next, None).unwrap();
         host.fake.set(SYNC, &wrong, true, false);
         assert_eq!(host.install_from(&src, true, true), Err("TASK_COMMAND"));
@@ -400,6 +507,7 @@ fn a_rejected_reservation_does_not_publish_the_runner() {
         host.fake.set(&host.job.name, &wrong, true, false);
         assert_eq!(host.install_from(&src, true, true), Err("TASK_COMMAND"));
         assert!(!host.old.exists() && !marker().unwrap().exists());
+        assert_eq!(host.world().0, before.0);
         assert!(host.fake.calls.borrow().is_empty());
     });
 }
@@ -412,6 +520,10 @@ fn interrupted_repair_keeps_the_snapshot_bound_and_paused() {
         host.pause();
         let src = host.missing_runner();
         let before = host.world();
+        assert_eq!(host.install_from(&src, false, true), Ok(Missing));
+        assert_eq!(host.world(), before);
+        assert!(host.fake.calls.borrow().is_empty());
+        // Only a separate, ordinary update can register ManagerSync.
         host.fake.ends.set(Some((1, true)));
         assert!(catch_unwind(AssertUnwindSafe(|| host.install_from(&src, true, true))).is_err());
         host.fake.ends.set(None);
@@ -684,6 +796,90 @@ fn an_interrupted_update_is_recovered_exactly() {
 }
 
 #[test]
+fn installer_copies_match_only_their_pinned_version() {
+    isolated(|| {
+        let host = Host::new(Ready);
+        let dir = root().unwrap().join("backups");
+        let current = dir.join("runner-current.exe");
+        let prior = dir.join("runner-previous.exe");
+        host.update().unwrap();
+        host.update().unwrap();
+        for (slot, bin) in [(&current, &host.next), (&prior, &host.old)] {
+            let sha = hash(bin).unwrap();
+            assert_eq!(hash(slot).unwrap(), sha);
+            assert_eq!(
+                fs::read_to_string(slot.with_extension("exe.sha256")).unwrap(),
+                sha
+            );
+        }
+        fs::remove_file(&host.next).unwrap();
+        let before = host.world();
+        assert_eq!(
+            host.install_from(&prior, false, true),
+            Err("RUNNER_MISMATCH")
+        );
+        assert!(!host.next.exists());
+        assert_eq!(host.install_from(&current, false, true), Ok(Ready));
+        assert_eq!(host.world(), before);
+        host.assert_updated(true);
+    });
+}
+
+#[test]
+fn interrupted_update_can_restore_only_verified_bytes_and_an_unsent_job() {
+    isolated(|| {
+        let mut host = Host::new(Ready);
+        let before = host.world();
+        host.fake.ends.set(Some((1, true)));
+        assert!(catch_unwind(AssertUnwindSafe(|| host.update())).is_err());
+        host.fake.ends.set(None);
+        host.fake.calls.borrow_mut().clear();
+        let prior = root().unwrap().join("backups").join("runner-previous.exe");
+        let bytes = fs::read(&prior).unwrap();
+        let old_token = Plan::read().unwrap().token;
+        fs::remove_file(&host.old).unwrap();
+        let plan = Plan::read().unwrap();
+        assert_ne!(plan.token, old_token);
+        plan.validate(&&host.fake).unwrap();
+        assert!(!host.old.exists());
+        let record = prior.with_extension("exe.sha256");
+        fs::write(&record, digest(b"wrong")).unwrap();
+        assert_eq!(plan.apply(&&host.fake, |_| Ok(now())), Err("BACKUP"));
+        fs::write(&record, digest(&bytes)).unwrap();
+        fs::write(&prior, b"wrong").unwrap();
+        assert_eq!(
+            plan.apply(&&host.fake, |_| Ok(now())),
+            Err("RUNNER_MISMATCH")
+        );
+        fs::write(&prior, &bytes).unwrap();
+        fs::write(&host.old, b"other file").unwrap();
+        assert_eq!(plan.apply(&&host.fake, |_| Ok(now())), Err("POLICY"));
+        assert_eq!(fs::read(&host.old).unwrap(), b"other file");
+        fs::remove_file(&host.old).unwrap();
+        assert_eq!(
+            plan.apply(&&host.fake, |_| Ok(host.job.t - 1124)),
+            Err("RECOVERY_TIME")
+        );
+        assert!(!host.old.exists() && host.fake.calls.borrow().is_empty());
+        plan.apply(&&host.fake, |_| Ok(now())).unwrap();
+        assert_eq!(fs::read(&host.old).unwrap(), bytes);
+        assert_eq!(host.world(), before);
+
+        backup(&(&host.fake).list().unwrap(), Some(&host.job)).unwrap();
+        fs::remove_file(&host.old).unwrap();
+        host.fake.calls.borrow_mut().clear();
+        host.job.finish("INDETERMINATE", "LOST", true).unwrap();
+        let sent = host.world();
+        assert_eq!(
+            Plan::read().unwrap().apply(&&host.fake, |_| Ok(now())),
+            Err("RECOVERY_CHANGED")
+        );
+        assert!(!host.old.exists() && host.fake.calls.borrow().is_empty());
+        assert_eq!(host.world(), sent);
+    });
+}
+
+#[test]
 fn a_backup_only_excuses_the_sync_task() {
     isolated(|| {
         let host = Host::new(Disabled);
@@ -750,6 +946,48 @@ fn removal_works_without_a_sync_task() {
     }
 }
 
+#[test]
+#[ignore = "uses a throwaway Windows Task Scheduler folder and non-executable files"]
+fn windows_file_only_repair() {
+    for (left, paused) in [(1124, false), (-120, false), (1124, true)] {
+        isolated(|| {
+            Tasks::isolated(|tasks| {
+                let host = Host::at(Disabled, now() + left);
+                let job = &host.job;
+                tasks.register(SYNC, &host.sync()).unwrap();
+                tasks.disable(SYNC).unwrap();
+                tasks
+                    .register(
+                        &job.name,
+                        &xml(&host.old, Some((&job.path, job.t))).unwrap(),
+                    )
+                    .unwrap();
+                if paused {
+                    host.edit("enabled", json!(false));
+                    job.cancel().unwrap();
+                    tasks.disable(&job.name).unwrap();
+                }
+                let src = host.missing_runner();
+                let p = previous().unwrap();
+                let repair = Repair::check_source(&p, &src).unwrap().unwrap();
+                let list = checked_list(tasks, Some(job)).unwrap();
+                repair.restore(&list, Some(job), false).unwrap();
+                assert!(!host.old.exists());
+                repair.restore(&list, Some(job), true).unwrap();
+                assert_eq!(binding(&p).unwrap(), host.old);
+                assert_eq!(previous().unwrap(), p);
+                assert_eq!(read(&job.path).unwrap(), job.data);
+                assert_eq!(job.cancel_matches(), paused);
+                for original in list {
+                    let actual = tasks.get(&original.name).unwrap();
+                    assert_eq!(actual.xml, original.xml);
+                    assert_eq!(actual.enabled, original.enabled);
+                }
+            })
+        });
+    }
+}
+
 /// The same states as Windows stores and returns them. Called with a temporary
 /// scheduler folder. The runners are placeholders without executable code.
 pub(super) fn windows_repair(tasks: &Tasks, state: SyncTask) {
@@ -788,7 +1026,7 @@ pub(super) fn windows_repair(tasks: &Tasks, state: SyncTask) {
     let mut p = previous().unwrap();
     let job = Job::from(&p).unwrap();
     let list = tasks.list().unwrap();
-    assert_eq!(admit(&list, &mut p, job.as_ref(), true, None), Ok(state));
+    assert_eq!(admit(&list, &mut p, job.as_ref(), true), Ok(state));
     let checked = found(&p);
     switch(tasks, &list, p, job, &host.next, checked).unwrap();
     assert_eq!(current(), Ok(Ready));

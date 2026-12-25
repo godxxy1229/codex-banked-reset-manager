@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import hashlib
 import json
 import os
@@ -15,6 +16,7 @@ from unittest import mock
 
 import codex_reset_guard as guard_module
 import codex_reset_manager as manager
+import install_linux
 from tests.test_manager import NOW, FakeServices, credit, set_terminal, write_manifest
 
 
@@ -997,6 +999,131 @@ class LinuxFailedJobTests(unittest.TestCase):
         self.assertEqual(self.policy()["currentJob"], self.controller._current_ref(active[0]))
         self.assertEqual([task.name for task in self.services.consume_tasks() if task.enabled],
                          [active[0].task_name])
+
+    def prepare_python_upgrade(self) -> None:
+        """Use actual setup renderers and the guard, with an isolated home and fake user bus."""
+        del self.services.verify_retired
+        self.services._guard = guard_module
+        self.enterContext(mock.patch.object(Path, "home", return_value=self.root))
+        self.enterContext(mock.patch.object(subprocess, "run", side_effect=AssertionError("unexpected process")))
+        self.enterContext(mock.patch.object(install_linux, "_unit_scalar_path", side_effect=os.fspath))
+        self.layout = install_linux._resolve_layout(self.root)
+        self.layout.runners.mkdir()
+        self.layout.unit_dir.mkdir(parents=True)
+        self.layout.wrapper.parent.mkdir(parents=True)
+        if os.name == "nt":
+            for name in ("_secure_systemd_unit_directory", "_secure_systemd_unit_file",
+                         "_validate_safe_linux_path"):
+                self.enterContext(mock.patch.object(guard_module, name))
+        old_manager = self.layout.runners / f"codex_reset_manager-{hashlib.sha256(b'old').hexdigest()}.py"
+        old_manager.write_bytes(b"old")
+        digest = "b8afc1b9efccb53a356ca58719c550c2a20f16b4bfbd79f97ab8e21f3f50420e"
+        old_guard = self.layout.runners / f"codex_reset_guard-{digest}.py"
+        old_guard.write_bytes(b"archived guard fixture")
+        real_hash = guard_module._sha256_file
+        self.enterContext(mock.patch.object(
+            guard_module, "_sha256_file", side_effect=lambda p: digest if p == old_guard else real_hash(p)
+        ))
+        new_guard = self.layout.runners / ("codex_reset_guard-" + "1" * 64 + ".py")
+        new_guard.write_bytes(b"new guard fixture")
+        self.enterContext(mock.patch.object(guard_module, "__file__", str(new_guard)))
+        self.old = install_linux.RuntimeFiles(
+            python=self.root / "gone" / "python3.11", codex=self.root / "codex",
+            codex_home=self.root / "home", guard=old_guard, manager=old_manager,
+            installer=self.layout.installers / "install_linux-test.py", npm=self.root / "npm",
+        )
+        self.controller._save_policy(dict(self.policy(), runtimeGuard=str(old_guard)))
+        self.manager_unit = self.layout.unit_dir / install_linux.MANAGER_SERVICE
+        self.manager_unit.write_bytes(install_linux._manager_service(self.old, self.layout))
+        self.layout.wrapper.write_bytes(install_linux._wrapper(self.old, self.layout))
+        self.service = self.layout.unit_dir / self.task.replace(".timer", ".service")
+        self.service.write_bytes(install_linux._consume_service(self.old, self.layout, self.path))
+        trigger = dt.datetime.fromtimestamp(manager._read_job(self.path).trigger_at, dt.timezone.utc)
+        (self.layout.unit_dir / self.task).write_bytes(install_linux._consume_timer(self.service.name, trigger))
+        self.unit_changes = {}
+
+        def show(name, properties):
+            values = dict(Id=name, LoadState="loaded", ActiveState="inactive", MainPID="0",
+                          UnitFileState="disabled" if name == self.task else "static",
+                          FragmentPath=str(self.layout.unit_dir / name), DropInPaths="", NeedDaemonReload="no")
+            values.update(self.unit_changes.get(name, {}))
+            return {key: values[key] for key in properties}
+
+        self.enterContext(mock.patch.object(guard_module, "_systemd_show", side_effect=show))
+        self.enterContext(mock.patch.object(guard_module, "_systemd_query", return_value=""))
+
+    def stage_upgrade(self) -> dict:
+        def bootstrap(runtime, staged, arguments):
+            self.assertEqual(arguments, ["status", "--json", "--install-bootstrap"])
+            services = manager.LinuxServices(staged.root)
+            services._guard = guard_module
+            with mock.patch.dict(os.environ, {"CODEX_RESET_MANAGER_RUNTIME_GUARD": guard_module.__file__}):
+                manager.Controller(staged.root, services=services, now=lambda: self.now).install_bootstrap()
+
+        original = install_linux._snapshot(self.controller.policy_path)
+        with mock.patch.object(install_linux, "_invoke_manager", side_effect=bootstrap):
+            staged = install_linux._bootstrap_policy(self.layout, self.old, original)
+        self.assertEqual(self.controller.policy_path.read_bytes(), original.data)
+        return staged
+
+    def test_retired_beta10_python_migrates_only_through_setup_then_expiry_and_absence(self) -> None:
+        self.prepare_python_upgrade()
+        self.assert_old_reference(self.controller.sync(), "RETIRED_PYTHON_UNVERIFIED")
+        self.now -= 1
+        staged = self.stage_upgrade()
+        self.assertRegex(staged["currentJob"]["retiredPythonSha256"], "^[0-9a-f]{64}$")
+        self.assertNotIn("python3.11", json.dumps(staged))
+        self.controller._save_policy(staged)
+        self.manager_unit.write_bytes(b"replaced")
+        self.layout.wrapper.write_bytes(b"replaced")
+        self.assertEqual(self.stage_upgrade()["currentJob"], staged["currentJob"])
+        self.assertEqual(self.controller.sync()["blockedCode"], manager.FAILED_CLI_CHECK)
+        self.now += 1
+        self.services.rows.append(self.first)
+        self.assertEqual(self.controller.sync()["blockedCode"], manager.FAILED_CLI_CHECK)
+        self.services.rows.remove(self.first)
+        self.assert_successor(self.controller.sync(scheduled=True))
+
+    def test_retired_python_rejects_untrusted_installation_and_running_service(self) -> None:
+        self.prepare_python_upgrade()
+        original = self.controller.policy_path.read_bytes()
+        for file in (self.manager_unit, self.layout.wrapper, self.old.manager, self.service):
+            with self.subTest(file=file.name):
+                data = file.read_bytes()
+                file.write_bytes(data.replace(b"python3.11", b"python3.12") if file != self.old.manager else b"tampered")
+                with self.assertRaisesRegex(manager.ManagerError, "RETIRED_PYTHON_UNVERIFIED"):
+                    self.stage_upgrade()
+                file.write_bytes(data)
+        for name, changes in ((self.manager_unit.name, {"DropInPaths": "override.conf"}),
+                              (self.service.name, {"MainPID": "99"}), (self.task, {"UnitFileState": "enabled"})):
+            self.unit_changes = {name: changes}
+            with self.subTest(name=name), self.assertRaises(manager.ManagerError):
+                self.stage_upgrade()
+        self.assertEqual(self.controller.policy_path.read_bytes(), original)
+
+    def test_retired_python_pin_does_not_authorize_live_or_modified_commands(self) -> None:
+        self.prepare_python_upgrade()
+        self.fail_job(manager.FAILED_TASK_CHECK)
+        staged = self.stage_upgrade()
+        self.controller._save_policy(staged)
+        self.assertEqual(self.controller.sync(scheduled=True)["blockedCode"], manager.FAILED_TASK_CHECK)
+        with self.assertRaisesRegex(guard_module.GuardError, "command changed"):
+            guard_module._validate_systemd_task_files(self.task, self.path, json.loads(self.failed))
+        data = self.service.read_bytes()
+        for old, new in ((b"python3.11", b"python3.12"), (b"python3.11", b"sh"),
+                         (b'"-I"', b'"-c"'), (b"--live", b"--other")):
+            self.service.write_bytes(data.replace(old, new))
+            with self.subTest(replacement=new):
+                self.assertIn(self.controller.enable()["blockedCode"],
+                              {"RETIRED_PYTHON_UNVERIFIED", "TASK_CONTRACT_INVALID"})
+                self.assertEqual(self.services.created, 1)
+        self.service.write_bytes(data)
+        self.controller._save_policy(dict(staged, currentJob=dict(staged["currentJob"], retiredPythonSha256="a"*64)))
+        self.assertEqual(self.controller.enable()["blockedCode"], "RETIRED_PYTHON_UNVERIFIED")
+        with self.assertRaisesRegex(manager.ManagerError, "RETIRED_PYTHON_UNVERIFIED"):
+            self.stage_upgrade()
+        self.controller._save_policy(staged)
+        self.assert_successor(self.controller.enable())
 
     def test_cli_recovery_requires_expiry_absence_and_a_fresh_successful_check(self) -> None:
         self.now = NOW

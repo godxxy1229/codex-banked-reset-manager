@@ -4,9 +4,9 @@ Automatically use your [Codex banked reset](https://help.openai.com/en/articles/
 
 If you have several under **Usage limit resets**, the manager schedules the one that expires first. It never buys a reset.
 
-[Windows x64 · v3.0.0-beta.10][release] · [Korean](README.ko.md)
+[Windows x64 · v3.0.0-beta.11][release] · [Korean](README.ko.md)
 
-**Beta 10** keeps the scheduled time on Windows when a replacement Codex CLI passes verification. A failed pause in the tray now shows whether automatic use is still on. Linux preserves reservations during temporary systemd connection failures.
+**Beta 11** prevents new requests after Windows confirms a pause. The manager explains when a reservation is cleared or a sync is delayed. On Linux, pausing during an update keeps automatic use off.
 
 ![Windows manager showing a sample reset scheduled for 09:55, five minutes before expiry](docs/images/manager-native.png)
 
@@ -42,6 +42,23 @@ If you select **Pause automatic use** in the tray and automatic use stays on, th
 ![A failed pause with automatic use still on](docs/images/manager-native-pause-failed.png)
 
 <details>
+<summary>Windows · A reservation disappeared or sync is late</summary>
+
+**Reservation cleared** means the reset left the Codex list before the manager sent a request. Check your Codex history to see whether it was used. If another reset is scheduled, its time takes priority.
+
+![A cleared reservation after the reset left the Codex list](docs/images/manager-native-removed.png)
+
+**Automatic use on hold** can mean a previous reset reappeared. To prevent a duplicate attempt, the manager does not automatically schedule that reset again. Check your Codex history.
+
+![Automatic use on hold with a reminder to check reset history](docs/images/manager-native-reappeared.png)
+
+**Sync delayed** appears when the last successful sync was at least an hour ago. The manager allows 30 minutes after sign-in or wake for the next check. This message keeps your reservation in place and adds no notification. Choose **Refresh schedule** (F5) to check now.
+
+![Delayed sync with the last successful check and refresh shortcut](docs/images/manager-native-delayed.png)
+
+</details>
+
+<details>
 <summary>Windows · Reservation status, pause and logs</summary>
 
 **Too late to schedule** means you should check whether manual use is still available in Codex. A new reservation needs 18 minutes 45 seconds before expiry on Windows or 15 minutes 45 seconds on Linux. This message adds no notification.
@@ -72,7 +89,7 @@ The manager uses the Windows title bar and a monochrome reset clock icon. When p
 
 ![Paused manager with Check status and Start automatic use](docs/images/manager-native-paused.png)
 
-Open **Details** to see the last successful sync, the last result and any error code. The panel respects the Windows animation setting. On a short screen, use the wheel, Page Up, Page Down or Tab to reach the lower buttons. Focus returns to the original button after a check unless you move it.
+Open **Details** to see the last successful sync, the last result and any error code. The panel respects the Windows animation setting. On a short screen, use the wheel, Page Up, Page Down or Tab to reach the lower buttons. If scrolling hides the focused button, focus moves to a visible button.
 
 ![Expanded schedule details with the last successful sync and result](docs/images/manager-native-details.png)
 
@@ -95,6 +112,10 @@ If a sync failed, try **Refresh schedule** before exiting. If the native install
 - If the installed app file is missing, check for antivirus quarantine first. Restoration requires **the same SHA-256 as the file you installed**. A different build cannot replace it during repair.
 
 ![Setup offering to restore a missing app file from a matching installer](docs/images/manager-native-runner.png)
+
+**Restore app file** restores only the missing executable. **Existing enabled tasks can run as soon as the file returns.** If the sync task is missing or disabled, reopen setup afterward and choose **Update**. Starting with beta 11, setup keeps local copies of the current and previous builds for recovery.
+
+![Restoring the executable while leaving a missing sync task unchanged](docs/images/manager-native-file-only.png)
 
 If setup was interrupted, choose **Check recovery**. This checks the backup without changing settings or scheduled tasks. Choose **Restore** and confirm only if the displayed reservation matches your previous schedule. [Recovery guide](native/README.md#upgrade-and-recovery)
 
@@ -123,7 +144,9 @@ The manager retries a temporary refusal from the user bus twice. Permission erro
 
 **If verification failed before sending**, the manager can schedule another reset after the original expires and disappears, once the account, CLI and inactive units pass verification. For a failed task check (`PRE_DISPATCH_TASK_CONTRACT`), correct the cause and run `~/.local/bin/codex-reset-manager enable` yourself. A reset with an uncertain result stays protected from resubmission.
 
-Download and extract the [beta 10 source archive][source]. For a new installation, run these commands from the project folder without `sudo`.
+If you pause or the reservation changes during setup, the installer stops and preserves the new state. If systemd is unreachable, restore the connection before retrying. After a Python change, the manager must verify that the old job stopped and its original command matches before moving on from a pre-dispatch failure.
+
+Download and extract the [beta 11 source archive][source]. For a new installation, run these commands from the project folder without `sudo`.
 
 ```sh
 sh setup-linux.sh
@@ -147,7 +170,7 @@ To update, run `sh setup-linux.sh` from the new source folder. If an active rese
 
 If you use a scheduled reset yourself, the next check (every 30 minutes or **Refresh schedule**) schedules the next eligible reset once the old one disappears.
 
-[release]: https://github.com/godxxy1229/codex-banked-reset-manager/releases/tag/v3.0.0-beta.10
-[source]: https://github.com/godxxy1229/codex-banked-reset-manager/archive/refs/tags/v3.0.0-beta.10.tar.gz
-[exe]: https://github.com/godxxy1229/codex-banked-reset-manager/releases/download/v3.0.0-beta.10/CodexResetManager-x64.exe
-[checksums]: https://github.com/godxxy1229/codex-banked-reset-manager/releases/download/v3.0.0-beta.10/SHA256SUMS.txt
+[release]: https://github.com/godxxy1229/codex-banked-reset-manager/releases/tag/v3.0.0-beta.11
+[source]: https://github.com/godxxy1229/codex-banked-reset-manager/archive/refs/tags/v3.0.0-beta.11.tar.gz
+[exe]: https://github.com/godxxy1229/codex-banked-reset-manager/releases/download/v3.0.0-beta.11/CodexResetManager-x64.exe
+[checksums]: https://github.com/godxxy1229/codex-banked-reset-manager/releases/download/v3.0.0-beta.11/SHA256SUMS.txt

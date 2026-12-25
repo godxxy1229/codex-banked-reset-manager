@@ -50,6 +50,7 @@ const STAGE: u32 = WM_APP + 5;
 const PROGRESS_TIMER: usize = 713;
 const DETAILS_TIMER: usize = 714;
 const CUTOFF_TIMER: usize = 715;
+const SYNC_INTERVAL: i64 = 30 * 60;
 const SLIDE_MS: u128 = 140;
 
 #[derive(Clone, Copy)]
@@ -78,6 +79,9 @@ const CLOCK_ICON: usize = 101;
 #[derive(Clone, Default)]
 struct View {
     data: Value,
+    // Keep painting, tray text and the next one-shot timer on the same clock sample.
+    as_of: Option<i64>,
+    sync_grace_until: i64,
     l: usize,
     pref: usize,
     details: bool,
@@ -200,6 +204,30 @@ impl View {
     fn previous_hint(&self) -> String {
         format!("{} · {}", self.t("result"), self.result_line())
     }
+    fn removed(&self) -> bool {
+        self.data["lastResult"] == "DISARMED" && self.data["lastFailureCode"] == controller::REMOVED
+    }
+    fn delay_at(&self) -> Option<i64> {
+        if !self.on()
+            || self.setup
+            || self.preview
+            || self.data["blocked"].is_string()
+            || self.elapsed()
+            || self.provisional()
+            || self.late()
+            || self.previous_problem()
+            || (!self.scheduled() && self.data["lastResult"] == "MISSED")
+        {
+            return None;
+        }
+        // No known success time means there is no age we can safely infer.
+        let last = epoch(val(&self.data, "lastSync")).ok()?;
+        Some((last + 2 * SYNC_INTERVAL).max(self.sync_grace_until))
+    }
+    fn delayed(&self) -> bool {
+        self.delay_at()
+            .is_some_and(|at| self.as_of.unwrap_or_else(now) >= at)
+    }
     fn pause_status(&self) -> &'static str {
         match self.data["enabled"].as_bool() {
             Some(true) => "pauseFailed",
@@ -270,7 +298,11 @@ impl View {
             "PAUSE_PENDING"
         } else if !self.msg.is_empty()
             && !(self.msg == "ok"
-                && (self.late() || self.elapsed() || self.data["blocked"].is_string()))
+                && (self.late()
+                    || self.elapsed()
+                    || self.data["blocked"].is_string()
+                    || self.delayed()
+                    || (self.on() && !self.scheduled() && self.removed())))
         {
             self.msg
         } else if let Some(s) = self.data["blocked"].as_str() {
@@ -297,12 +329,16 @@ impl View {
             "pending"
         } else if self.elapsed() {
             "elapsed"
+        } else if self.delayed() {
+            "delayed"
         } else if self.scheduled() {
             "ready"
         } else if self.late() {
             controller::TOO_LATE
         } else if self.data["lastResult"] == "MISSED" {
             "MISSED"
+        } else if self.removed() {
+            "unlisted"
         } else {
             "waiting"
         }
@@ -338,9 +374,12 @@ impl View {
     fn status_line(&self) -> String {
         match self.effective() {
             "ready" => format!("{} · {}", self.t("on"), self.t("ready")),
+            "delayed" if self.scheduled() => format!("{} · {}", self.t("ready"), self.t("delayed")),
             "off" => self.t("resumeHint").into(),
             "PAUSE_PENDING" => self.t("pausedTitle").into(),
-            "waiting" | "pending" | controller::TOO_LATE => self.t("on").into(),
+            "waiting" | "pending" | "unlisted" | "delayed" | controller::TOO_LATE => {
+                self.t("on").into()
+            }
             "TIME" if self.elapsed() || self.scheduled() => self.t(self.summary_key()).into(),
             "elapsed" | "MISSED" => self.t("on").into(),
             _ if self.warning() && !self.scheduled() => self.t("attention").into(),
@@ -379,6 +418,15 @@ impl View {
             (self.t(key), self.late_hint())
         } else if key == "TIME" && self.elapsed() {
             (self.t("clockCheck"), self.last_success())
+        } else if key == "unlisted" {
+            (self.t(key), self.t("removedHint").into())
+        } else if key == "delayed" {
+            (
+                self.t(key),
+                format!("{} · {} (F5)", self.last_success(), self.check_label()),
+            )
+        } else if key == "QUARANTINE" && self.removed() {
+            (self.t(key), self.t("reappearedHint").into())
         } else if self.warning() {
             let hint = if key == "TIME" {
                 format!("{} · {}", self.t("waiting"), self.last_success())
@@ -448,6 +496,8 @@ impl View {
             key
         } else if self.warning() {
             next_step(self.l, key).unwrap_or(key)
+        } else if self.runner_note().is_some() {
+            self.t("runnerOnly")
         } else if self.data["migration"] == true || key == "repairRunnerTitle" {
             self.t(match self.data["repair"].as_str() {
                 Some("missing") => "repairMissing",
@@ -458,6 +508,16 @@ impl View {
         } else {
             self.t("new")
         }
+    }
+    fn runner_note(&self) -> Option<&'static str> {
+        if self.data["runnerOnly"] != true || self.effective() != "repairRunnerTitle" {
+            return None;
+        }
+        Some(self.t(match self.data["syncState"].as_str() {
+            Some("disabled") => "runnerSyncDisabled",
+            Some("missing") => "runnerSyncMissing",
+            _ => "runnerNoSync",
+        }))
     }
     fn setup_action(&self) -> &'static str {
         if self.data["recovery"] == true && self.data["token"].is_string() {
@@ -477,6 +537,7 @@ impl View {
     fn primary(&self) -> &'static str {
         self.t(if self.setup {
             match self.setup_action() {
+                "install" if self.data["runnerOnly"] == true => "restoreRunner",
                 "install" if self.data["migration"] == true => "update",
                 "preflight" => "retry",
                 key => key,
@@ -507,6 +568,8 @@ impl View {
             && !matches!(
                 self.effective(),
                 "ok" | "ready"
+                    | "unlisted"
+                    | "delayed"
                     | "waiting"
                     | controller::TOO_LATE
                     | "off"
@@ -524,7 +587,7 @@ impl View {
     fn emphasized(&self, id: u32) -> bool {
         if self.setup {
             id == 2
-        } else if self.warning() || self.cleanup_pending() {
+        } else if self.warning() || self.cleanup_pending() || self.effective() == "delayed" {
             id == 1
         } else {
             !self.on() && id == 2
@@ -572,6 +635,9 @@ impl View {
         };
         if self.scheduled() {
             let (time, day) = self.due();
+            if key == "delayed" {
+                tip.push_str(&format!(" · {}", self.t("ready")));
+            }
             if self.data["blocked"].is_string() && key != "TIME_KEPT" {
                 tip.push_str(&format!(" · {}", self.schedule_label()));
             }
@@ -596,6 +662,43 @@ struct Colors {
     warn: u32,
     dark: bool,
     edge: u32,
+    contrast_disabled: Option<u32>,
+}
+impl Colors {
+    // Fill, outline, text and outline style. A custom contrast theme may use
+    // the same color for disabled text and normal text, or even the background.
+    fn button(&self, id: u32, primary: bool, off: bool, down: bool) -> (u32, u32, u32, i32) {
+        if let Some(gray) = self.contrast_disabled {
+            if off {
+                let ink = if gray == self.bg { self.fg } else { gray };
+                return (self.bg, ink, ink, PS_DASH);
+            }
+            if down || primary {
+                return (self.accent, self.accent, self.white, PS_SOLID);
+            }
+        }
+        let primary = primary && !off;
+        let fill = if down || off {
+            self.line
+        } else if primary {
+            self.accent
+        } else {
+            self.bg
+        };
+        let border = if primary || id >= 3 || off {
+            fill
+        } else {
+            self.edge
+        };
+        let ink = if off || id == 7 {
+            self.sub
+        } else if primary && fill == self.accent {
+            self.white
+        } else {
+            self.fg
+        };
+        (fill, border, ink, PS_SOLID)
+    }
 }
 fn rgb(c: u32) -> u32 {
     c.swap_bytes() >> 8
@@ -635,6 +738,7 @@ unsafe fn read_colors() -> Colors {
             warn: fg,
             dark: false,
             edge: fg,
+            contrast_disabled: Some(GetSysColor(COLOR_GRAYTEXT)),
         };
     }
     let mut light = 1u32;
@@ -660,6 +764,7 @@ unsafe fn read_colors() -> Colors {
             good: rgb(0x66dbbc),
             warn: rgb(0xffb45a),
             dark: true,
+            contrast_disabled: None,
         }
     } else {
         Colors {
@@ -673,12 +778,14 @@ unsafe fn read_colors() -> Colors {
             good: rgb(0x00785b),
             warn: rgb(0xa84d16),
             dark: false,
+            contrast_disabled: None,
         }
     }
 }
-unsafe fn shape(dc: HDC, r: RECT, fill: u32, border: u32, radius: i32) {
+unsafe fn shape(dc: HDC, r: RECT, fill: u32, border: u32, radius: i32, style: i32) {
     let b = CreateSolidBrush(fill);
-    let p = CreatePen(PS_SOLID, 1, border);
+    let p = CreatePen(style, 1, border);
+    SetBkMode(dc, TRANSPARENT as i32);
     let ob = SelectObject(dc, b);
     let op = SelectObject(dc, p);
     RoundRect(dc, r.left, r.top, r.right, r.bottom, radius, radius);
@@ -805,7 +912,7 @@ unsafe fn paint_client(hwnd: HWND, s: &View, dst: HDC, dirty: RECT, c: Colors) {
     let txt = |x, y, w, h, v: &str, size, bold, col, align| {
         label(dc, s.rect(x, y, w, h), v, s.px(size), bold, col, align)
     };
-    let block = |x, y, w, h, col| shape(dc, s.rect(x, y, w, h), col, col, s.px(h));
+    let block = |x, y, w, h, col| shape(dc, s.rect(x, y, w, h), col, col, s.px(h), PS_SOLID);
     let key = s.effective();
     let warn = s.warning();
     // Setup text belongs to the status control, see draw_control.
@@ -910,6 +1017,7 @@ unsafe fn draw_control(d: &DRAWITEMSTRUCT, s: &View) {
         let tone = match s.effective() {
             "ready" | "ok" | "recovered" | "recoverReady" | "restoredPaused"
             | "repairRunnerTitle" => c.good,
+            "delayed" => c.warn,
             _ if s.warning() => c.warn,
             _ => c.sub,
         };
@@ -921,6 +1029,9 @@ unsafe fn draw_control(d: &DRAWITEMSTRUCT, s: &View) {
             label(dc, s.rect(0, 0, 402, 25), title, s.px(17), true, tone, 0);
             let hint = s.setup_hint();
             label(dc, s.rect(0, 29, 402, 22), hint, s.px(14), false, c.sub, 0);
+            if let Some(note) = s.runner_note() {
+                label(dc, s.rect(0, 51, 402, 22), note, s.px(14), false, c.sub, 0);
+            }
         } else {
             dot(
                 dc,
@@ -942,33 +1053,12 @@ unsafe fn draw_control(d: &DRAWITEMSTRUCT, s: &View) {
         }
     } else {
         let off = d.itemState & ODS_DISABLED != 0;
-        let primary = s.emphasized(id) && !off;
         let down = d.itemState & ODS_SELECTED != 0;
-        let fill = if (down || off) && c.line != c.fg {
-            c.line
-        } else if primary {
-            c.accent
-        } else {
-            c.bg
-        };
-        let border = if primary || id >= 3 || off {
-            fill
-        } else {
-            c.edge
-        };
+        let (fill, border, col, style) = c.button(id, s.emphasized(id), off, down);
         let b = CreateSolidBrush(c.bg);
         FillRect(dc, &d.rcItem, b);
         DeleteObject(b);
-        shape(dc, d.rcItem, fill, border, s.px(12));
-        let col = if off {
-            c.sub
-        } else if primary && fill == c.accent {
-            c.white
-        } else if id == 7 {
-            c.sub
-        } else {
-            c.fg
-        };
+        shape(dc, d.rcItem, fill, border, s.px(12), style);
         let mut buf = [0; 100];
         let n = GetWindowTextW(d.hwndItem, buf.as_mut_ptr(), 100);
         {
@@ -1074,7 +1164,9 @@ unsafe fn layout_controls(h: HWND, details_only: bool) {
     if details_only {
         access::set_text(status, &s.spoken());
     } else {
-        let (x, y, w, ht) = if s.setup {
+        let (x, y, w, ht) = if s.setup && s.runner_note().is_some() {
+            (26, 5, 402, 73)
+        } else if s.setup {
             (26, 17, 402, 51)
         } else {
             (20, 144, 301, 31)
@@ -1360,6 +1452,7 @@ unsafe fn worker(h: HWND, op: &'static str) {
     let hwnd = h as usize;
     std::thread::spawn(move || {
         let r = match op {
+            "install" => crate::install::apply_preview(s.data["runnerOnly"] == true),
             "finishPause" => controller::finish_pending().map(|()| Value::Null),
             "checkRecovery" => crate::install::check_recovery(),
             "recover" => text(&s.data, "token").and_then(|token| {
@@ -1390,22 +1483,63 @@ unsafe fn worker(h: HWND, op: &'static str) {
 fn read_view() -> Value {
     controller::status().unwrap_or_else(|e| json!({"blocked":e}))
 }
-// A one-shot display update, even when the scheduler never wrote a result.
-// Recompute after clock changes and resume. No periodic polling or sync.
+// The desktop shell starts around logon. Allow its first sync interval, without
+// restarting the grace period every time the user opens the manager.
+unsafe fn logon_grace(at: i64) -> i64 {
+    use windows_sys::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    let mut pid = 0;
+    if GetWindowThreadProcessId(GetShellWindow(), &mut pid) == 0 {
+        return at + SYNC_INTERVAL;
+    }
+    let shell = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+    if shell.is_null() {
+        return at + SYNC_INTERVAL;
+    }
+    let mut times: [FILETIME; 4] = std::mem::zeroed();
+    let [created, exit, kernel, user] = &mut times;
+    let ok = GetProcessTimes(shell, created, exit, kernel, user);
+    CloseHandle(shell);
+    if ok == 0 {
+        return at + SYNC_INTERVAL;
+    }
+    let ticks = (i64::from(created.dwHighDateTime) << 32) | i64::from(created.dwLowDateTime);
+    let started = ticks / 10_000_000 - 11_644_473_600;
+    started.min(at) + SYNC_INTERVAL
+}
+impl View {
+    fn display_deadline(&self) -> Option<i64> {
+        let cutoff = if self.scheduled() {
+            epoch(val(&self.data["schedule"], "cutoffAtUtc")).ok()
+        } else if self.late() {
+            epoch(val(&self.data, "reservationReasonExpiresAtUtc")).ok()
+        } else {
+            None
+        };
+        let at = self.as_of.unwrap_or_else(now);
+        let delay = self.delay_at().filter(|&t| t > at);
+        cutoff.into_iter().chain(delay).min()
+    }
+    fn observe_at(&mut self, data: Value, at: i64) -> bool {
+        let changed = self.data != data;
+        let was_delayed = self.delayed();
+        let invalidated = self.as_of.is_none();
+        self.as_of = Some(at);
+        if changed {
+            self.observe(data);
+        }
+        changed || invalidated || was_delayed != self.delayed()
+    }
+}
+// One display timer for the earliest transition. No periodic polling or sync.
 unsafe fn cutoff_timer(h: HWND) {
     KillTimer(h, CUTOFF_TIMER);
     let s = view();
     if s.preview || s.setup {
         return;
     }
-    let when = if s.scheduled() {
-        val(&s.data["schedule"], "cutoffAtUtc")
-    } else if s.late() {
-        val(&s.data, "reservationReasonExpiresAtUtc")
-    } else {
-        return;
-    };
-    if let Ok(at) = epoch(when) {
+    if let Some(at) = s.display_deadline() {
         let ms = ((at - now()) * 1000).clamp(100, i32::MAX as i64);
         SetTimer(h, CUTOFF_TIMER, ms as u32, None);
     }
@@ -1421,8 +1555,7 @@ unsafe fn apply_update(h: HWND) {
     if s.preview || s.setup || s.busy {
         return;
     }
-    if s.data != d {
-        edit(|v| v.observe(d));
+    if UI.with_borrow_mut(|v| v.observe_at(d, now())) {
         let new = view();
         if s.cleanup_pending() != new.cleanup_pending()
             || (new.cleanup_pending() && s.cleanup_hint() != new.cleanup_hint())
@@ -1656,7 +1789,10 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
             KillTimer(h, CUTOFF_TIMER);
             refresh();
         }
-        WM_TIMECHANGE => refresh(),
+        WM_TIMECHANGE => {
+            edit(|v| v.as_of = None);
+            refresh();
+        }
         WM_ACTIVATE if w & 0xffff == WA_INACTIVE as usize => {
             access::remember(h);
             return DefWindowProcW(h, msg, w, l);
@@ -1669,6 +1805,10 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
             return DefWindowProcW(h, msg, w, l);
         }
         WM_POWERBROADCAST if w == PBT_APMRESUMEAUTOMATIC as usize => {
+            edit(|v| {
+                v.sync_grace_until = now() + SYNC_INTERVAL;
+                v.as_of = None;
+            });
             refresh();
             return 1;
         }
@@ -1733,7 +1873,12 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
             access::ensure_reachable(h);
             return result;
         }
-        WM_COMMAND => action(h, w & 65535),
+        WM_COMMAND => {
+            // A native Space release can arrive after the button scrolled away.
+            if l == 0 || access::usable(h, l as HWND) {
+                action(h, w & 65535);
+            }
+        }
         WM_CLOSE => {
             let s = view();
             if s.preview || s.setup && !s.busy {
@@ -1794,7 +1939,13 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
                         DestroyWindow(h);
                         return 0;
                     }
-                    edit(|v| v.msg = "INSTALL")
+                    edit(|v| {
+                        if v.data["runnerOnly"] == true {
+                            // The file was restored, even if launching the UI failed.
+                            v.data = Value::Null;
+                        }
+                        v.msg = "INSTALL";
+                    })
                 } else if view().setup {
                     edit(|v| {
                         v.data = match r {
@@ -1812,7 +1963,10 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
                 } else {
                     let was_pending = view().cleanup_pending();
                     let error = r.err();
-                    edit(|v| v.complete_command(op, error, data));
+                    edit(|v| {
+                        v.as_of = Some(now());
+                        v.complete_command(op, error, data);
+                    });
                     if was_pending || view().cleanup_pending() {
                         refresh_tip(h);
                     }
@@ -1948,8 +2102,12 @@ pub fn run(preview: bool) -> R<()> {
         wc.hCursor = LoadCursorW(null_mut(), IDC_ARROW);
         wc.lpszClassName = class.as_ptr();
         check(RegisterClassW(&wc) != 0, "WINDOW")?;
+        let at = now();
+        let sync_grace_until = if setup || preview { 0 } else { logon_grace(at) };
         edit(|v| {
             *v = View {
+                as_of: Some(at),
+                sync_grace_until,
                 pref,
                 l: language(pref),
                 scale: GetDpiForSystem() as _,
@@ -2069,16 +2227,16 @@ pub fn run(preview: bool) -> R<()> {
                 }
                 continue;
             }
-            if msg.message == WM_KEYDOWN && msg.wParam == VK_RETURN as usize {
+            if msg.message == WM_KEYDOWN && matches!(msg.wParam as u16, VK_RETURN | VK_SPACE) {
                 let focus = GetFocus();
-                if msg.lParam & (1 << 30) == 0
-                    && !focus.is_null()
-                    && GetParent(focus) == h
-                    && IsWindowEnabled(focus) != 0
-                {
-                    SendMessageW(focus, BM_CLICK, 0, 0);
+                if msg.lParam & (1 << 30) != 0 || focus != msg.hwnd || !access::usable(h, focus) {
+                    continue;
                 }
-                continue;
+                if msg.wParam == VK_RETURN as usize {
+                    SendMessageW(focus, BM_CLICK, 0, 0);
+                    continue;
+                }
+                // Let the native button handle Space down/up and its pressed state.
             }
             if msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE as usize {
                 PostMessageW(h, WM_CLOSE, 0, 0);

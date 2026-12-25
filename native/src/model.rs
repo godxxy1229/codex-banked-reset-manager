@@ -24,7 +24,9 @@ pub fn runtime(sha: &str) -> R<PathBuf> {
         .join("runners")
         .join(format!("CodexResetManager-{sha}.exe")))
 }
-pub fn binding(p: &Value) -> R<PathBuf> {
+/// Derive the pinned path without assuming the executable is still present.
+/// Only repair may use this in place of binding, after checking its source.
+pub(crate) fn pinned_runner(p: &Value) -> R<PathBuf> {
     let sha = text(p, "nativeSha256")?;
     let bin = runtime(sha)?;
     check(
@@ -33,10 +35,14 @@ pub fn binding(p: &Value) -> R<PathBuf> {
             && valid_hash(text(p, "accountEmailSha256")?)
             && p["quarantine"].is_array()
             && p.get("currentJob").is_some()
-            && p.get("blocked").is_some()
-            && hash(&bin)? == sha,
+            && p.get("blocked").is_some(),
         "POLICY",
     )?;
+    Ok(bin)
+}
+pub fn binding(p: &Value) -> R<PathBuf> {
+    let bin = pinned_runner(p)?;
+    check(p["nativeSha256"] == hash(&bin)?, "POLICY")?;
     Ok(bin)
 }
 pub fn load() -> R<Value> {

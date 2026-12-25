@@ -2,14 +2,28 @@
 //! hold dispatch.lock and the manifest lock. A pause can still cancel a
 //! guard, so the final comparison and writes also require controller.lock.
 use super::*;
+use crate::guard::Fault;
 
-pub(crate) fn refresh_live(j: &mut Job, tasks: &Tasks, expected: &Value) -> R<()> {
+pub(crate) fn refresh_live(j: &mut Job, tasks: &Tasks, expected: &Value) -> Result<(), Fault> {
     let mut p = load()?;
     check(p == *expected && j.armed(), "CANCELLED")?;
-    let (mut session, (pin, _, rows, clock)) = inspect_session(&p)?;
+    let (mut session, (pin, _, rows, clock)) = inspect_session(&p).map_err(Fault::cli_read)?;
     check(pin != p["approvedCli"], "CLI_CHANGED")?;
-    eligible(&mut p, j, &rows, clock.current()?)?;
-    confirm(&mut p, j, tasks, &mut session, &clock, &pin, Some(expected))
+    eligible(&mut p, j, &rows, clock.current().map_err(Fault::cli_read)?)?;
+    let (_, confirmed) = session
+        .list(Some(text(&p, "accountEmailSha256")?))
+        .map_err(Fault::cli_read)?;
+    let _controller = validate(
+        &mut p,
+        j,
+        tasks,
+        (&session, &pin),
+        &clock,
+        &confirmed,
+        Some(expected),
+    )?;
+    // Once staging begins, even an otherwise retryable code is final.
+    commit(&mut p, j, &pin, store).map_err(Fault::from)
 }
 
 fn eligible(p: &mut Value, j: &Job, rows: &[Credit], at: i64) -> R<()> {
@@ -43,14 +57,29 @@ pub(super) fn confirm(
     session: &mut server::Server,
     clock: &Clock,
     pin: &Value,
-    guard_policy: Option<&Value>,
+    sync_lock: &mut SyncLock,
 ) -> R<()> {
-    let (_, confirmed) = session.list(Some(text(p, "accountEmailSha256")?))?;
-    eligible(p, j, &confirmed, clock.current()?)?;
+    let (_, confirmed) = sync_lock.query(Some(j), || {
+        session.list(Some(text(p, "accountEmailSha256")?))
+    })?;
+    validate(p, j, tasks, (session, pin), clock, &confirmed, None).map_err(|fault| fault.code)?;
+    commit(p, j, pin, store)
+}
+
+fn validate(
+    p: &mut Value,
+    j: &Job,
+    tasks: &Tasks,
+    (session, pin): (&server::Server, &Value),
+    clock: &Clock,
+    confirmed: &[Credit],
+    guard_policy: Option<&Value>,
+) -> Result<Option<File>, Fault> {
+    eligible(p, j, confirmed, clock.current().map_err(Fault::cli_read)?)?;
     // The guard holds dispatch.lock in the opposite order. Never wait for
     // another controller, particularly one that's trying to pause this job.
-    let _controller = if guard_policy.is_some() {
-        Some(lock(&state("controller.lock")?)?)
+    let controller = if guard_policy.is_some() {
+        Some(lock(&state("controller.lock")?).map_err(Fault::cli_read)?)
     } else {
         None
     };
@@ -70,10 +99,10 @@ pub(super) fn confirm(
     tasks.get(SYNC)?.verify(&bin, None, None)?;
     let task = tasks.get(&j.name)?;
     task.verify(&bin, Some((&j.path, j.t)), None)?;
-    check(task.running == guard_policy.is_some(), "BUSY")?;
+    check(task.running == guard_policy.is_some(), "BUSY").map_err(Fault::cli_read)?;
     check(session.checked_pin()? == pin, "CLI_CHANGED")?;
-    eligible(p, j, &confirmed, clock.current()?)?;
-    commit(p, j, pin, store)
+    eligible(p, j, confirmed, clock.current().map_err(Fault::cli_read)?)?;
+    Ok(controller)
 }
 
 pub(crate) fn commit(

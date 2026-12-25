@@ -1,17 +1,22 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import stat
+import subprocess
+import sys
 import tempfile
 import types
 import unittest
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from unittest import mock
 
 import install_linux as installer
+from tests import test_linux_python_recovery as recovery
 
 
 UTC = timezone.utc
@@ -676,15 +681,88 @@ class LinuxInstallerUnitTests(unittest.TestCase):
         self.assertNotIn('["sudo"', source)
         self.assertIn('["systemctl", "--user", *arguments]', source)
 
+    @staticmethod
+    def shown(activity: str, load: str = "loaded", code: int = 0) -> subprocess.CompletedProcess[str]:
+        output = f"LoadState={load}\nActiveState={activity}\n"
+        return subprocess.CompletedProcess([], code, output, "")
+
+    def test_missing_sync_units_are_not_bus_failures(self) -> None:
+        for code in (0, 4):
+            with self.subTest(code=code), mock.patch.object(
+                installer, "_run", return_value=self.shown("inactive", "not-found", code)
+            ) as run:
+                installer._wait_manager_inactive(timeout=0)
+                installer._restore_unit_state(installer.MANAGER_TIMER, installer.UnitState(False, False))
+                self.assertEqual({call.args[0][2] for call in run.call_args_list}, {"show"})
+
+    def test_invalid_or_incomplete_unit_state_never_triggers_restore(self) -> None:
+        loaded = self.shown("inactive")
+        disabled = subprocess.CompletedProcess([], 1, "disabled\n", "")
+        bus_failure = subprocess.CompletedProcess([], 1, "", "Failed to connect to bus")
+        for results in (
+            [bus_failure],
+            [self.shown("inactive", "not-found", 1)],
+            [self.shown("active", "not-found", 4)],
+            [self.shown("inactive", "masked")],
+            [self.shown("activating")],
+            [subprocess.CompletedProcess([], 0, "LoadState=not-found\n", "")],
+            [subprocess.CompletedProcess([], 0, loaded.stdout + "ActiveState=inactive\n", "")],
+            [loaded, bus_failure],
+            [loaded, disabled, bus_failure],
+            [loaded, subprocess.CompletedProcess([], 1, "", "")],
+            [loaded, subprocess.CompletedProcess([], 0, "disabled", "")],
+            [loaded, disabled, subprocess.CompletedProcess([], 1, "inactive", "")],
+            [loaded, disabled, subprocess.CompletedProcess([], 3, "inactive", "bus error")],
+            [loaded, disabled, subprocess.CompletedProcess([], 3, "unknown", "")],
+            [loaded, disabled, subprocess.CompletedProcess([], 0, "active", "")],
+        ):
+            with self.subTest(results=results), mock.patch.object(
+                installer, "_run", side_effect=results
+            ) as run, self.assertRaises(installer.InstallError):
+                installer._restore_unit_state(installer.MANAGER_TIMER, installer.UnitState(False, False))
+            self.assertLessEqual(
+                {call.args[0][2] for call in run.call_args_list}, {"show", "is-enabled", "is-active"}
+            )
+
+    def test_timer_state_requires_the_expected_exit_code_and_text(self) -> None:
+        for enabled, active, expected in (
+            ("enabled", "active", installer.UnitState(True, True)),
+            ("enabled-runtime", "inactive", installer.UnitState(True, False)),
+            ("disabled", "failed", installer.UnitState(False, False)),
+            ("disabled", "active", installer.UnitState(False, True)),
+        ):
+            with self.subTest(enabled=enabled, active=active), mock.patch.object(
+                installer, "_run", side_effect=[
+                    self.shown(active),
+                    subprocess.CompletedProcess([], 0 if expected.enabled else 1, enabled, ""),
+                    subprocess.CompletedProcess([], 0 if expected.active else 3, active, ""),
+                ]
+            ):
+                self.assertEqual(installer._unit_state(installer.MANAGER_TIMER), expected)
+
+    @unittest.skipUnless(
+        sys.platform == "linux" and os.environ.get("RUN_SYSTEMD_SESSION_TESTS") == "1",
+        "requires an opt-in native systemd user session",
+    )
+    def test_user_session_distinguishes_absent_unit_from_unreachable_bus(self) -> None:
+        # Read-only queries against a random name. No unit is ever created.
+        name = f"codex-reset-t48-{uuid.uuid4().hex}.timer"
+        self.assertEqual(installer._unit_state(name), installer.UnitState(False, False))
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, {
+            "XDG_RUNTIME_DIR": directory,
+            "DBUS_SESSION_BUS_ADDRESS": f"unix:path={directory}/absent",
+        }), self.assertRaises(installer.InstallError):
+            installer._unit_state(name)
+
     def test_unknown_sync_state_blocks_update(self) -> None:
         for value in ("activating", "active", "unknown", ""):
             with self.subTest(value=value), mock.patch.object(
-                installer, "_systemctl", return_value=types.SimpleNamespace(stdout=value)
+                installer, "_systemctl", return_value=self.shown(value)
             ), self.assertRaises(installer.InstallError):
                 installer._wait_manager_inactive(timeout=0)
 
     def test_update_waits_for_manager_without_stopping_service(self) -> None:
-        responses = [types.SimpleNamespace(stdout=s) for s in ("activating", "deactivating", "inactive")]
+        responses = [self.shown(s) for s in ("activating", "deactivating", "inactive")]
         calls: list[tuple[object, ...]] = []
 
         def systemctl(*arguments: str, check: bool = True) -> object:
@@ -697,7 +775,8 @@ class LinuxInstallerUnitTests(unittest.TestCase):
             installer._wait_manager_inactive(now=lambda: next(clock), sleeper=lambda _: None)
         self.assertEqual(
             calls,
-            [("show", "--property=ActiveState", "--value", installer.MANAGER_SERVICE)] * 3,
+            [("show", "--no-pager", "--property=LoadState", "--property=ActiveState",
+              installer.MANAGER_SERVICE)] * 3,
         )
         self.assertFalse(any(call and call[0] == "stop" for call in calls))
 
@@ -721,6 +800,9 @@ class LinuxInstallerUnitTests(unittest.TestCase):
                 service: installer.FileSnapshot(True, b"old-service", 0o600),
             }
             restored: list[Path] = []
+            written = {policy: b'{"enabled": true}', service: b"new-service"}
+            for path, data in written.items():
+                installer._atomic_write(path, data, 0o600)
 
             def write(path: Path, data: bytes, mode: int) -> None:
                 del mode
@@ -748,9 +830,160 @@ class LinuxInstallerUnitTests(unittest.TestCase):
                         {root / "active.json": "a" * 64},
                         {"consume.timer": installer.UnitState(True, True)},
                         root / "manager.py",
+                        written,
                     )
             self.assertNotIn(policy, restored)
             self.assertIn(service, restored)
+
+
+class InstallRollbackTests(recovery.PythonRecoveryCase):
+    """Exercise normal setup with a temporary root and the real manager schema."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.policy_path = self.layout.state / "policy.json"
+        self.locked = False
+
+    @contextlib.contextmanager
+    def locks(self, layout):
+        self.assertEqual(layout, self.layout)
+        self.assertFalse(self.locked, "installer locks must not be nested")
+        self.locked = True
+        try:
+            yield
+        finally:
+            self.locked = False
+
+    def test_bootstrap_race_preserves_pause_and_other_changes(self) -> None:
+        self.install_with_old_python()
+        for active, enabled in ((False, False), (False, True), (True, False)):
+            with self.subTest(active=active, enabled=enabled):
+                if active:
+                    self.reserve()
+                self.change_policy(enabled=True, lastSyncAtUtc=None)
+                self.systemd.calls.clear()
+                saved = []
+
+                def bootstrap(runtime, layout, arguments):
+                    self.assertFalse(self.locked)
+                    self.assertNotEqual(layout.state, self.layout.state)
+                    self.run_manager(runtime, layout, arguments)
+                    self.change_policy(enabled=enabled, lastSyncAtUtc="2031-02-03T04:05:06Z")
+                    saved.append(self.policy_path.read_bytes())
+
+                with (mock.patch.object(installer, "_installer_locks", self.locks),
+                      mock.patch.object(installer, "_invoke_manager", bootstrap),
+                      self.assertRaisesRegex(installer.InstallError, "changed during installation")):
+                    self.setup(python=self.old_python)
+                self.assertEqual(saved, [self.policy_path.read_bytes()])
+                self.assertTrue(all(call[0] in {"show", "is-active", "is-enabled"}
+                                    for call in self.systemd.calls))
+
+    def test_failed_bootstrap_cannot_publish_pins_or_remove_new_policy(self) -> None:
+        def bootstrap(runtime, layout, arguments):
+            self.run_manager(runtime, layout, arguments)
+            self.assertFalse(self.policy_path.exists())
+            self.policy_path.write_bytes(b'{"enabled": false}')
+            raise installer.InstallError("bootstrap interrupted")
+
+        with (mock.patch.object(installer, "_invoke_manager", bootstrap),
+              self.assertRaisesRegex(installer.InstallError, "bootstrap interrupted")):
+            self.setup()
+        self.assertEqual(self.policy_path.read_bytes(), b'{"enabled": false}')
+        self.assertFalse(list(self.layout.state.glob(".bootstrap-*")))
+
+    def test_failure_after_policy_commit_preserves_later_pause_even_with_active_job(self) -> None:
+        self.install_with_old_python()
+        for active in (False, True):
+            with self.subTest(active=active):
+                if active:
+                    self.reserve()
+                self.change_policy(enabled=True)
+                saved = []
+
+                def fail(*args):
+                    self.assertTrue(self.locked)
+                    self.change_policy(enabled=False, lastSyncAtUtc="2031-02-03T04:05:06Z")
+                    saved.append(self.policy_path.read_bytes())
+                    if active:
+                        self.change_manifest("DISARMED")
+                    raise installer.InstallError("readback failed")
+
+                with (mock.patch.object(installer, "_installer_locks", self.locks),
+                      mock.patch.object(installer, "_validate_loaded_unit", fail),
+                      self.assertRaisesRegex(installer.InstallError, "kept the newer state")):
+                    self.setup(python=self.old_python)
+                self.assertEqual(saved, [self.policy_path.read_bytes()])
+                self.assertIn(installer.MANAGER_TIMER, self.systemd.active)
+
+    def test_failed_update_restores_only_installer_writes_before_unlock(self) -> None:
+        self.install_with_old_python(older_release=True)
+        self.change_policy(enabled=True)
+        before = self.observed()
+        restore = installer._restore
+        restored = []
+
+        def restore_locked(path, snapshot):
+            self.assertTrue(self.locked)
+            restored.append(path)
+            restore(path, snapshot)
+
+        self.systemd.failing.add(("enable", installer.MANAGER_TIMER))
+        with (mock.patch.object(installer, "_installer_locks", self.locks),
+              mock.patch.object(installer, "_restore", restore_locked),
+              self.assertRaisesRegex(installer.InstallError, "command failed")):
+            self.setup()
+        self.assertIn(self.policy_path, restored)
+        self.assertEqual(before, self.observed())
+
+    def test_lock_contention_after_bootstrap_cannot_trigger_rollback(self) -> None:
+        self.install_with_old_python()
+        self.systemd.calls.clear()
+        before = self.observed()
+        with (mock.patch.object(installer, "_installer_locks", side_effect=[
+                  self.locks(self.layout), installer.InstallError("controller.lock busy")
+              ]),
+              mock.patch.object(installer, "_rollback_normal_install") as rollback,
+              self.assertRaisesRegex(installer.InstallError, "controller.lock busy")):
+            self.setup()
+        rollback.assert_not_called()
+        self.assertEqual(before, self.observed())
+        self.assertTrue(all(call[0] in {"show", "is-active", "is-enabled"}
+                            for call in self.systemd.calls))
+
+    def test_first_install_failure_after_enable_removes_partial_timer(self) -> None:
+        def fail_after_enable(*args, check=True):
+            if args[0] in {"stop", "disable"}:
+                self.assertTrue((self.layout.unit_dir / installer.MANAGER_TIMER).exists())
+            result = self.systemd(*args, check=check)
+            if args[0] == "enable":
+                raise installer.InstallError("partial enable")
+            return result
+
+        with (mock.patch.object(installer, "_systemctl", fail_after_enable),
+              self.assertRaisesRegex(installer.InstallError, "partial enable")):
+            self.setup()
+        self.assertFalse(self.policy_path.exists())
+        self.assertFalse(self.layout.wrapper.exists())
+        self.assertEqual(list(self.layout.unit_dir.iterdir()), [])
+        self.assertFalse(self.systemd.enabled | self.systemd.active)
+
+    def test_bus_loss_precedes_any_timer_or_policy_change(self) -> None:
+        self.install_with_old_python()
+        before = self.observed()
+        self.systemd.calls.clear()
+
+        def disconnected(*args, check=True):
+            if args[0] == "is-enabled":
+                return subprocess.CompletedProcess(args, 1, "", "Failed to connect to bus")
+            return self.systemd(*args, check=check)
+
+        with (mock.patch.object(installer, "_systemctl", disconnected),
+              self.assertRaises(installer.InstallError)):
+            self.setup()
+        self.assertEqual(before, self.observed())
+        self.assertFalse(self.manager_calls)
+        self.assertTrue(all(call[0] in {"show", "is-active"} for call in self.systemd.calls))
 
 
 if __name__ == "__main__":

@@ -6,14 +6,17 @@ use super::{
 };
 use serde_json::json;
 
+mod retries;
+
 type Hook = Box<dyn FnOnce(&mut Fake)>;
 struct Fake {
     ms: i64,
+    local_skew: i64,
     replacement: Option<Value>,
     /// Monotonic time. It also advances while the clock is frozen.
     spent: u64,
     frozen: bool,
-    /// One step fails with this code until the local time in milliseconds.
+    /// One step fails with this code until the corrected time in milliseconds.
     outage: Option<(&'static str, &'static str, i64)>,
     rows: Value,
     calls: Vec<String>,
@@ -21,8 +24,9 @@ struct Fake {
     hooks: Vec<(&'static str, Hook)>,
     outcomes: Vec<R<Outcome>>,
     keys: Vec<Uuid>,
-    /// Local time of every request.
+    /// Corrected time and session number of every request.
     times: Vec<i64>,
+    sessions: Vec<usize>,
 }
 fn rows(id: &str, t: i64) -> Value {
     json!({"availableCount":1,"credits":[{"id":id,"expiresAt":t,"grantedAt":1,"status":"available","resetType":"codexRateLimits"}]})
@@ -32,6 +36,7 @@ impl Fake {
     fn new(f: &Fixture, outcomes: Vec<R<Outcome>>) -> Self {
         Self {
             ms: (f.job.t - 525) * 1000,
+            local_skew: 0,
             replacement: None,
             spent: 0,
             frozen: false,
@@ -43,6 +48,7 @@ impl Fake {
             outcomes,
             keys: vec![],
             times: vec![],
+            sessions: vec![],
         }
     }
     fn fail(mut self, step: &'static str, code: &'static str, times: usize) -> Self {
@@ -58,6 +64,13 @@ impl Fake {
         if !self.frozen {
             self.ms += ms;
         }
+    }
+    // Force the next slot to exercise a fresh connection for open faults.
+    fn after_response(&mut self, step: &'static str, code: &'static str) {
+        if step == "open" {
+            self.pass(REUSE_LIMIT.as_millis() as i64);
+        }
+        self.faults.push((step, code));
     }
     fn on(mut self, step: &'static str, hook: impl FnOnce(&mut Fake) + 'static) -> Self {
         self.hooks.push((step, Box::new(hook)));
@@ -81,12 +94,16 @@ impl Fake {
     }
 }
 impl Io for Fake {
-    fn refresh_cli(&mut self, j: &mut Job, p: &Value) -> R<()> {
-        self.step("refresh_cli")?;
+    fn refresh_cli(&mut self, j: &mut Job, p: &Value) -> Result<(), Fault> {
+        self.step("refresh_cli").map_err(Fault::cli_read)?;
         let pin = self.replacement.take().ok_or("CLI_CHANGED")?;
-        crate::controller::test_commit_cli(&mut p.clone(), j, &pin, store)
+        crate::controller::test_commit_cli(&mut p.clone(), j, &pin, |v| {
+            self.step("commit")?;
+            store(v)
+        })?;
+        Ok(())
     }
-    type Session = ();
+    type Session = usize;
     fn allowed(&mut self, j: &Job, _: bool) -> R<Value> {
         self.step("allowed")?;
         check(!marker()?.exists(), "MIGRATION")?;
@@ -105,28 +122,50 @@ impl Io for Fake {
     }
     fn current(&mut self) -> R<i64> {
         self.step("current")?;
-        Ok(self.local())
+        Ok(self.ms / 1000)
     }
-    fn wait(&mut self, until: i64, cancel: &dyn Fn() -> bool) -> R<()> {
+    fn wait(&mut self, until: i64, deadline: Duration, cancel: &dyn Fn() -> bool) -> R<()> {
         self.step("wait")?;
         check(!cancel(), "CANCELLED")?;
-        self.pass((until * 1000 - self.ms).max(0));
-        Ok(())
+        let left = deadline.saturating_sub(self.elapsed()).as_millis() as i64;
+        let delay = (until * 1000 - self.ms).max(0);
+        self.pass(if self.frozen && delay > 0 {
+            left
+        } else {
+            delay.min(left)
+        });
+        check(self.elapsed() < deadline, "TIME")
     }
-    fn open(&mut self, _: &Value) -> R<()> {
-        self.step("open")
+    fn open(&mut self, _: &Value) -> R<usize> {
+        self.step("open")?;
+        Ok(self.count("open"))
     }
-    fn list(&mut self, _: &mut (), _: &str) -> R<Vec<Credit>> {
+    fn check_pin(&mut self, _: &usize, pin: &Value) -> R<()> {
+        self.step("check_pin")?;
+        check(pin == &stored()?["approvedCli"], "CLI_CHANGED")
+    }
+    fn list(&mut self, _: &mut usize, account: &str) -> R<Vec<Credit>> {
         self.step("list")?;
+        check(stored()?["accountEmailSha256"] == account, "ACCOUNT")?;
         server::parse(&self.rows)
     }
-    fn consume(&mut self, _: (), c: &Credit, target: &Value, key: Uuid) -> R<Outcome> {
+    fn consume(
+        &mut self,
+        session: &mut usize,
+        c: &Credit,
+        target: &Value,
+        key: Uuid,
+        permit: File,
+    ) -> R<Outcome> {
         assert_eq!(c.target, *target);
         // The uncertain record must be on disk before any request.
         let saved = read(&Job::from(&stored().unwrap()).unwrap().unwrap().path).unwrap();
         assert_eq!(saved["execution"]["phase"], "postDispatch");
         self.keys.push(key);
-        self.times.push(self.local());
+        self.times.push(self.ms / 1000);
+        self.sessions.push(*session);
+        assert_eq!(lock(&state("controller.lock")?).err(), Some("BUSY"));
+        drop(permit);
         self.step("consume")?;
         self.outcomes.remove(0)
     }
@@ -138,7 +177,7 @@ impl Io for Fake {
         j.finish(state, reason, sent)
     }
     fn local(&self) -> i64 {
-        self.ms / 1000
+        self.ms / 1000 + self.local_skew
     }
     fn elapsed(&self) -> Duration {
         Duration::from_millis(self.spent)
@@ -184,7 +223,13 @@ fn a_later_trigger_resumes_only_before_the_durable_dispatch_record() {
             let mut first = f.wait(Duration::ZERO).unwrap();
             let step = if recorded_send { "policy" } else { "list" };
             let mut io = Fake::new(&f, vec![]).fail(step, "READ", 1);
-            let error = attempt(&mut io, &mut first.job, true, &mut Progress::new()).unwrap_err();
+            let error = attempt(
+                &mut io,
+                &mut first.job,
+                true,
+                &mut Progress::new(Duration::ZERO),
+            )
+            .unwrap_err();
             assert_eq!(error.code, "READ");
             assert_eq!(io.count("consume"), 0);
         }
@@ -508,7 +553,7 @@ fn a_transient_failure_after_a_send_keeps_the_key_and_the_schedule() {
                 Ok(_) => Ok(Outcome::Empty),
             };
             let mut io = Fake::new(&f, vec![answer, Ok(Outcome::Success)])
-                .on("consume", move |io| io.faults.push((step, code)));
+                .on("consume", move |io| io.after_response(step, code));
             assert_eq!(conclude(&mut io, &mut job()), Ok(()), "{step} {code}");
             assert_eq!(f.logged(), [r#""RETRY""#, r#""SUCCEEDED""#]);
             assert_eq!(io.keys.len(), 2);
@@ -593,6 +638,9 @@ fn the_final_record_separates_no_use_from_a_lost_response() {
             for n in 1..=count {
                 io = io.on("consume", move |io| {
                     if n == count {
+                        if step == "open" {
+                            io.pass(REUSE_LIMIT.as_millis() as i64);
+                        }
                         io.outage = Some((step, fault, end * 1000));
                     }
                 });
@@ -635,7 +683,7 @@ fn a_permanent_failure_after_a_send_ends_the_run_with_its_reason() {
                 Err(answer)
             };
             let mut io =
-                Fake::new(&f, vec![first]).on("consume", move |io| io.faults.push((step, code)));
+                Fake::new(&f, vec![first]).on("consume", move |io| io.after_response(step, code));
             assert_eq!(conclude(&mut io, &mut job()), Err(code));
             assert_eq!((io.count("consume"), io.count("sleep")), (1, 0));
             recorded(&f, state, Some(code), "postDispatch");
@@ -742,7 +790,7 @@ fn changing_cli_after_a_request_never_changes_approval_or_sends_again() {
     for reply in [Ok(Outcome::Empty), Err("LOST")] {
         let f = Fixture::new(3600);
         let mut io =
-            Fake::new(&f, vec![reply]).on("consume", |io| io.faults.push(("open", "CLI_CHANGED")));
+            Fake::new(&f, vec![reply]).on("consume", |io| io.after_response("open", "CLI_CHANGED"));
         io.replacement = Some(json!({"codexVersion":"updated"}));
         assert_eq!(conclude(&mut io, &mut job()), Err("CLI_CHANGED"));
         assert_eq!((io.count("refresh_cli"), io.count("consume")), (0, 1));
@@ -775,4 +823,36 @@ fn removed_during_handover_is_never_rearmed() {
     assert_eq!(io.count("consume"), 0);
     recorded(&f, "FAILED", Some(REMOVED), "preDispatch");
     restart_never_sends(&f);
+}
+
+#[test]
+fn pause_between_last_clock_check_and_write_revokes_consent() {
+    let f = Fixture::new(3600);
+    let mut locked = f.wait(Duration::ZERO).unwrap();
+    let mut io = Fake::new(&f, vec![]).on("policy", |io| {
+        io.hooks.push((
+            "current",
+            Box::new(|_| {
+                crate::controller::pause_tests::pause_running_job();
+            }),
+        ));
+    });
+    assert_eq!(conclude(&mut io, &mut locked.job), Err("CANCELLED"));
+    assert_eq!(io.count("consume"), 0);
+    recorded(&f, "DISARMED", Some("PAUSED"), "preDispatch");
+}
+
+#[test]
+fn pause_after_the_write_allows_only_the_pending_answer() {
+    for reply in [Ok(Outcome::Success), Ok(Outcome::Empty), Err("LOST")] {
+        let f = Fixture::new(3600);
+        let mut locked = f.wait(Duration::ZERO).unwrap();
+        let mut io = Fake::new(&f, vec![reply]).on("consume", |_| {
+            crate::controller::pause_tests::pause_running_job();
+        });
+        let _ = conclude(&mut io, &mut locked.job);
+        assert_eq!(io.count("consume"), 1);
+        assert_eq!(job().data["execution"]["phase"], "postDispatch");
+        assert!(!job().armed());
+    }
 }

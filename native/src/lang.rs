@@ -292,6 +292,34 @@ pub fn tr(l: usize, k: &str) -> &'static str {
             "已不在列表中",
             "已不在清單中",
         ],
+        "removedHint" => [
+            "This reset is no longer listed in Codex.",
+            "Codex 목록에서 항목이 사라졌습니다.",
+            "Codex の一覧からリセットが消えました。",
+            "此重置已从 Codex 列表中消失。",
+            "此重設已從 Codex 清單中消失。",
+        ],
+        "delayed" => [
+            "Sync delayed",
+            "동기화 지연",
+            "同期の遅れ",
+            "同步延迟",
+            "同步延遲",
+        ],
+        "QUARANTINE" => [
+            "Automatic use on hold",
+            "자동 사용 보류",
+            "自動使用を保留中",
+            "自动使用暂缓",
+            "暫緩自動使用",
+        ],
+        "reappearedHint" => [
+            "A reset may have reappeared. Check your reset history.",
+            "이전 항목이 다시 보일 수 있습니다. 사용 내역을 확인하세요.",
+            "再表示された可能性があります。使用履歴を確認してください。",
+            "之前的重置可能已重新出现。请检查使用记录。",
+            "先前的重設可能已重新出現。請檢查使用紀錄。",
+        ],
         "cutoff" => [
             "Window ended",
             "사용 시간 종료",
@@ -599,7 +627,7 @@ pub fn tr(l: usize, k: &str) -> &'static str {
             "检查登录和连接",
             "檢查登入與連線",
         ],
-        "DISARMED" | "SUPERSEDED_CLI" | "SUPERSEDED" => [
+        "unlisted" | "DISARMED" | "SUPERSEDED_CLI" | "SUPERSEDED" => [
             "Reservation cleared",
             "예약 해제",
             "予約解除",
@@ -619,6 +647,48 @@ pub fn tr(l: usize, k: &str) -> &'static str {
             "更新時に確認済みの元のファイルを復元します。",
             "更新将重新安装已验证的原始文件。",
             "更新將重新安裝已驗證的原始檔案。",
+        ],
+        "restoreRunner" => [
+            "Restore app file",
+            "실행 파일 복원",
+            "実行ファイルを復元",
+            "恢复程序文件",
+            "還原程式檔案",
+        ],
+        "runnerOnly" => [
+            "If automatic use is on, scheduled resets may run.",
+            "자동 사용이 켜져 있으면 예약이 실행될 수 있습니다.",
+            "自動使用がオンの場合、予約が実行されることがあります。",
+            "如果已开启自动使用，现有预约可能会执行。",
+            "若已開啟自動使用，現有預約可能會執行。",
+        ],
+        "runnerNoSync" => [
+            "File only. No sync or task changes during repair.",
+            "파일만 복원하며 동기화하거나 작업을 변경하지 않습니다.",
+            "ファイルのみ復元し、同期やタスクの変更は行いません。",
+            "仅恢复文件，不执行同步或更改任务。",
+            "只還原檔案，不執行同步或變更工作。",
+        ],
+        "runnerSyncDisabled" => [
+            "File only. The sync task stays disabled.",
+            "파일만 복원하며 동기화 작업은 꺼진 상태로 유지됩니다.",
+            "ファイルのみ復元し、同期タスクは無効のままです。",
+            "仅恢复文件，同步任务仍处于禁用状态。",
+            "只還原檔案，同步工作仍維持停用。",
+        ],
+        "runnerSyncMissing" => [
+            "File only. The missing sync task won’t be created.",
+            "파일만 복원하며 누락된 동기화 작업은 만들지 않습니다.",
+            "ファイルのみ復元し、同期タスクは作成しません。",
+            "仅恢复文件，不会创建缺失的同步任务。",
+            "只還原檔案，不會建立遺失的同步工作。",
+        ],
+        "RESTORE_CHANGED" => [
+            "Installation changed. Restore stopped.",
+            "설치 상태가 달라져 복원을 중단했습니다",
+            "インストール状態が変わったため復元を中止しました",
+            "安装状态已更改，已停止恢复",
+            "安裝狀態已變更，已停止還原",
         ],
         "RUNNER_MISMATCH" => [
             "App file missing · installer does not match",
@@ -874,6 +944,8 @@ pub fn tr(l: usize, k: &str) -> &'static str {
 /// the generic "open Details" hint.
 pub fn next_step(l: usize, code: &str) -> Option<&'static str> {
     match code {
+        "QUARANTINE" => Some(tr(l, "checkHistory")),
+        "RESTORE_CHANGED" => Some(tr(l, "retry")),
         "MIGRATION" => Some(tr(l, "migrationHint")),
         "PAUSE_FIRST" => Some(tr(l, "PAUSE_FIRST.next")),
         "MISSING_TASK" | "NOT_INSTALLED" | "TASK_ACTION" => Some(tr(l, "checkSetup")),

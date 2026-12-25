@@ -1,4 +1,4 @@
-# Windows native manager · v3.0.0-beta.10
+# Windows native manager · v3.0.0-beta.11
 
 The same x64 executable is the installer, manager, tray and scheduled guard.
 The window is optional. There is no UI startup task, permanent Codex process,
@@ -7,17 +7,17 @@ verifies the account, reset list, CLI and clock in a worker. It never redeems a
 reset. Only the schema check is reused for an identical approved CLI and manager.
 When creating a reservation, the worker uses one verified app-server session
 for two fresh account and reset reads, before and after registration. It closes
-the session when the check ends. The activity bar shows work, not a percentage,
-and stops animating while minimized or hidden. Pausing clears the scheduled
-times; it does not delete an available reset from the account.
+the session when the check ends. The activity bar shows when a check is in
+progress and stops animating while minimized or hidden. Pausing clears the
+scheduled times and leaves the available reset in the account.
 Windows manages the title bar, system menu, borders and caption buttons.
 The executable embeds a monochrome reset clock icon in 11 sizes from 16 to 256 px.
 Details expands or collapses over about 140 ms using the native window frame.
 It switches immediately with animations disabled, high contrast or no DWM composition.
 When the work area is short, only the lower part of Details scrolls. Use
-the wheel, Page Up, Page Down or Tab. Focus returns to the original button
-after a check unless you move it. Setup and Details expose their text to
-screen readers.
+the wheel, Page Up, Page Down or Tab. When scrolling moves a focused action
+out of view, focus moves to a visible button. Enter and Space cannot activate
+a hidden action. Setup and Details expose their text to screen readers.
 Press F1 or select **Quick guide** in setup, Details or the tray to see how
 automatic use works. The four examples are local. Only the **Codex setup**
 link opens the browser. The guide never appears automatically.
@@ -49,14 +49,27 @@ writes do not trigger revalidation. The guard still verifies before use.
 The JSON field `reservationStatus` describes the current reservation separately
 from `lastResult`. Its values are `NONE`, `SCHEDULED`, `BLOCKED`, `WINDOW_CLOSED`,
 `PENDING`, `PAUSE_PENDING` and `PAUSED`. `SCHEDULED` is subject to live checks.
-Pause waits up to 10 seconds for a concurrent controller. Once automatic use
-is off, a running guard can still finish an in-flight request. When
+The compact view distinguishes a removed reservation, a returning item held
+for review, and a delayed sync. Removal alone cannot establish usage. The
+delay hint appears after two missed 30-minute intervals with a known last
+success. Login and resume allow another interval. Delays do not trigger a
+notification. A current reservation keeps its scheduled time visible.
+
+Pause waits up to 10 seconds for a concurrent controller. Sync releases this
+lock during remote inspection and checks for intervening changes on return.
+The guard checks consent under the same lock immediately before writing a
+request. A successful pause blocks new writes. A request already written
+can still finish, and waiting for its response does not block Pause. When
 `pausePending` is true, the next scheduled sync retries offline cleanup.
 An unverifiable task stays bound for inspection. If the reservation task
 or its entire folder is confirmed missing, a direct **Pause** or manual
-cleanup can retire the unsent job. A background sync cannot authorize this.
-A missing runner can be restored during explicit setup only with the exact
-file recorded at installation. Check the reason for removal first.
+cleanup can retire the unsent job, including a verified PREPARED record left
+by interrupted registration. A background sync cannot authorize this.
+Check why an executable was removed before restoring it. **Restore app file**
+requires the recorded SHA-256 and restores only the missing file. Local
+backups retain the current and previous builds. Existing enabled tasks may
+run again as soon as the file is restored. This operation does not create,
+enable or repair any task. Reopen setup for a separate update or task repair.
 
 ## Timing and recovery
 
@@ -73,8 +86,10 @@ update replaces the old executable. The manager must verify the replacement
 package, signature, schema, account, earliest reset, clock and scheduled
 commands. It blocks use while the new binding is committed. After an
 interruption, refresh the schedule before trying setup again. A running
-guard may verify a replacement once before the first request. It may never
-switch the CLI after a request.
+guard can retry transient reads before committing a replacement. It permits
+one verified switch before the first request. If a change was partially
+committed, repair it before scheduling again. A request locks the CLI choice
+for that run.
 
 An older unconfirmed outcome remains in Details. The current timing hint
 can appear alongside it only when the old reset has expired, was observed
@@ -92,6 +107,14 @@ The guard rechecks the timer, service and process identity before proceeding.
 An actual mismatch still blocks dispatch. With no successful verification
 before the cutoff, no request is sent.
 
+The Linux installer stages bootstrap in a private directory. Before applying
+changes it reacquires the locks and compares policy, reservation, files and
+timer state. A concurrent pause cancels the update. An unreachable user bus
+cannot establish whether a timer is missing. If Python changed after a
+pre-dispatch failure, only a stopped, verifiable job can retain a digest
+of its old command. The manager checks the previous service and wrapper
+before replacement and never runs the retired interpreter for this check.
+
 - A Windows task can start every minute from 8 min 45 s to 45 s before expiry,
   up to nine starts. Windows ignores overlapping starts. Reopening a task
   after an interruption only works while its manifest is still armed and
@@ -101,6 +124,11 @@ before the cutoff, no request is sent.
 - The first request is allowed at five minutes before expiry. All sends stop
   15 seconds before expiry. Temporary clock and read failures back off for
   2, 5, 10, 20 and up to 30 seconds, with shorter delays near the cutoff.
+  The first verified clock reading anchors a monotonic deadline capped at
+  690 seconds from launch, including up to 180 seconds of clock correction.
+  A retry cannot extend that deadline. After an explicit nothingToReset, one
+  adjacent slot may reuse the connection for up to 20 seconds from opening.
+  Each slot rechecks account, target, executable, consent and time.
   Clock diagnostics contain bounded reason codes without raw command output.
 - The guard saves an unconfirmed state before sending. A new process cannot
   retry a recorded send. Only the same run may reuse its request key after
@@ -127,10 +155,10 @@ cargo build --locked --release
 
 The transport tests run `tests/fake_app_server.py` using `py -3.13` or the
 Python executable specified in `CODEX_RESET_TEST_PYTHON`. The installed app
-does not require Python. The optional COM tests `scheduler_rollback`,
-`retire_before_selecting_successor`, `windows_task_stays_verifiable_after_disabling`
-`interrupted_updates` and `windows_plans_every_start_before_the_cutoff`
-run with `cargo test --locked <test_name> -- --ignored`. Each creates and
+does not require Python. Optional COM tests include `scheduler_rollback`,
+`retire_before_selecting_successor`, `windows_task_stays_verifiable_after_disabling`,
+`windows_file_only_repair`, `interrupted_updates` and
+`windows_plans_every_start_before_the_cutoff`. Run each with `cargo test --locked <test_name> -- --ignored`. Each creates and
 removes an isolated Task Scheduler folder and uses a temporary directory.
 On a signed-in desktop, `cargo test --locked tasks::repeat_probe::retry_after_exit -- --ignored --exact --nocapture`
 also waits for two actual starts of a harmless test binary, about 70 seconds.
@@ -160,8 +188,11 @@ signature, then calls `check-cli` to check the version and reset schema in a
 temporary profile. No sign-in is required. On x64, `-Architecture arm64
 -InspectOnly` checks the package without executing the ARM64 CLI.
 On non-PR runs a separate Windows ARM64 job verifies the checksum of an x64
-test binary from the same workflow run and runs the eight isolated COM tests.
-That test binary is excluded from release packages.
+test binary from the same workflow run and runs the nine isolated COM tests.
+That test binary is excluded from release packages. The Windows 11 ARM64
+workflow also executes all three signed x64 CLI versions under emulation.
+The release-candidate job checks the original artifact ID, workflow run,
+file list and SHA-256 after the platform jobs succeed. It does not publish.
 
 To compare scheduler reads, run
 `cargo test --locked --release tasks::lookup_tests::benchmark_inventory -- --ignored --nocapture`.
