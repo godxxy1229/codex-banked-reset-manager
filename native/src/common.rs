@@ -79,7 +79,7 @@ pub fn atomic(p: &Path, bytes: &[u8]) -> R<()> {
     tmp.write_all(bytes)
         .and_then(|_| tmp.as_file().sync_all())
         .map_err(|_| "WRITE")?;
-    replace(tmp, p)
+    replace(tmp, p, std::thread::sleep)
 }
 // Another process may briefly hold the file open, which Windows reports as
 // access denied or a sharing violation. Nothing else is worth waiting for.
@@ -88,7 +88,7 @@ const REPLACE_POLL: Duration = Duration::from_millis(20);
 
 /// Moves the synced file into place, retrying the same file for a limited time.
 /// The wait must not hide another writer, so any change to the destination ends it.
-fn replace(mut tmp: tempfile::NamedTempFile, p: &Path) -> R<()> {
+fn replace(mut tmp: tempfile::NamedTempFile, p: &Path, mut wait: impl FnMut(Duration)) -> R<()> {
     let before = stamp(p);
     let start = Instant::now();
     loop {
@@ -104,7 +104,7 @@ fn replace(mut tmp: tempfile::NamedTempFile, p: &Path) -> R<()> {
             held && before.is_ok() && start.elapsed() < REPLACE_LIMIT,
             "WRITE",
         )?;
-        std::thread::sleep(REPLACE_POLL);
+        wait(REPLACE_POLL);
         check(stamp(p) == before, "WRITE")?;
         tmp = failed.file;
     }
@@ -307,14 +307,17 @@ mod replace_tests {
     #[test]
     fn a_retry_never_overwrites_another_update() {
         let (dir, file) = fixture();
-        let mut writer = hold(&file, true);
-        std::thread::scope(|s| {
-            s.spawn(move || {
-                std::thread::sleep(HELD);
-                writer.write_all(b"other update").unwrap();
-            });
-            assert_eq!(atomic(&file, b"new"), Err("WRITE"));
+        let mut tmp = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+        tmp.write_all(b"new").unwrap();
+        tmp.as_file().sync_all().unwrap();
+        let mut writer = Some(hold(&file, true));
+        // Update only after the first sharing violation, even on a slow disk.
+        let result = replace(tmp, &file, |_| {
+            let mut handle = writer.take().expect("unexpected second retry");
+            handle.write_all(b"other update").unwrap();
         });
+        assert!(writer.is_none(), "the first replace must have been blocked");
+        assert_eq!(result, Err("WRITE"));
         assert_eq!(fs::read(&file).unwrap(), b"other update");
         assert!(only_entry(&dir));
         // A replacement with identical content is still a different file.
