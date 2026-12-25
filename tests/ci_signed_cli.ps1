@@ -42,6 +42,21 @@ function Get-CliArchitectures([string]$HostArch, [bool]$Windows11, [string]$Requ
     $Requested
 }
 
+# On Windows ARM64 the emulated image can remain locked briefly after exit.
+# Retry only this temporary file, never the CLI checks or the whole directory.
+function Remove-TestCliImage([string]$Path) {
+    $delays = @(100, 200, 400, 800, 1600, 3200)
+    for ($i = 0; ; $i++) {
+        try {
+            Remove-Item -LiteralPath $Path -ErrorAction Stop
+            return
+        } catch [System.IO.IOException], [System.UnauthorizedAccessException] {
+            if ($i -ge $delays.Count) { throw }
+            Start-Sleep -Milliseconds $delays[$i]
+        }
+    }
+}
+
 $hostArch = [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
 if ($InspectOnly -and $env:GITHUB_ACTIONS) { throw 'CI requires schema execution' }
 $architectures = if ($InspectOnly) {
@@ -123,6 +138,7 @@ function Test-SignedCli([string]$CliVersion, [string]$Root, [string]$Architectur
             throw "Signed CLI check failed for $platformVersion ($($result.error))"
         }
     } finally { $process.Dispose() }
+    Remove-TestCliImage $cli
     if (Test-Path -LiteralPath "$Root\local\CodexResetCredit") { throw 'Unexpected installation' }
     "Verified manager CLI discovery, version and reset schema for $platformVersion on $hostArch"
 }

@@ -96,6 +96,37 @@ class CandidateTests(unittest.TestCase):
         self.package(b"rebuilt")
         self.candidate("Package checksum mismatch")
 
+    def test_cli_cleanup_retries_a_locked_image_but_rejects_persistent_locks(self):
+        self.env["CLI_SCRIPT"] = str(TESTS / "ci_signed_cli.ps1")
+        self.env["GITHUB_ACTIONS"] = ""
+        (self.dist / EXE).write_bytes(b"invalid checksum")
+        result = self.pwsh("-Command", r"""
+            try { . $env:CLI_SCRIPT -Architecture x64 -InspectOnly -Offline }
+            catch { if ($_.Exception.Message -ne 'Manager checksum mismatch') { throw } }
+            function Start-Sleep([int]$Milliseconds) {
+                $script:waits++
+                if ($script:release) { $script:lock.Dispose() }
+            }
+            foreach ($script:release in @($true, $false)) {
+                $script:waits = 0
+                $image = Join-Path $env:TEMP 'codex.exe'
+                $script:lock = [IO.File]::Create($image)
+                $failed = $false
+                try { Remove-TestCliImage $image }
+                catch [IO.IOException], [UnauthorizedAccessException] { $failed = $true }
+                finally { $script:lock.Dispose() }
+                if ($failed -eq $script:release -or $failed -ne (Test-Path -LiteralPath $image)) {
+                    throw 'unexpected cleanup result'
+                }
+                if ($script:waits -ne $(if ($script:release) { 1 } else { 6 })) {
+                    throw 'unexpected retry count'
+                }
+            }
+            'cleanup passed'
+        """)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("cleanup passed", result.stdout)
+
     def test_cli_architecture_matrix(self):
         # Load the real selection function, stopping before any archive access.
         self.env["CLI_SCRIPT"] = str(TESTS / "ci_signed_cli.ps1")
