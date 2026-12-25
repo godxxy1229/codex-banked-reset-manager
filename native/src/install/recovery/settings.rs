@@ -6,7 +6,7 @@ use super::*;
 use crate::server::Credit;
 
 fn exclusive(tasks: &impl Scheduler, job: Option<&Job>) -> R<Vec<Task>> {
-    let list = tasks.list()?;
+    let list = checked_list(tasks, job)?;
     check(!list.iter().any(|t| t.running), "BUSY")?;
     inventory_of(&list, job)?;
     Ok(list)

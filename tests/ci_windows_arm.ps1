@@ -246,7 +246,10 @@ function Test-IsolatedCom {
     $names = 'install::scheduler_rollback', 'controller::retire_before_selecting_successor',
         'install::recovery::tests::interrupted_updates',
         'controller::pause_tests::windows_task_stays_verifiable_after_disabling',
-        'tasks::tests::windows_plans_every_start_before_the_cutoff'
+        'tasks::tests::windows_plans_every_start_before_the_cutoff',
+        'controller::pause_tests::confirmed_missing_tasks_can_be_retired_by_direct_pause',
+        'tasks::lookup_tests::inventory_reads_hidden_tasks_and_refreshes_definitions',
+        'tasks::lookup_tests::missing_folder_and_missing_task_are_distinct'
     $passed = 0
     # The tests must not need the repository as the current directory.
     Set-Location -LiteralPath $root

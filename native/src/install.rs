@@ -13,11 +13,14 @@ use std::{
 use uuid::Uuid;
 
 mod recovery;
+mod runner;
 pub use recovery::{check_recovery, recover, recover_settings};
+use runner::Repair;
 
 /// The scheduler and shell calls of an installation. Tests keep them in memory.
 trait Scheduler {
     fn list(&self) -> R<Vec<Task>>;
+    fn get(&self, name: &str) -> R<Task>;
     fn register(&self, name: &str, xml: &str) -> R<()>;
     fn disable(&self, name: &str) -> R<()>;
     fn delete(&self, name: &str) -> R<()>;
@@ -26,6 +29,9 @@ trait Scheduler {
 impl Scheduler for Tasks {
     fn list(&self) -> R<Vec<Task>> {
         Tasks::list(self)
+    }
+    fn get(&self, name: &str) -> R<Task> {
+        Tasks::get(self, name)
     }
     fn register(&self, name: &str, xml: &str) -> R<()> {
         Tasks::register(self, name, xml)
@@ -53,6 +59,31 @@ enum SyncTask {
 
 fn find<'a>(list: &'a [Task], name: &str) -> Option<&'a Task> {
     list.iter().find(|t| t.name == name)
+}
+
+/// Enumeration alone may omit an inaccessible task. Confirm each apparent
+/// absence by name before offering to repair or asking the user to pause.
+fn checked_list(tasks: &impl Scheduler, job: Option<&Job>) -> R<Vec<Task>> {
+    let list = tasks.list()?;
+    for name in std::iter::once(SYNC).chain(job.map(|j| j.name.as_str())) {
+        if find(&list, name).is_none() {
+            match tasks.get(name) {
+                Err("MISSING_TASK") => (),
+                Err(code) => return Err(code),
+                Ok(_) => return Err("TASK"),
+            }
+        }
+    }
+    Ok(list)
+}
+
+fn setup_tasks<S: Scheduler>(opened: R<S>, job: Option<&Job>) -> R<(Option<S>, Vec<Task>)> {
+    let tasks = match opened {
+        Err("NOT_INSTALLED") => return Ok((None, Vec::new())),
+        other => other?,
+    };
+    let list = checked_list(&tasks, job)?;
+    Ok((Some(tasks), list))
 }
 
 pub fn shortcut() -> R<PathBuf> {
@@ -174,13 +205,13 @@ fn restore_snapshot(tasks: &impl Scheduler, data: &Value) -> R<()> {
     Ok(())
 }
 fn previous() -> R<Value> {
-    if policy()?.exists() {
+    if policy()?.try_exists().map_err(|_| "READ")? {
         read(&policy()?)
     } else {
         Ok(blank())
     }
 }
-fn verify_sync(p: &Value, sync: &Task) -> R<SyncTask> {
+fn verify_sync(sync: &Task, native: Option<&Path>) -> R<SyncTask> {
     check(!sync.running, "BUSY")?;
     let state = if sync.enabled {
         SyncTask::Ready
@@ -188,8 +219,8 @@ fn verify_sync(p: &Value, sync: &Task) -> R<SyncTask> {
         SyncTask::Disabled
     };
     let sync = sync.switched_on()?;
-    if p["schemaVersion"] != 1 {
-        sync.verify(&binding(p)?, None, None)?;
+    if let Some(bin) = native {
+        sync.verify(bin, None, None)?;
         return Ok(state);
     }
     let script = sync.script()?;
@@ -204,32 +235,53 @@ fn verify_sync(p: &Value, sync: &Task) -> R<SyncTask> {
     Ok(state)
 }
 fn sync_task(list: &[Task], p: &Value) -> R<SyncTask> {
+    installed_tasks(list, p, None).map(|(sync, _)| sync)
+}
+
+/// Only setup may supply a verified replacement for a missing native runner.
+/// Removal and rollback always require the original binding.
+fn installed_tasks(
+    list: &[Task],
+    p: &Value,
+    repair: Option<&Repair>,
+) -> R<(SyncTask, Option<PathBuf>)> {
     let sync = find(list, SYNC);
-    if !policy()?.exists() {
+    if !policy()?.try_exists().map_err(|_| "READ")? {
         check(sync.is_none(), "EXTRA_TASK")?;
-        return Ok(SyncTask::Missing);
+        return Ok((SyncTask::Missing, None));
     }
-    if let Some(sync) = sync {
-        return verify_sync(p, sync);
-    }
-    if p["uninstalled"] != true {
-        // Without the task only the policy names the runner, so its hash must
-        // still match. A Python policy has no such binding.
-        check(p["schemaVersion"] == 2, "MISSING_TASK")?;
-        binding(p)?;
-    } else {
+    if sync.is_none() && p["uninstalled"] == true {
         check(
             p["enabled"] == false && p["currentJob"].is_null(),
             "MISSING_TASK",
         )?;
+        return Ok((SyncTask::Missing, None));
     }
-    Ok(SyncTask::Missing)
+    if p["schemaVersion"] == 1 {
+        // A Python policy has no runner binding without the sync task.
+        return Ok((verify_sync(sync.ok_or("MISSING_TASK")?, None)?, None));
+    }
+    let bin = match repair {
+        Some(repair) => repair.path().to_owned(),
+        None => binding(p)?,
+    };
+    let state = match sync {
+        Some(task) => verify_sync(task, Some(&bin))?,
+        None => SyncTask::Missing,
+    };
+    Ok((state, Some(bin)))
 }
 fn verify_existing(list: &[Task], p: &Value, j: Option<&Job>) -> R<SyncTask> {
     inventory_of(list, j)?;
-    let sync = sync_task(list, p)?;
-    let Some(j) = j else { return Ok(sync) };
+    let (sync, bin) = installed_tasks(list, p, None)?;
+    if let Some(j) = j {
+        verify_job(list, p, j, bin.as_deref())?;
+    }
+    Ok(sync)
+}
+fn verify_job(list: &[Task], p: &Value, j: &Job, bin: Option<&Path>) -> R<()> {
     let task = find(list, &j.name).ok_or("MISSING_TASK")?;
+    check(!task.running, "BUSY")?;
     if p["schemaVersion"] == 1 {
         for k in ["codexExe", "codexVersion", "codexSha256", "signerSubject"] {
             check(p["approvedCli"][k] == j.data["runtime"][k], "LEGACY")?
@@ -242,16 +294,16 @@ fn verify_existing(list: &[Task], p: &Value, j: Option<&Job>) -> R<SyncTask> {
     } else {
         // Validate the previous runner's task before replacing it. From this
         // point on, registration and live dispatch require the new trigger.
-        task.verify_installed(&binding(p)?, (&j.path, j.t))?;
+        task.verify_installed(bin.ok_or("POLICY")?, (&j.path, j.t))?;
     }
-    Ok(sync)
+    Ok(())
 }
 /// Whether the recorded error no longer applies once the account, CLI, clock and
-/// tasks have been checked again. A refresh without a working sync task records
-/// MISSING_TASK or TASK_ACTION, which setup repairs. Other errors stay.
+/// tasks have been checked again. Setup repairs a missing folder, a missing
+/// sync task or a verified disabled sync task. Other task errors stay.
 fn resolved(blocked: &Value, sync: SyncTask) -> bool {
     match blocked["code"].as_str() {
-        Some("MISSING_TASK") => sync == SyncTask::Missing,
+        Some("MISSING_TASK" | "NOT_INSTALLED") => sync == SyncTask::Missing,
         Some("TASK_ACTION") => sync == SyncTask::Disabled,
         Some(code) => crate::guard::transient_sync_error(code),
         None => blocked.is_null(),
@@ -260,8 +312,15 @@ fn resolved(blocked: &Value, sync: SyncTask) -> bool {
 /// Accepts an installation that can be moved to this runner, together with its
 /// reservation. The caller has verified the account, CLI and clock. Automatic
 /// use stays on or off as it was.
-fn admit(list: &[Task], p: &mut Value, job: Option<&Job>, in_time: bool) -> R<SyncTask> {
-    let sync = sync_task(list, p)?;
+fn admit(
+    list: &[Task],
+    p: &mut Value,
+    job: Option<&Job>,
+    in_time: bool,
+    repair: Option<&Repair>,
+) -> R<SyncTask> {
+    inventory_of(list, job)?;
+    let (sync, bin) = installed_tasks(list, p, repair)?;
     let clear = resolved(&p["blocked"], sync);
     if let Some(j) = job {
         // Without a working sync task nothing would ever retire this reservation,
@@ -271,9 +330,25 @@ fn admit(list: &[Task], p: &mut Value, job: Option<&Job>, in_time: bool) -> R<Sy
         } else {
             "PAUSE_FIRST"
         };
-        check(in_time && j.armed() && p["enabled"] == true && clear, code)?;
+        check(
+            in_time
+                && j.pristine()
+                && p["enabled"] == true
+                && clear
+                && !j
+                    .path
+                    .with_extension("json.cancel")
+                    .try_exists()
+                    .map_err(|_| "READ")?,
+            code,
+        )?;
+        // Setup must never synthesize a lost reservation. Only an explicit
+        // pause can establish absence and retire the pre-dispatch job.
+        if sync == SyncTask::Missing && find(list, &j.name).is_none() {
+            return Err("PAUSE_FIRST");
+        }
+        verify_job(list, p, j, bin.as_deref())?;
     }
-    verify_existing(list, p, job)?;
     if clear {
         p["blocked"] = Value::Null;
     }
@@ -297,6 +372,7 @@ fn switch(
     found: Found,
 ) -> R<()> {
     let sha = hash(bin)?;
+    check(runtime(&sha)? == bin, "BINARY")?;
     let snap = backup(list, job.as_ref())?;
     let change = (|| {
         p["nativeSha256"] = json!(sha);
@@ -343,7 +419,6 @@ pub fn check_install(apply: bool) -> R<Value> {
     if apply {
         prepare()?
     }
-    check(!marker()?.exists(), "MIGRATION")?;
     let _c = if apply {
         Some(lock(&state("controller.lock")?)?)
     } else {
@@ -354,12 +429,14 @@ pub fn check_install(apply: bool) -> R<Value> {
     } else {
         None
     };
+    check(!marker()?.try_exists().map_err(|_| "READ")?, "MIGRATION")?;
     let mut p = previous()?;
+    check(p["blocked"].get("nextCli").is_none(), "CLI_CHANGED")?;
     check(
         p["enabled"].is_boolean()
             && p["quarantine"].is_array()
             && p.get("currentJob").is_some()
-            && !state("enrollment.json")?.exists(),
+            && !state("enrollment.json")?.try_exists().map_err(|_| "READ")?,
         "POLICY",
     )?;
     let job = Job::from(&p)?;
@@ -375,27 +452,33 @@ pub fn check_install(apply: bool) -> R<Value> {
     } else {
         None
     };
-    if policy()?.exists() && p["enabled"] == true {
+    let existing = policy()?.try_exists().map_err(|_| "READ")?;
+    if existing && p["enabled"] == true {
         check(valid_hash(text(&p, "accountEmailSha256")?), "ACCOUNT")?;
     }
+    let src = exe()?;
+    let repair = if existing {
+        Repair::check_source(&p, &src)?
+    } else {
+        None
+    };
     let (pin, account, rows, c) = inspect(&p)?;
     let waiting = barrier(&mut p, &rows, c.current()?)?;
-    let mut result = json!({"ready":true,"time":c.state,"cli":pin["codexVersion"],"migration":policy()?.exists(),"schedule":job.as_ref().map(|j|&j.data["schedule"]),"repair":null});
-    if !apply && !policy()?.exists() {
+    let mut result = json!({"ready":true,"time":c.state,"cli":pin["codexVersion"],"migration":existing,"schedule":job.as_ref().map(|j|&j.data["schedule"]),"repair":null});
+    if repair.is_some() {
+        result["repairRunner"] = json!(true);
+    }
+    if !apply && !existing {
         return Ok(result);
     }
-    // The scheduler folder can be gone as well. Setup creates it again.
-    let tasks = match Tasks::open(apply) {
-        Err("NOT_INSTALLED") if !apply => None,
-        opened => Some(opened?),
-    };
-    let list = tasks.as_ref().map_or(Ok(Vec::new()), Tasks::list)?;
+    // Leave a missing folder missing until the installation is admitted.
+    let (tasks, list) = setup_tasks(Tasks::open(false), job.as_ref())?;
     let in_time = match &job {
         Some(j) => !waiting && available(j.t, c.current()?, now()),
         None => true,
     };
-    let sync = admit(&list, &mut p, job.as_ref(), in_time)?;
-    if policy()?.exists() && p["uninstalled"] != true {
+    let sync = admit(&list, &mut p, job.as_ref(), in_time, repair.as_ref())?;
+    if existing && p["uninstalled"] != true {
         result["repair"] = match sync {
             SyncTask::Ready => Value::Null,
             SyncTask::Disabled => json!("disabled"),
@@ -414,14 +497,16 @@ pub fn check_install(apply: bool) -> R<Value> {
     if !apply {
         return Ok(result);
     }
-    let tasks = tasks.ok_or("SCHEDULER")?;
-    let src = exe()?;
-    let sha = hash(&src)?;
-    let bin = runtime(&sha)?;
-    if !bin.exists() {
-        copy(&src, &bin)?
-    }
-    check(hash(&bin)? == sha, "BINARY")?;
+    let tasks = match tasks {
+        Some(tasks) => tasks,
+        None => {
+            let created = Tasks::open(true)?;
+            check(checked_list(&created, None)?.is_empty(), "EXTRA_TASK")?;
+            created
+        }
+    };
+    // The backup must have a usable previous runner even if switch is interrupted.
+    let bin = runner::install(&src, repair.as_ref())?;
     let found = Found {
         pin,
         account,

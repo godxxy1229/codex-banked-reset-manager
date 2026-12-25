@@ -46,6 +46,30 @@ pub fn load() -> R<Value> {
         p["uninstalled"] != true && binding(&p)? == exe()?,
         "OLD_RUNTIME",
     )?;
+    resolve_cli_change(p)
+}
+// A crash during a CLI handover leaves a blocked policy. Resolve only
+// the exact old/new binding that matches the atomic manifest on disk.
+// Neither path permits dispatch until another successful sync.
+pub(crate) fn resolve_cli_change(mut p: Value) -> R<Value> {
+    if p["blocked"].get("nextCli").is_none() {
+        return Ok(p);
+    }
+    check(
+        p["blocked"]["code"] == "CLI_CHANGED" && p["currentJob"].is_object(),
+        "JOB_BINDING",
+    )?;
+    match Job::from(&p) {
+        Ok(Some(_)) => (),
+        Err("JOB_BINDING") => {
+            p["approvedCli"] = p["blocked"]["nextCli"].clone();
+            p["jobBinding"] = p["blocked"]["nextBinding"].clone();
+            Job::from(&p)?.ok_or("JOB_BINDING")?;
+        }
+        Err(e) => return Err(e),
+        Ok(None) => return Err("JOB_BINDING"),
+    }
+    p["blocked"] = json!({"code":"CLI_CHANGED","atUtc":p["blocked"]["atUtc"]});
     Ok(p)
 }
 pub fn store(p: &mut Value) -> R<()> {
@@ -143,7 +167,10 @@ impl Job {
         save(&self.path, &self.data)
     }
     pub fn cancelled(&self) -> bool {
-        self.path.with_extension("json.cancel").exists()
+        self.path
+            .with_extension("json.cancel")
+            .try_exists()
+            .unwrap_or(true)
     }
     // Any marker stops the guard. Only a matching record explains a pause.
     pub fn cancel_matches(&self) -> bool {
@@ -157,12 +184,14 @@ impl Job {
             &json!({"schemaVersion":1,"jobId":self.data["jobId"],"requestedAtUtc":utc(now())}),
         )
     }
-    pub fn armed(&self) -> bool {
+    pub fn pristine(&self) -> bool {
         self.data["armed"] == true
             && self.data["state"] == "ARMED"
             && self.data["execution"]
                 == json!({"phase":"preDispatch","result":null,"terminalAt":null,"failureCode":null})
-            && !self.cancelled()
+    }
+    pub fn armed(&self) -> bool {
+        self.pristine() && !self.cancelled()
     }
     pub fn finish(&mut self, state: &str, reason: &str, posted: bool) -> R<()> {
         // Memory follows the disk. After a failed write it still describes the
@@ -189,14 +218,21 @@ fn pin(j: &Value) -> String {
     digest(v.to_string().as_bytes())
 }
 pub fn inventory(tasks: &Tasks, current: Option<&Job>) -> R<()> {
-    inventory_of(&tasks.list()?, current)
+    inventory_of(
+        &tasks.inventory_list(current.map(|j| j.name.as_str()))?,
+        current,
+    )
 }
-pub fn inventory_of(tasks: &[crate::tasks::Task], current: Option<&Job>) -> R<()> {
+pub fn check_active(tasks: &[crate::tasks::Task], current: Option<&Job>) -> R<()> {
     for t in tasks {
         if (t.enabled || t.running) && t.name != SYNC {
             check(current.is_some_and(|j| j.name == t.name), "EXTRA_TASK")?
         }
     }
+    Ok(())
+}
+pub fn inventory_of(tasks: &[crate::tasks::Task], current: Option<&Job>) -> R<()> {
+    check_active(tasks, current)?;
     let dir = root()?.join("manifests");
     if dir.exists() {
         for f in fs::read_dir(dir).map_err(|_| "READ")? {

@@ -33,6 +33,7 @@ from pathlib import Path
 from unittest import mock
 
 import codex_reset_guard as guard
+import codex_reset_manager as manager
 import install_linux as installer
 
 
@@ -431,6 +432,39 @@ class SystemdUserSessionTests(unittest.TestCase):
 
         # The first start creates the stamp file and reports no last trigger.
         self.assertEqual(self._job_timer_state()["LastTriggerUSec"], "")
+        validate(manifest)
+
+        # Inject connection refusals on reads only. Leave the actual user bus
+        # and the runtime-only timer intact, then verify the real contract.
+        services = manager.LinuxServices(self.root)
+        failed = subprocess.CompletedProcess([], 1, "", "Failed to connect to bus: Connection refused\n")
+        original = guard._systemctl_user
+        for failures in (1, 3):
+            attempts = 0
+
+            def read(arguments):
+                nonlocal attempts
+                self.assertEqual(arguments[0], "show")
+                self.assertIn(arguments[1], {self.job_timer, self.job_service})
+                if arguments[1] == self.job_timer:
+                    attempts += 1
+                    if attempts <= failures:
+                        return failed
+                return original(arguments)
+
+            def check():
+                services._read_systemd(lambda: validate(manifest), "TASK_CONTRACT_INVALID", guard)
+
+            with self.subTest(failures=failures), mock.patch.object(guard, "_systemctl_user", read):
+                if failures == 1:
+                    check()
+                    self.assertEqual(attempts, 2)
+                else:
+                    with self.assertRaisesRegex(manager.ManagerError, "TASK_QUERY_BUS_UNAVAILABLE"):
+                        check()
+                    self.assertEqual(attempts, 3)
+            self.assertEqual(self._listed_timers(), [self.job_timer])
+            self.assertFalse(self.job_marker.exists())
         validate(manifest)
 
         # Restart in a later second, so the stamp cannot be the restart time.

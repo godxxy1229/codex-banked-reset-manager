@@ -53,7 +53,10 @@ jobs:
           ui::tests::windows_preview, install::scheduler_rollback,
           controller::retire_before_selecting_successor, install::recovery::tests::interrupted_updates,
           controller::pause_tests::windows_task_stays_verifiable_after_disabling,
-          tasks::tests::windows_plans_every_start_before_the_cutoff
+          tasks::tests::windows_plans_every_start_before_the_cutoff,
+          controller::pause_tests::confirmed_missing_tasks_can_be_retired_by_direct_pause,
+          tasks::lookup_tests::inventory_reads_hidden_tasks_and_refreshes_definitions,
+          tasks::lookup_tests::missing_folder_and_missing_task_are_distinct
 
   com:
     name: Isolated COM test ${{ matrix.test }}
@@ -69,6 +72,9 @@ jobs:
           - controller::pause_tests::windows_task_stays_verifiable_after_disabling
           - install::recovery::tests::interrupted_updates
           - tasks::tests::windows_plans_every_start_before_the_cutoff
+          - controller::pause_tests::confirmed_missing_tasks_can_be_retired_by_direct_pause
+          - tasks::lookup_tests::inventory_reads_hidden_tasks_and_refreshes_definitions
+          - tasks::lookup_tests::missing_folder_and_missing_task_are_distinct
     steps:
       - uses: actions/checkout@v5
         with: { persist-credentials: false }
@@ -166,9 +172,9 @@ jobs:
       - name: Build the executable and checksums
         shell: pwsh
         run: ./native/package.ps1
-      - name: Check a signed x64 CLI
+      - name: Check signed x64 CLIs (baseline, minimum and newer)
         shell: pwsh
-        run: pwsh -File tests/ci_signed_cli.ps1 -Architecture x64
+        run: pwsh -NoProfile -File tests/ci_signed_cli.ps1 -Architecture x64 -Version All
       - name: Save files for prerelease publishing
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -195,9 +201,9 @@ jobs:
       - name: Check preview and CLI detection under x64 emulation
         shell: pwsh
         run: tests/ci_windows_arm.ps1 -Executable dist/CodexResetManager-x64.exe -HostArchitecture Arm64
-      - name: Check a signed ARM64 CLI
+      - name: Check signed ARM64 CLIs (baseline, minimum and newer)
         shell: pwsh
-        run: pwsh -File tests/ci_signed_cli.ps1 -Architecture arm64
+        run: pwsh -NoProfile -File tests/ci_signed_cli.ps1 -Architecture arm64 -Version All
 
   # Test executable for windows-arm-com only. It is kept out of the release files.
   com-tests-x64:

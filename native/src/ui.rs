@@ -4,6 +4,7 @@ mod access;
 mod guide;
 #[cfg(test)]
 mod tests;
+mod tray;
 mod watch;
 use crate::{
     common::*,
@@ -17,6 +18,10 @@ use std::{
     cell::RefCell,
     ptr::{null, null_mut},
     sync::Mutex,
+};
+use tray::{
+    CommandFailure, TRAY_CHECK, TRAY_CLEANUP, TRAY_ENABLE, TRAY_PAUSE, send_icon, tray_only,
+    update_tray,
 };
 use windows_sys::Win32::{
     Foundation::*,
@@ -87,7 +92,7 @@ struct View {
     block_notices: std::collections::HashMap<String, Instant>,
     icon: bool,
     msg: &'static str,
-    pause_error: Option<&'static str>,
+    failure: Option<CommandFailure>,
     taskbar: u32,
     scale: i32,
     // Logical height the monitor allows (0 is unknown) and the Details offset.
@@ -198,12 +203,10 @@ impl View {
     fn pause_status(&self) -> &'static str {
         match self.data["enabled"].as_bool() {
             Some(true) => "pauseFailed",
+            Some(false) if self.cleanup_pending() => "PAUSE_PENDING",
             Some(false) => "pausePartial",
             None => "pauseUnknown",
         }
-    }
-    fn pause_completed(&mut self, error: Option<&'static str>) {
-        self.pause_error = error.or_else(|| (self.data["enabled"] != false).then_some("POLICY"));
     }
     fn result_line(&self) -> String {
         let code = val(&self.data, "lastFailureCode");
@@ -231,8 +234,8 @@ impl View {
         }
     }
     fn detail_code(&self) -> Option<&str> {
-        if let Some(code) = self.pause_error {
-            Some(code)
+        if let Some(failure) = self.failure {
+            Some(failure.code)
         } else if self.warning() {
             Some(self.effective())
         } else if !self.elapsed()
@@ -257,8 +260,12 @@ impl View {
             } else {
                 "busy"
             }
-        } else if self.pause_error.is_some() {
-            self.pause_status()
+        } else if let Some(failure) = self.failure {
+            if failure.pausing() {
+                self.pause_status()
+            } else {
+                failure.code
+            }
         } else if self.cleanup_pending() && matches!(self.msg, "" | "ok" | "PAUSE_PENDING") {
             "PAUSE_PENDING"
         } else if !self.msg.is_empty()
@@ -277,6 +284,8 @@ impl View {
                 }
             } else if self.data["recovery"] == true {
                 "recoverReady"
+            } else if self.data["ready"] == true && self.data["repairRunner"] == true {
+                "repairRunnerTitle"
             } else if self.data["ready"] == true {
                 "ok"
             } else {
@@ -314,6 +323,8 @@ impl View {
         }
         let code = self.data["blocked"].as_str()?;
         if old.data["blocked"] == code
+            // A write can become visible only after the command's own reread.
+            || old.failure.is_some_and(|f| f.code == code)
             || crate::guard::transient_sync_error(code)
             || self
                 .block_notices
@@ -361,7 +372,7 @@ impl View {
         if self.starting {
             (self.t("starting"), self.t("startHint").into())
         } else if key == "PAUSE_PENDING" {
-            (self.t("cleanupTitle"), self.t("cleanupHint").into())
+            (self.t("cleanupTitle"), self.cleanup_hint().into())
         } else if key == "pausing" {
             (self.t(key), String::new())
         } else if key == controller::TOO_LATE {
@@ -407,6 +418,15 @@ impl View {
             (self.t("pausedTitle"), self.t("pausedHint").into())
         }
     }
+    fn cleanup_hint(&self) -> &'static str {
+        let code = self
+            .failure
+            .map_or_else(|| val(&self.data, "blocked"), |f| f.code);
+        match code {
+            "MISSING_TASK" | "NOT_INSTALLED" | "TASK_ACTION" => self.t("checkSetup"),
+            _ => self.t("cleanupHint"),
+        }
+    }
     // Setup has no Details area, so an unmapped code is shown as is.
     fn setup_hint(&self) -> &str {
         let key = self.effective();
@@ -420,15 +440,19 @@ impl View {
             })
         } else if matches!(key, "recovered" | "restoredPaused") {
             self.t("recoveredHint")
-        } else if matches!(key, "MISSING_TASK" | "TASK_ACTION") {
+        } else if matches!(key, "MISSING_TASK" | "NOT_INSTALLED") {
+            // Setup is already open. Do not send the user back to setup.
+            self.t("checkTaskFolder")
+        } else if key == "TASK_ACTION" {
             // A different command cannot be repaired from setup.
             key
         } else if self.warning() {
             next_step(self.l, key).unwrap_or(key)
-        } else if self.data["migration"] == true {
+        } else if self.data["migration"] == true || key == "repairRunnerTitle" {
             self.t(match self.data["repair"].as_str() {
                 Some("missing") => "repairMissing",
                 Some("disabled") => "repairDisabled",
+                _ if key == "repairRunnerTitle" => "repairRunner",
                 _ => "keep",
             })
         } else {
@@ -487,6 +511,7 @@ impl View {
                     | controller::TOO_LATE
                     | "off"
                     | "PAUSE_PENDING"
+                    | "repairRunnerTitle"
                     | "setup"
                     | "pending"
                     | "elapsed"
@@ -883,7 +908,8 @@ unsafe fn draw_control(d: &DRAWITEMSTRUCT, s: &View) {
     let previous = SelectObject(dc, bitmap);
     if id == STATUS as u32 {
         let tone = match s.effective() {
-            "ready" | "ok" | "recovered" | "recoverReady" | "restoredPaused" => c.good,
+            "ready" | "ok" | "recovered" | "recoverReady" | "restoredPaused"
+            | "repairRunnerTitle" => c.good,
             _ if s.warning() => c.warn,
             _ => c.sub,
         };
@@ -993,7 +1019,7 @@ unsafe fn draw_control(d: &DRAWITEMSTRUCT, s: &View) {
     DeleteObject(bitmap);
     DeleteDC(dc);
 }
-unsafe fn resize(h: HWND, s: &View) {
+unsafe fn resize(h: HWND, s: &View, fit_details: bool) {
     if IsIconic(h) != 0 {
         return;
     }
@@ -1007,7 +1033,9 @@ unsafe fn resize(h: HWND, s: &View) {
         return;
     }
     let mut y = bounds.top;
-    if let Some(work) = access::work_area(h) {
+    // Make room when opening Details, but preserve deliberate placement
+    // across DPI/monitor changes while the title bar is still reachable.
+    if fit_details && let Some(work) = access::work_area(h) {
         y = y.min(work.bottom - height).max(work.top);
     }
     SetWindowPos(
@@ -1040,7 +1068,7 @@ unsafe fn layout_controls(h: HWND, details_only: bool) {
         v.clamp_scroll();
     });
     let s = view();
-    resize(h, &s);
+    resize(h, &s, details_only);
     let y = if s.setup { 133 } else { 191 };
     let status = GetDlgItem(h, STATUS);
     if details_only {
@@ -1175,22 +1203,9 @@ unsafe fn tray(h: HWND, remove: bool, notice: Option<&str>) -> bool {
     n.uCallbackMessage = ICON;
     n.hIcon = clock_icon(GetDpiForSystem(), true);
     copy_wide(&mut n.szTip, &s.tooltip());
-    if let Some(msg) = notice {
-        n.uFlags |= NIF_INFO;
-        n.dwInfoFlags = NIIF_WARNING | NIIF_NOSOUND;
-        copy_wide(&mut n.szInfoTitle, TITLE);
-        copy_wide(&mut n.szInfo, msg)
-    }
-    let ok = Shell_NotifyIconW(
-        if remove {
-            NIM_DELETE
-        } else if s.icon {
-            NIM_MODIFY
-        } else {
-            NIM_ADD
-        },
-        &n,
-    ) != 0;
+    let ok = send_icon(&mut n, s.icon, remove, notice, |mode, icon| {
+        Shell_NotifyIconW(mode, icon) != 0
+    });
     edit(|v| v.icon = ok && !remove);
     ok
 }
@@ -1210,30 +1225,35 @@ unsafe fn popup(h: HWND, langs: bool) {
             );
         }
     } else {
-        if s.pause_error.is_some() {
-            AppendMenuW(m, MF_GRAYED, 0, wide(s.t(s.pause_status())).as_ptr());
+        if let Some(status) = s.tray_status() {
+            AppendMenuW(m, MF_GRAYED, 0, wide(&status).as_ptr());
             AppendMenuW(m, MF_SEPARATOR, 0, null());
         }
         for (i, t) in [
             (10, s.t("open")),
             (8, s.t("guide")),
-            (if s.cleanup_pending() { 14 } else { 1 }, s.check_label()),
-            // Bind the requested action when the menu opens. A refresh during
-            // TrackPopupMenu must never turn a pause click into an enable.
-            (if s.on() { 12 } else { 13 }, s.primary()),
+            (
+                if s.cleanup_pending() {
+                    TRAY_CLEANUP
+                } else {
+                    TRAY_CHECK
+                },
+                s.check_label(),
+            ),
+            (if s.on() { TRAY_PAUSE } else { TRAY_ENABLE }, s.primary()),
             (11, s.t("exit")),
         ] {
             AppendMenuW(
                 m,
                 if (s.busy && !matches!(i, 8 | 10))
-                    || (matches!(i, 12 | 13) && !s.data["enabled"].is_boolean())
+                    || (matches!(i, TRAY_PAUSE | TRAY_ENABLE) && !s.data["enabled"].is_boolean())
                 {
                     MF_GRAYED
                 } else {
                     MF_STRING
                 },
                 i,
-                wide(t).as_ptr(),
+                wide(&s.tray_label(i, t)).as_ptr(),
             );
         }
     }
@@ -1277,11 +1297,11 @@ unsafe fn refresh_tip(h: HWND) {
         return;
     }
     let s = view();
-    let mut value = wide(s.t(if s.cleanup_pending() {
-        "cleanupHint"
+    let mut value = wide(if s.cleanup_pending() {
+        s.cleanup_hint()
     } else {
-        "checkTip"
-    }));
+        s.t("checkTip")
+    });
     let mut info: TTTOOLINFOW = std::mem::zeroed();
     info.cbSize = size_of_val(&info) as _;
     info.hwnd = h;
@@ -1317,7 +1337,7 @@ unsafe fn worker(h: HWND, op: &'static str) {
     watch::invalidate();
     edit(|v| {
         v.busy = true;
-        v.pause_error = None;
+        v.failure = None;
         v.progress = matches!(op, "check" | "enable").then(Instant::now);
         v.starting = op == "enable";
         v.stage = if matches!(op, "pause" | "finishPause") {
@@ -1402,42 +1422,24 @@ unsafe fn apply_update(h: HWND) {
         return;
     }
     if s.data != d {
-        edit(|v| {
-            if v.data["enabled"].is_boolean()
-                && d["enabled"].is_boolean()
-                && (v.data["enabled"] != d["enabled"]
-                    || v.data["pausePending"] != d["pausePending"])
-            {
-                v.pause_error = None;
-            }
-            v.data = d;
-            v.msg = ""
-        });
+        edit(|v| v.observe(d));
         let new = view();
-        if s.cleanup_pending() != new.cleanup_pending() {
+        if s.cleanup_pending() != new.cleanup_pending()
+            || (new.cleanup_pending() && s.cleanup_hint() != new.cleanup_hint())
+        {
             refresh_tip(h);
         }
-        let notice = if IsWindowVisible(h) == 0 || IsIconic(h) != 0 {
-            new.notice(&s)
-        } else {
-            None
-        };
-        if tray(h, false, notice.map(|code| new.t(code)))
-            && let Some(code) = notice
-            && new.data["blocked"] == code
-        {
-            edit(|v| {
-                v.block_notices.insert(code.into(), Instant::now());
-            });
-        }
+        let notice = if tray_only(h) { new.notice(&s) } else { None };
+        update_tray(h, notice.map(|code| new.t(code)), notice);
         layout(h)
     }
     cutoff_timer(h);
 }
 unsafe fn show(h: HWND) {
     ShowWindow(h, SW_RESTORE);
-    SetForegroundWindow(h);
     layout(h);
+    access::ensure_reachable(h);
+    SetForegroundWindow(h);
     refresh();
 }
 unsafe fn link(h: HWND, path: &str) {
@@ -1503,7 +1505,7 @@ unsafe fn slide_tick(h: HWND) {
     let current = slide.position(s.target(), ms);
     if current != slide.current {
         edit(|v| v.slide = Some(Slide { current, ..slide }));
-        resize(h, &view());
+        resize(h, &view(), true);
         // Flush only the newly exposed client region before the next DWM frame.
         RedrawWindow(
             h,
@@ -1602,9 +1604,11 @@ unsafe fn action(h: HWND, i: usize) {
             }
         }
         10 => show(h),
-        12 if !s.setup && s.on() => worker(h, "pause"),
-        13 if !s.setup && s.data["enabled"] == false => worker(h, "enable"),
-        14 if !s.setup && s.cleanup_pending() => worker(h, "finishPause"),
+        TRAY_PAUSE | TRAY_ENABLE | TRAY_CLEANUP | TRAY_CHECK => {
+            if let Some(op) = s.tray_command(i) {
+                worker(h, op)
+            }
+        }
         11 => {
             if !s.busy {
                 DestroyWindow(h);
@@ -1695,7 +1699,10 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
             edit(|v| v.l = language(v.pref));
             frame(h);
             refresh_tip(h);
-            layout(h)
+            layout(h);
+            if msg == WM_SETTINGCHANGE && w == SPI_SETWORKAREA as usize {
+                access::ensure_reachable(h);
+            }
         }
         WM_DPICHANGED if l != 0 => {
             stop_slide(h);
@@ -1708,11 +1715,12 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
                 r.top,
                 0,
                 0,
-                SWP_NOSIZE | SWP_NOZORDER,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
             );
             frame(h);
             refresh_tip(h);
             layout(h);
+            access::ensure_reachable(h);
             access::reveal(h)
         }
         WM_SYSCOMMAND if w & 0xfff0 == SC_MINIMIZE as usize => {
@@ -1722,6 +1730,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
         WM_SYSCOMMAND if w & 0xfff0 == SC_RESTORE as usize => {
             let result = DefWindowProcW(h, msg, w, l);
             layout(h);
+            access::ensure_reachable(h);
             return result;
         }
         WM_COMMAND => action(h, w & 65535),
@@ -1770,13 +1779,9 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
                     v.busy = false;
                     v.progress = None;
                     v.starting = false;
-                    v.msg = r.as_ref().err().copied().unwrap_or(
-                        if op == "doctor" || (op == "check" && !v.on()) {
-                            "ok"
-                        } else {
-                            ""
-                        },
-                    );
+                    if v.setup {
+                        v.msg = r.as_ref().err().copied().unwrap_or("");
+                    }
                 });
                 if op == "uninstall" && r.is_ok() {
                     DestroyWindow(h);
@@ -1804,19 +1809,16 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
                             Err(_) => Value::Null,
                         };
                     });
-                } else if !view().setup {
+                } else {
                     let was_pending = view().cleanup_pending();
-                    edit(|v| {
-                        v.data = data;
-                        if matches!(op, "pause" | "finishPause") {
-                            v.pause_completed(r.err());
-                        }
-                    });
-                    if was_pending != view().cleanup_pending() {
+                    let error = r.err();
+                    edit(|v| v.complete_command(op, error, data));
+                    if was_pending || view().cleanup_pending() {
                         refresh_tip(h);
                     }
                     cutoff_timer(h);
-                    tray(h, false, None);
+                    let notice = view().command_notice(tray_only(h));
+                    update_tray(h, notice.as_deref(), error);
                     // Catch external changes that overlapped the command.
                     refresh();
                 }
@@ -1824,9 +1826,17 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
             }
         }
         _ if msg >= 0xc000 && msg == view().taskbar => {
+            if UI.with_borrow(|v| v.preview || v.setup) {
+                return 0;
+            }
             edit(|v| v.icon = false);
-            if !tray(h, false, None) {
-                show(h)
+            if !tray(h, false, None) && IsWindowVisible(h) == 0 {
+                // Neither add nor modify worked. Leave a way back without
+                // taking focus from the app the user is working in.
+                ShowWindow(h, SW_SHOWNOACTIVATE);
+                layout(h);
+                access::ensure_reachable(h);
+                refresh();
             }
         }
         _ => return DefWindowProcW(h, msg, w, l),

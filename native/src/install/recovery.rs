@@ -172,12 +172,30 @@ impl Plan {
 
     fn validate(&self, tasks: &impl Scheduler) -> R<()> {
         not_enrolling()?;
-        let list = tasks.list()?;
+        let list = checked_list(tasks, self.job.as_ref())?;
         check(!list.iter().any(|t| t.running), "BUSY")?;
         inventory_of(&list, self.job.as_ref())?;
         self.live_sync(&list)?;
         self.same_policy(&previous()?)?;
-        self.job.as_ref().map_or(Ok(()), |job| self.same_job(job))
+        if let Some(job) = &self.job {
+            self.same_job(job)?;
+            // An interrupted switch can leave either version of this task
+            // disabled. Never overwrite another command under the same name.
+            if let Some(task) = find(&list, &job.name) {
+                self.live_job(job, task).map_err(|_| "RECOVERY_CHANGED")?;
+            }
+        }
+        Ok(())
+    }
+
+    fn live_job(&self, job: &Job, task: &Task) -> R<()> {
+        let task = task.switched_on()?;
+        let args = Some((job.path.as_path(), job.t));
+        if self.policy["schemaVersion"] == 1 && task.script().is_ok() {
+            task.verify(&exe()?, args, Some(text(&self.policy, "runtimeGuard")?))
+        } else {
+            verify_runner(&task, args)
+        }
     }
 
     /// Restoring replaces or deletes the live sync task. It must be the one in
@@ -187,7 +205,7 @@ impl Plan {
             return Ok(());
         };
         if self.policy["schemaVersion"] == 1 && sync.xml == self.snapshot["tasks"][0]["xml"] {
-            verify_sync(&self.policy, sync).map(|_| ())
+            verify_sync(sync, None).map(|_| ())
         } else {
             verify_runner(sync, None).map_err(|_| "RECOVERY_CHANGED")
         }

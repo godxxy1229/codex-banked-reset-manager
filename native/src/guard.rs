@@ -86,6 +86,7 @@ trait Io {
     fn current(&mut self) -> R<i64>;
     fn wait(&mut self, until: i64, cancel: &dyn Fn() -> bool) -> R<()>;
     fn open(&mut self, pin: &Value) -> R<Self::Session>;
+    fn refresh_cli(&mut self, j: &mut Job, p: &Value) -> R<()>;
     fn list(&mut self, s: &mut Self::Session, account: &str) -> R<Vec<Credit>>;
     /// Ends the session, whatever the response was.
     fn consume(&mut self, s: Self::Session, c: &Credit, target: &Value, key: Uuid) -> R<Outcome>;
@@ -127,6 +128,9 @@ impl Io for Live<'_> {
     }
     fn open(&mut self, pin: &Value) -> R<Server> {
         server::open(pin)
+    }
+    fn refresh_cli(&mut self, j: &mut Job, p: &Value) -> R<()> {
+        crate::controller::refresh_live(j, self.tasks, p)
     }
     fn list(&mut self, s: &mut Server, account: &str) -> R<Vec<Credit>> {
         Ok(s.list(Some(account))?.1)
@@ -190,6 +194,7 @@ struct Progress {
     selected: Option<Credit>,
     sent: Sent,
     sends: u32,
+    refreshed: bool,
     retries: i64,
     due: Due,
 }
@@ -200,6 +205,7 @@ impl Progress {
             selected: None,
             sent: Sent::No,
             sends: 0,
+            refreshed: false,
             retries: 0,
             due: Due::Now,
         }
@@ -247,7 +253,18 @@ fn attempt(io: &mut impl Io, j: &mut Job, live: bool, run: &mut Progress) -> Res
                 continue;
             }
         }
-        let mut client = brief(io.open(pin), CONNECT)?;
+        let mut client = match io.open(pin) {
+            // An npm update can replace the file after the last sync.
+            // One fully verified handover is allowed before the first send.
+            Err("CLI_CHANGED") if live && run.sent == Sent::No && !run.refreshed => {
+                // A controller holding its lock while checking dispatch.lock
+                // has not changed approval. Retry only before committing.
+                brief(io.refresh_cli(j, &p), &["BUSY"])?;
+                run.refreshed = true;
+                return attempt(io, j, live, run);
+            }
+            other => brief(other, CONNECT)?,
+        };
         brief(io.sample(), CLOCK)?;
         let final_rows = brief(io.list(&mut client, account), LIST)?;
         let policy = io.allowed(j, live)?;

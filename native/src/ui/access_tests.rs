@@ -20,6 +20,51 @@ fn free(height: i32, scale: i32) -> i32 {
 }
 
 #[test]
+fn only_an_unreachable_caption_moves_to_the_nearest_work_area() {
+    let area = |left, top, right, bottom| RECT {
+        left,
+        top,
+        right,
+        bottom,
+    };
+    let main = area(0, 40, 1920, 1080);
+    let left = area(-1280, -300, 0, 680);
+    for scale in SCALES {
+        let s = open(scale, 0);
+        let w = s.px(468);
+        let h = s.px(293);
+        let recover = |x, y, areas: &[RECT], nearest| {
+            recovery_position(
+                area(x, y, x + w, y + h),
+                area(x + s.px(32), y + s.px(8), x + w - s.px(144), y + s.px(31)),
+                areas,
+                nearest,
+            )
+        };
+        // Outside to the right, above the taskbar, below both displays.
+        assert_eq!(recover(2420, 80, &[main], main), Some((1920 - w, 80)));
+        assert_eq!(recover(100, 40 - s.px(31), &[main], main), Some((100, 40)));
+        assert_eq!(
+            recover(-3000, 1500, &[left, main], left),
+            Some((-1280, 680 - h))
+        );
+        // The body overlaps the main display, but the caption is in a gap.
+        assert_eq!(recover(200, -120, &[main, left], main), Some((200, 40)));
+        // The caption is reachable only on the second display.
+        assert_eq!(recover(-w / 2, -120, &[main, left], main), None);
+        assert_eq!(recover(-w / 2, -120, &[main], main), Some((0, 40)));
+        // Preserve intentional partial placement, even at the screen edge.
+        assert_eq!(
+            recover(1920 - s.px(64), 1060 - s.px(8), &[main], main),
+            None
+        );
+        assert_eq!(recover(2420, 80, &[], main), None);
+        let tiny = area(80, 50, 320, 210);
+        assert_eq!(recover(2420, 80, &[tiny], tiny), Some((80, 50)));
+    }
+}
+
+#[test]
 fn room_is_the_largest_height_that_fits() {
     for scale in SCALES {
         let s = open(scale, 0);

@@ -44,6 +44,7 @@ impl Fake {
 }
 impl Scheduler for &Fake {
     fn list(&self) -> R<Vec<Task>> {
+        check(self.broken.get() != "list", "SCHEDULER")?;
         let tasks = self.tasks.borrow();
         Ok(tasks
             .iter()
@@ -54,6 +55,13 @@ impl Scheduler for &Fake {
                 running: t.running,
             })
             .collect())
+    }
+    fn get(&self, name: &str) -> R<Task> {
+        check(self.broken.get() != "get", "TASK")?;
+        self.list()?
+            .into_iter()
+            .find(|t| t.name == name)
+            .ok_or("MISSING_TASK")
     }
     fn register(&self, name: &str, xml: &str) -> R<()> {
         let enabled = Task::stored(name, xml).enabled;
@@ -132,42 +140,60 @@ impl Host {
     fn pause(&self) {
         let mut p = previous().unwrap();
         let mut job = Job::from(&p).unwrap().unwrap();
+        job.cancel().unwrap();
         job.finish("DISARMED", "PAUSED", false).unwrap();
         p["enabled"] = json!(false);
         p["currentJob"] = Value::Null;
         p["jobBinding"] = Value::Null;
         save(&policy().unwrap(), &p).unwrap();
-        (&self.fake).disable(&job.name).unwrap();
+        if find(&self.fake.tasks.borrow(), &job.name).is_some() {
+            (&self.fake).disable(&job.name).unwrap();
+        }
         self.fake.calls.borrow_mut().clear();
+    }
+    fn missing_runner(&self) -> PathBuf {
+        let src = root().unwrap().join("download.exe");
+        fs::rename(&self.old, &src).unwrap();
+        src
     }
     /// check_install after its account, CLI and clock checks have passed.
     fn update(&self) -> R<SyncTask> {
         self.update_in_time(true)
     }
     fn update_in_time(&self, in_time: bool) -> R<SyncTask> {
+        self.install_from(&self.next, in_time, true)
+    }
+    fn install_from(&self, src: &Path, in_time: bool, apply: bool) -> R<SyncTask> {
         let tasks = &self.fake;
         let mut p = previous()?;
         let job = Job::from(&p)?;
-        let list = tasks.list()?;
-        let sync = admit(&list, &mut p, job.as_ref(), in_time)?;
+        let repair = Repair::check_source(&p, src)?;
+        let (_, list) = setup_tasks(Ok(tasks), job.as_ref())?;
+        let sync = admit(&list, &mut p, job.as_ref(), in_time, repair.as_ref())?;
+        if !apply {
+            return Ok(sync);
+        }
         let found = Found {
             pin: p["approvedCli"].clone(),
             account: text(&p, "accountEmailSha256")?.into(),
             time: "synchronized",
             at: &|| Ok(now()),
         };
-        switch(&tasks, &list, p, job, &self.next, found)?;
+        let bin = runner::install(src, repair.as_ref())?;
+        switch(&tasks, &list, p, job, &bin, found)?;
         Ok(sync)
     }
     fn world(&self) -> World {
         let files = [policy(), shortcut(), Ok(self.job.path.clone())]
             .map(|p| fs::read(p.unwrap()).ok())
             .into();
-        let mut tasks: Vec<_> = (&self.fake)
-            .list()
-            .unwrap()
-            .into_iter()
-            .map(|t| (t.name, t.xml, t.enabled))
+        // Inspect the fake directly even when list() is the injected failure.
+        let mut tasks: Vec<_> = self
+            .fake
+            .tasks
+            .borrow()
+            .iter()
+            .map(|t| (t.name.clone(), t.xml.clone(), t.enabled))
             .collect();
         tasks.sort();
         (files, tasks)
@@ -222,6 +248,235 @@ fn setup_repairs_only_a_missing_or_disabled_sync_task() {
             });
         }
     }
+}
+
+#[test]
+fn missing_sync_and_consume_require_a_completed_pause() {
+    for code in ["MISSING_TASK", "NOT_INSTALLED"] {
+        isolated(|| {
+            let host = Host::new(Missing);
+            host.fake.tasks.borrow_mut().clear();
+            host.edit("blocked", blocked(code));
+            host.assert_refused("PAUSE_FIRST");
+            // A cancellation request alone is not a completed pause.
+            host.edit("enabled", json!(false));
+            host.job.cancel().unwrap();
+            host.assert_refused("PAUSE_FIRST");
+            // Simulate the controller's explicit, verified pre-dispatch cleanup.
+            host.pause();
+            let retired = read(&host.job.path).unwrap();
+            assert_eq!(retired["execution"]["phase"], "preDispatch");
+            let (folder, list) = setup_tasks::<&Fake>(Err("NOT_INSTALLED"), None).unwrap();
+            assert!(folder.is_none() && list.is_empty());
+            assert_eq!(
+                admit(&list, &mut previous().unwrap(), None, true, None),
+                Ok(Missing)
+            );
+            assert_eq!(host.update(), Ok(Missing));
+            host.assert_updated(false);
+            let p = previous().unwrap();
+            assert!(p["jobBinding"].is_null() && p["blocked"].is_null());
+            assert_eq!(read(&host.job.path).unwrap(), retired);
+            assert!(host.job.cancel_matches());
+            assert!(
+                host.fake
+                    .calls
+                    .borrow()
+                    .iter()
+                    .all(|op| !op.contains("Consume-"))
+            );
+        });
+    }
+}
+
+#[test]
+fn unconfirmed_absence_never_authorizes_setup() {
+    isolated(|| {
+        let host = Host::new(Missing);
+        assert_eq!(
+            setup_tasks::<&Fake>(Err("SCHEDULER"), Some(&host.job)).err(),
+            Some("SCHEDULER")
+        );
+        for (op, code) in [("list", "SCHEDULER"), ("get", "TASK")] {
+            host.fake.broken.set(op);
+            host.assert_refused(code);
+        }
+        host.fake.tasks.borrow_mut().clear();
+        host.assert_refused("TASK");
+        host.pause();
+        host.assert_refused("TASK");
+    });
+}
+
+#[test]
+fn only_matching_explicit_setup_restores_an_absent_runner() {
+    for state in [Ready, Disabled, Missing] {
+        for paused in [false, true] {
+            isolated(|| {
+                let host = Host::new(state);
+                if paused {
+                    host.pause();
+                }
+                let src = host.missing_runner();
+                let before = host.world();
+                host.assert_refused("RUNNER_MISMATCH");
+                assert_eq!(host.install_from(&src, true, false), Ok(state));
+                assert_eq!(host.world(), before);
+                assert!(!host.old.exists() && !marker().unwrap().exists());
+                assert!(host.fake.calls.borrow().is_empty());
+                assert_eq!(host.install_from(&src, true, true), Ok(state));
+                let p = previous().unwrap();
+                assert_eq!(binding(&p).unwrap(), host.old);
+                assert_eq!(fs::read(&host.old).unwrap(), fs::read(&src).unwrap());
+                assert_eq!(p["enabled"], !paused);
+                let job = Job::from(&p).unwrap();
+                assert_eq!(job.is_some(), !paused);
+                if let Some(job) = &job {
+                    assert_eq!(job.data, host.job.data);
+                    assert!(job.armed());
+                }
+                let tasks = &host.fake.tasks.borrow();
+                assert_eq!(verify_existing(tasks, &p, job.as_ref()), Ok(Ready));
+                assert_eq!(
+                    tasks.iter().filter(|t| t.enabled && t.name != SYNC).count(),
+                    usize::from(!paused)
+                );
+            });
+        }
+    }
+}
+
+#[test]
+fn matching_bytes_do_not_excuse_an_unreadable_or_changed_runner() {
+    use std::os::windows::fs::OpenOptionsExt;
+    isolated(|| {
+        let host = Host::new(Ready);
+        let src = root().unwrap().join("download.exe");
+        fs::copy(&host.old, &src).unwrap();
+        let before = host.world();
+        let deny = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&host.old)
+            .unwrap();
+        assert_eq!(host.install_from(&src, true, true), Err("BINARY"));
+        drop(deny);
+        fs::write(&host.old, b"tampered").unwrap();
+        assert_eq!(host.install_from(&src, true, true), Err("POLICY"));
+        assert_eq!(fs::read(&host.old).unwrap(), b"tampered");
+        fs::remove_file(&host.old).unwrap();
+        let repair = Repair::check_source(&previous().unwrap(), &src)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            runner::install(&host.next, Some(&repair)),
+            Err("RUNNER_MISMATCH")
+        );
+        assert!(!host.old.exists());
+        fs::write(&host.old, b"racing writer").unwrap();
+        assert_eq!(runner::install(&src, Some(&repair)), Err("BINARY"));
+        assert_eq!(fs::read(&host.old).unwrap(), b"racing writer");
+        fs::remove_file(&host.old).unwrap();
+        fs::create_dir(&host.old).unwrap();
+        assert_eq!(host.install_from(&src, true, true), Err("BINARY"));
+        assert_eq!(host.world(), before);
+        assert!(host.fake.calls.borrow().is_empty());
+    });
+}
+
+#[test]
+fn a_rejected_reservation_does_not_publish_the_runner() {
+    isolated(|| {
+        let host = Host::new(Ready);
+        let src = host.missing_runner();
+        let before = host.world();
+        assert_eq!(host.install_from(&src, false, true), Err("NOT_MIGRATABLE"));
+        assert_eq!(host.world(), before);
+        let wrong = xml(&host.next, None).unwrap();
+        host.fake.set(SYNC, &wrong, true, false);
+        assert_eq!(host.install_from(&src, true, true), Err("TASK_COMMAND"));
+        host.fake.set(SYNC, &host.sync(), true, false);
+        let wrong = xml(&host.next, Some((&host.job.path, host.job.t))).unwrap();
+        host.fake.set(&host.job.name, &wrong, true, false);
+        assert_eq!(host.install_from(&src, true, true), Err("TASK_COMMAND"));
+        assert!(!host.old.exists() && !marker().unwrap().exists());
+        assert!(host.fake.calls.borrow().is_empty());
+    });
+}
+
+#[test]
+fn interrupted_repair_keeps_the_snapshot_bound_and_paused() {
+    isolated(|| {
+        let host = Host::new(Missing);
+        host.fake.tasks.borrow_mut().clear();
+        host.pause();
+        let src = host.missing_runner();
+        let before = host.world();
+        host.fake.ends.set(Some((1, true)));
+        assert!(catch_unwind(AssertUnwindSafe(|| host.install_from(&src, true, true))).is_err());
+        host.fake.ends.set(None);
+        assert_eq!(load(), Err("MIGRATION"));
+        let plan = Plan::read().unwrap();
+        assert!(plan.job.is_none());
+        assert_eq!(plan.sync, Missing);
+        assert_eq!(binding(&plan.policy).unwrap(), host.old);
+        plan.apply(&&host.fake, Plan::verify_target).unwrap();
+        assert_eq!(host.world(), before);
+        assert_eq!(previous().unwrap()["enabled"], false);
+        assert!(!marker().unwrap().exists());
+        host.update().unwrap();
+        host.assert_updated(false);
+    });
+}
+
+#[test]
+fn recovery_will_not_overwrite_an_unverified_live_task() {
+    isolated(|| {
+        let host = Host::new(Ready);
+        let tasks = &host.fake;
+        backup(&tasks.list().unwrap(), Some(&host.job)).unwrap();
+        let plan = Plan::read().unwrap();
+        let original = xml(&host.old, Some((&host.job.path, host.job.t))).unwrap();
+        let altered = original.replace("--live", "--other");
+        for enabled in [true, false] {
+            let action = if enabled {
+                altered.clone()
+            } else {
+                switched_off(&altered)
+            };
+            tasks.set(&host.job.name, &action, enabled, false);
+            let before = host.world();
+            assert_eq!(plan.apply(&tasks, |_| Ok(now())), Err("RECOVERY_CHANGED"));
+            assert_eq!(host.world(), before);
+        }
+        tasks.tasks.borrow_mut().retain(|t| t.name == SYNC);
+        tasks.broken.set("get");
+        assert_eq!(plan.apply(&tasks, |_| Ok(now())), Err("TASK"));
+        assert!(tasks.calls.borrow().is_empty() && marker().unwrap().exists());
+        tasks.broken.set("");
+        tasks.set(&host.job.name, &switched_off(&original), false, false);
+        plan.apply(&tasks, |_| Ok(now())).unwrap();
+        assert!(!marker().unwrap().exists());
+    });
+}
+
+#[test]
+fn interrupted_cli_change_blocks_preview_and_install_before_inspection() {
+    isolated(|| {
+        let host = Host::new(Ready);
+        // A second local check prevents any real inspection even on regression.
+        save(&state("enrollment.json").unwrap(), &json!({})).unwrap();
+        for next in [json!({"codexVersion":"mock"}), Value::Null] {
+            host.edit("blocked", json!({"code":"CLI_CHANGED","nextCli":next}));
+            let before = host.world();
+            assert_eq!(check_install(false), Err("CLI_CHANGED"));
+            assert_eq!(check_install(true), Err("CLI_CHANGED"));
+            assert_eq!(host.world(), before);
+            assert!(!marker().unwrap().exists());
+        }
+        host.edit("blocked", blocked("CLI_CHANGED"));
+        assert_eq!(check_install(false), Err("POLICY"));
+    });
 }
 
 #[test]
@@ -280,7 +535,11 @@ fn a_changed_task_or_runner_is_never_replaced() {
             host.fake.set("Consume-Other", "", true, false);
             host.assert_refused("EXTRA_TASK");
             host.fake.tasks.borrow_mut().retain(|t| t.name == SYNC);
-            host.assert_refused("MISSING_TASK");
+            host.assert_refused(if state == Missing {
+                "PAUSE_FIRST"
+            } else {
+                "MISSING_TASK"
+            });
             let other = xml(&host.old, Some((&host.job.path, host.job.t + 60))).unwrap();
             host.fake.set(&host.job.name, &other, true, false);
             host.assert_refused("TASK_TIME");
@@ -302,6 +561,7 @@ fn only_errors_that_setup_has_resolved_are_cleared() {
         ("LOST", &[Ready, Disabled, Missing]),
         ("COMMAND", &[Ready, Disabled, Missing]),
         ("MISSING_TASK", &[Missing]),
+        ("NOT_INSTALLED", &[Missing]),
         ("TASK_ACTION", &[Disabled]),
         ("ACCOUNT", &[]),
         ("NO_CLI", &[]),
@@ -528,7 +788,7 @@ pub(super) fn windows_repair(tasks: &Tasks, state: SyncTask) {
     let mut p = previous().unwrap();
     let job = Job::from(&p).unwrap();
     let list = tasks.list().unwrap();
-    assert_eq!(admit(&list, &mut p, job.as_ref(), true), Ok(state));
+    assert_eq!(admit(&list, &mut p, job.as_ref(), true, None), Ok(state));
     let checked = found(&p);
     switch(tasks, &list, p, job, &host.next, checked).unwrap();
     assert_eq!(current(), Ok(Ready));

@@ -13,7 +13,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+import codex_reset_guard as guard_module
 import codex_reset_manager as manager
+from tests.test_manager import NOW, FakeServices, credit, set_terminal, write_manifest
 
 
 class FakeGuard:
@@ -428,8 +430,9 @@ class LinuxSystemdServicesTests(unittest.TestCase):
                     for name in reversed(requested)
                 )
             else:
-                body = "\n".join(names)
-            return SimpleNamespace(returncode=0, stdout=body)
+                columns = "disabled enabled" if "list-unit-files" in args else "loaded inactive dead"
+                body = "\n".join(f"{name} {columns}" for name in names)
+            return subprocess.CompletedProcess(args, 0, body, "")
 
         for count, calls in [(0, 2), (1, 3), (10, 3), (64, 3), (65, 4), (100, 4)]:
             names = [f"codex-reset-consume-{n:012x}-89abcdef.timer" for n in range(count)]
@@ -445,7 +448,8 @@ class LinuxSystemdServicesTests(unittest.TestCase):
         for body in ("", good + "\n\n" + good, good + "\nId=other", good + "\nunknown",
                      good.replace(self.TASK, "other.timer"), good + "\nExtra=value",
                      good.replace("inactive", "unknown"), good.replace("disabled", "masked")):
-            replies = [SimpleNamespace(returncode=0, stdout=s) for s in (self.TASK, "", body)]
+            replies = [subprocess.CompletedProcess([], 0, s, "")
+                       for s in (f"{self.TASK} disabled enabled", "", body)]
             with (self.subTest(body=body),
                   mock.patch.object(manager.shutil, "which", return_value="systemctl"),
                   mock.patch.object(manager.subprocess, "run", side_effect=replies),
@@ -513,7 +517,7 @@ class LinuxSystemdServicesTests(unittest.TestCase):
         guard._systemd_unit_names.return_value = self.TASK, service
         guard._systemd_show.side_effect = [timer, stopped, timer, dict(stopped, MainPID="42")]
         self.services._guard = guard
-        job = SimpleNamespace(task_name=self.TASK)
+        job = SimpleNamespace(task_name=self.TASK, failed_before_dispatch=False)
         self.services.verify_retired(job)
         with self.assertRaisesRegex(manager.ManagerError, "DISARM_FAILED"):
             self.services.verify_retired(job)
@@ -556,20 +560,106 @@ class LinuxSystemdServicesTests(unittest.TestCase):
             self.assertEqual(raised.exception.code, code)
 
     def test_only_an_unanswered_inventory_query_is_a_timeout(self) -> None:
-        listed = SimpleNamespace(returncode=0, stdout=f"{self.TASK} enabled enabled\n")
+        listed = subprocess.CompletedProcess([], 0, f"{self.TASK} enabled enabled\n", "")
+        loaded = subprocess.CompletedProcess([], 0, f"{self.TASK} loaded active waiting\n", "")
         for failure, code in ((subprocess.TimeoutExpired("systemctl", 20), "TASK_QUERY_TIMEOUT"),
                               (PermissionError("denied"), "TASK_ENUMERATION_FAILED")):
             for answered in range(3):
                 with (self.subTest(code=code, answered=answered),
                       mock.patch.object(manager.shutil, "which", return_value="systemctl"),
                       mock.patch.object(manager.subprocess, "run",
-                                        side_effect=[listed] * answered + [failure]) as run,
+                                        side_effect=[listed, loaded][:answered] + [failure]) as run,
                       self.assertRaises(manager.ManagerError) as raised):
                     self.services.consume_tasks()
                 self.assertEqual(raised.exception.code, code)
                 self.assertEqual(run.call_count, answered + 1)
                 # systemctl reports its own D-Bus timeout as an error after 25 seconds.
                 self.assertTrue(all(call.kwargs["timeout"] < 25 for call in run.call_args_list))
+
+    def test_mixed_install_reads_inventory_without_a_new_guard_api(self) -> None:
+        old = self.root / "old_guard.py"
+        old.write_text('APP_VERSION = "3.0.0-beta.9"\n', encoding="utf-8")
+        controller = manager.Controller(self.root, services=self.services)
+        controller._save_policy(dict(manager._default_policy(NOW), runtimeGuard=str(old)))
+        with mock.patch.dict(os.environ, {"CODEX_RESET_MANAGER_RUNTIME_GUARD": ""}):
+            self.assertEqual(self.services._guard_module().APP_VERSION, "3.0.0-beta.9")
+        replies = self.inventory_replies()
+        with (mock.patch.object(manager.shutil, "which", return_value="systemctl"),
+              mock.patch.object(manager.subprocess, "run", side_effect=replies)):
+            self.assertEqual(self.services.consume_tasks(), [manager.ScheduledTask(self.TASK, True)])
+        with self.assertRaisesRegex(manager.ManagerError, "GUARD_RUNTIME_OUTDATED"):
+            self.services.verify_retired(SimpleNamespace(failed_before_dispatch=True))
+
+    def inventory_replies(self) -> list:
+        return [subprocess.CompletedProcess([], 0, text, "") for text in (
+            f"{self.TASK} enabled enabled\n",
+            f"{self.TASK} loaded active waiting test\n",
+            f"Id={self.TASK}\nUnitFileState=enabled\nActiveState=active\n",
+        )]
+
+    def test_bus_retry_restarts_both_lists_and_all_batches(self) -> None:
+        replies = self.inventory_replies()
+        for index, message in enumerate((
+            "Failed to connect to bus: Connection refused",
+            "Failed to connect to user scope bus via local transport: Connection reset by peer\n",
+            "Failed to connect to bus: Connection timed out\n",
+        )):
+            failed = subprocess.CompletedProcess([], 1, "", message)
+            with (self.subTest(index=index),
+                  mock.patch.object(manager.shutil, "which", return_value="systemctl"),
+                  mock.patch.object(manager.time, "sleep") as sleep,
+                  mock.patch.object(manager.subprocess, "run",
+                                    side_effect=replies[:index] + [failed] + replies) as run):
+                self.assertEqual(self.services.consume_tasks(), [manager.ScheduledTask(self.TASK, True)])
+                self.assertEqual(run.call_count, index + 4)
+                self.assertEqual(run.call_args_list[index + 1].args[0][2], "list-unit-files")
+                sleep.assert_called_once_with(0.25)
+
+    def test_persistent_bus_failure_is_bounded_for_inventory_and_contract(self) -> None:
+        failed = subprocess.CompletedProcess([], 1, "", "Failed to connect to bus: Connection refused")
+        with (mock.patch.object(manager.shutil, "which", return_value="systemctl"),
+              mock.patch.object(manager.time, "sleep") as sleep,
+              mock.patch.object(manager.subprocess, "run", return_value=failed) as run,
+              self.assertRaisesRegex(manager.ManagerError, "TASK_QUERY_BUS_UNAVAILABLE")):
+            self.services.consume_tasks()
+        self.assertEqual(run.call_count, 3)
+        self.assertEqual(sleep.call_args_list, [mock.call(0.25), mock.call(0.5)])
+        guard = FakeGuard()
+        guard.SystemdBusUnavailableError = guard_module.SystemdBusUnavailableError
+        guard.task_error = guard.SystemdBusUnavailableError()
+        self.services._guard = guard
+        path = self.root / "manifest.json"
+        path.write_text("{}", encoding="utf-8")
+        with (mock.patch.object(manager.time, "sleep") as sleep,
+              self.assertRaisesRegex(manager.ManagerError, "TASK_QUERY_BUS_UNAVAILABLE")):
+            self.services.validate_task(SimpleNamespace(task_name=self.TASK, path=path))
+        self.assertEqual(sleep.call_count, 2)
+
+    def test_ambiguous_command_permission_and_partial_responses_never_retry(self) -> None:
+        bus = "Failed to connect to bus: Connection refused"
+        for failed in (
+            subprocess.CompletedProcess([], 1, "", "Failed to connect to bus: Permission denied"),
+            subprocess.CompletedProcess([], 1, "", "Failed to connect to bus: No medium found"),
+            subprocess.CompletedProcess([], 1, "", "Failed to connect to bus: No such file or directory"),
+            subprocess.CompletedProcess([], 1, "", "Failed to list units: Connection refused"),
+            subprocess.CompletedProcess([], 1, "", bus + "\nAccess denied"),
+            subprocess.CompletedProcess([], 1, "partial", bus),
+            subprocess.CompletedProcess([], 2, "", bus),
+            subprocess.CompletedProcess([], 0, "", bus),
+            subprocess.CompletedProcess([], 0, self.TASK, ""),
+            subprocess.CompletedProcess([], 0, "codex-reset-consume-0123456789", ""),
+            subprocess.TimeoutExpired("systemctl", 20, output=b"partial"),
+            subprocess.TimeoutExpired("systemctl", 20, stderr=b"Permission denied"),
+            FileNotFoundError("systemctl"),
+        ):
+            with (self.subTest(failed=failed),
+                  mock.patch.object(manager.shutil, "which", return_value="systemctl"),
+                  mock.patch.object(manager.subprocess, "run", side_effect=[failed]) as run,
+                  mock.patch.object(manager.time, "sleep") as sleep,
+                  self.assertRaisesRegex(manager.ManagerError, "TASK_ENUMERATION_FAILED")):
+                self.services.consume_tasks()
+            self.assertEqual(run.call_count, 1)
+            sleep.assert_not_called()
 
     def test_child_installer_receives_exact_linux_runtime_paths(self) -> None:
         python = self.root / "python3.13"
@@ -849,6 +939,167 @@ class LinuxChildCleanupTests(unittest.TestCase):
         self.assertEqual(services.disarmed, [])
 
 
+class FailedJobServices(FakeServices, manager.LinuxServices):
+    supports_approved_cli_cache = False
+
+    def maintain_logs(self, *_args: object) -> bool:
+        return True
+
+
+class LinuxFailedJobTests(unittest.TestCase):
+    def setUp(self) -> None:
+        platform = mock.patch.object(manager.sys, "platform", "linux")
+        platform.start()
+        self.addCleanup(platform.stop)
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        (self.root / "installers").mkdir()
+        (self.root / "installers" / "install_linux-test.py").write_text("# fake", encoding="utf-8")
+        self.now = NOW
+        self.first = credit("old", NOW + 5_000)
+        self.next = credit("new", NOW + 15_000)
+        self.services = FailedJobServices(self.root, [self.first, self.next])
+        self.services.verify_retired = mock.Mock()
+        self.controller = manager.Controller(self.root, services=self.services, now=lambda: self.now)
+        self.assertEqual(self.controller.enable()["reservationStatus"], "scheduled")
+        self.reference = self.policy()["currentJob"]
+        self.path = Path(self.reference["manifestPath"])
+        self.task = manager._read_job(self.path).task_name
+        self.services.rows = [self.next]
+        self.now = self.first["expiresAt"]
+        self.fail_job()
+
+    def policy(self) -> dict:
+        return json.loads(self.controller.policy_path.read_text(encoding="utf-8"))
+
+    def fail_job(self, code: str = "PRE_DISPATCH_CLI_VALIDATION") -> None:
+        set_terminal(self.path, "FAILED", failure_code=code)
+        self.failed = self.path.read_bytes()
+
+    def assert_old_reference(self, status: dict, code: str) -> None:
+        self.assertEqual(status["blockedCode"], code)
+        self.assertEqual(self.services.created, 1)
+        self.assertEqual(self.policy()["currentJob"], self.reference)
+
+    def assert_successor(self, status: dict) -> None:
+        self.assertEqual((status["reservationStatus"], status["blockedCode"]), ("scheduled", None))
+        result = status["lastResult"]
+        self.assertEqual(result["state"], "FAILED")
+        self.assertEqual(result["failureCode"], manager._read_job(self.path).failure_code)
+        self.assertEqual(self.controller.sync(scheduled=True)["reservationStatus"], "scheduled")
+        self.assertEqual(self.services.created, 2)
+        self.assertEqual(self.path.read_bytes(), self.failed)
+        self.assertEqual(self.policy()["quarantine"][0]["creditIdSha256"], self.first["creditIdSha256"])
+        self.assertIsNotNone(self.policy()["quarantine"][0]["absentObservedAtUtc"])
+        active = [job for job in self.controller._jobs() if not job.terminal]
+        self.assertEqual([job.credit_sha256 for job in active], [self.next["creditIdSha256"]])
+        self.assertEqual(self.policy()["currentJob"], self.controller._current_ref(active[0]))
+        self.assertEqual([task.name for task in self.services.consume_tasks() if task.enabled],
+                         [active[0].task_name])
+
+    def test_cli_recovery_requires_expiry_absence_and_a_fresh_successful_check(self) -> None:
+        self.now = NOW
+        self.services.rows = [self.first, self.next]
+        self.assert_old_reference(self.controller.sync(), manager.FAILED_CLI_CHECK)
+        self.services.rows = [self.next]
+        self.now = self.first["expiresAt"] - 1
+        self.assert_old_reference(self.controller.sync(), manager.FAILED_CLI_CHECK)
+        self.now += 1
+        self.services.rows = [self.first, self.next]
+        self.assert_old_reference(self.controller.enable(), manager.FAILED_CLI_CHECK)
+        self.services.rows = [self.next]
+        self.services.cli_failure = "CLI_VALIDATION_FAILED"
+        self.assert_old_reference(self.controller.sync(), "CLI_VALIDATION_FAILED")
+        self.services.cli_failure = None
+        self.services.time_failure = "TIME_NOT_SYNCHRONIZED"
+        self.assert_old_reference(self.controller.sync(), "TIME_NOT_SYNCHRONIZED")
+        self.services.time_failure = None
+        self.services.verify_retired.assert_not_called()
+        self.assert_successor(self.controller.sync(scheduled=True))
+        self.services.verify_retired.assert_called_once_with(manager._read_job(self.path))
+        self.services.rows.append(self.first)
+        self.assertEqual(self.controller.sync()["blockedCode"], "QUARANTINED_CREDIT_REAPPEARED")
+        self.assertEqual(self.services.created, 2)
+
+    def test_contract_recovery_requires_explicit_enable_and_successful_revalidation(self) -> None:
+        self.fail_job(manager.FAILED_TASK_CHECK)
+        for scheduled in (True, False):
+            self.assert_old_reference(self.controller.sync(scheduled=scheduled), manager.FAILED_TASK_CHECK)
+        self.services.verify_retired.assert_not_called()
+        self.controller.pause()
+        self.assertEqual(self.services.disarmed, [])
+        self.assertEqual(self.services.disabled_tasks, [self.task])
+        self.assertFalse(self.path.with_suffix(".json.cancel").exists())
+        self.services.verify_retired.side_effect = manager.ManagerError("TASK_CONTRACT_INVALID")
+        self.assert_old_reference(self.controller.enable(), "TASK_CONTRACT_INVALID")
+        self.services.verify_retired.side_effect = None
+        self.assert_old_reference(self.controller.sync(scheduled=True), manager.FAILED_TASK_CHECK)
+        self.assert_successor(self.controller.enable())
+        self.assertEqual(self.services.verify_retired.call_count, 2)
+
+    def test_no_recovery_on_changed_account_unknown_phase_or_cancellation(self) -> None:
+        for code in (manager.FAILED_CLI_CHECK, manager.FAILED_TASK_CHECK):
+            self.fail_job(code)
+            for change, expected in (
+                ({"armed": True}, code),
+                ({"execution": {**json.loads(self.failed)["execution"], "phase": "postDispatch"}}, code),
+                ({"account": {"emailSha256": "d" * 64}}, "ACCOUNT_CHANGED"),
+                ({"task": {"name": None}}, "TASK_CONTRACT_INVALID"),
+                ({"task": {"name": LinuxSystemdServicesTests.TASK}}, "TASK_CONTRACT_INVALID"),
+            ):
+                with self.subTest(code=code, change=change):
+                    self.path.write_text(json.dumps({**json.loads(self.failed), **change}), encoding="utf-8")
+                    self.assert_old_reference(self.controller.enable(), expected)
+            self.path.write_bytes(self.failed)
+            marker = self.path.with_suffix(".json.cancel")
+            marker.write_text("{}", encoding="utf-8")
+            self.assert_old_reference(self.controller.enable(), "TASK_CONTRACT_INVALID")
+            self.assertTrue(marker.exists())
+            marker.unlink()
+        self.services.verify_retired.assert_not_called()
+
+    def test_snapshot_mismatch_missing_account_pin_and_incomplete_list_never_release(self) -> None:
+        snapshot = self.services.validate_cli(None)
+        for change, expected in (
+            ({"accountEmailSha256": "d" * 64}, "ACCOUNT_CHANGED"),
+            ({"availableCount": 2}, "INVENTORY_INCOMPLETE"),
+            ({"credits": [dict(self.first, expiresAt=None)]}, "TARGET_METADATA_CHANGED"),
+        ):
+            with mock.patch.object(self.services, "validate_cli", return_value={**snapshot, **change}):
+                self.assert_old_reference(self.controller.sync(), expected)
+        self.controller._save_policy({**self.policy(), "accountEmailSha256": None})
+        self.assert_old_reference(self.controller.enable(), "ACCOUNT_CHANGED")
+        self.services.verify_retired.assert_not_called()
+
+    def test_unconfirmed_retirement_or_orphan_never_releases(self) -> None:
+        for name in (self.task, LinuxSystemdServicesTests.TASK):
+            self.services.extra_tasks = [manager.ScheduledTask(name, True)]
+            self.assert_old_reference(self.controller.sync(), "TASK_INVENTORY_MISMATCH")
+        self.services.extra_tasks = []
+        self.services.task_inventory_override = []
+        self.assert_old_reference(self.controller.sync(), "TASK_INVENTORY_MISMATCH")
+        self.services.task_inventory_override = None
+        self.services.verify_retired.side_effect = manager.ManagerError("DISARM_FAILED")
+        self.assert_old_reference(self.controller.sync(), "DISARM_FAILED")
+        self.services.verify_retired.side_effect = lambda _job: self.path.with_suffix(".json.cancel").touch()
+        self.assert_old_reference(self.controller.sync(), "TASK_CONTRACT_INVALID")
+        self.assertEqual(self.policy()["quarantine"], [])
+
+    def test_active_legacy_job_cannot_displace_failure(self) -> None:
+        write_manifest(self.root, self.next, suffix="legacy")
+        self.assert_old_reference(self.controller.sync(), "MULTIPLE_ACTIVE_JOBS")
+        self.services.verify_retired.assert_not_called()
+
+    def test_pause_keeps_contract_failure_reference_even_with_a_legacy_job(self) -> None:
+        self.fail_job(manager.FAILED_TASK_CHECK)
+        write_manifest(self.root, self.next, suffix="legacy")
+        self.controller.pause()
+        self.assertEqual(self.policy()["currentJob"], self.reference)
+        self.assertEqual(self.policy()["lastResult"]["failureCode"], manager.FAILED_TASK_CHECK)
+        self.assertEqual(len(self.services.disarmed), 1)
+
+
 class ScriptedLinuxServices(manager.LinuxServices):
     """Raise scripted systemd failures first and answer normally afterwards."""
 
@@ -949,6 +1200,22 @@ class LinuxQueryTimeoutTests(unittest.TestCase):
                 self.assertEqual((status["reservationStatus"], status["blockedCode"]),
                                  ("scheduled", None))
                 self.assert_kept()
+
+    def test_bus_outage_keeps_one_job_until_the_entire_inventory_is_verified(self) -> None:
+        bus = manager.TASK_QUERY_BUS_UNAVAILABLE
+        for inventory, contract in (([bus], []), ([], [bus]), ([bus], [self.TIMEOUT])):
+            self.services.inventory, self.services.contract = inventory, contract
+            status = self.controller.sync(scheduled=True)
+            self.assertEqual((status["blockedCode"], status["reservationStatus"]), (bus, "verifying"))
+            self.assert_kept()
+            self.assertEqual(self.controller.sync()["reservationStatus"], "scheduled")
+            self.assert_kept()
+        self.services.inventory = [bus]
+        self.services.contract = ["TASK_CONTRACT_INVALID"]
+        self.assertEqual(self.controller.sync()["blockedCode"], "TASK_CONTRACT_INVALID")
+        self.assertEqual(self.services.disarmed, [self.reference["jobId"]])
+        self.services.inventory = [bus]
+        self.assertEqual(self.controller.sync()["blockedCode"], "TASK_CONTRACT_INVALID")
 
     def test_status_text_says_that_the_reservation_is_kept(self) -> None:
         self.services.contract = [self.TIMEOUT]

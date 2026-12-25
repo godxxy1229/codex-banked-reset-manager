@@ -20,6 +20,10 @@ struct Fake {
     disabled: Cell<usize>,
 }
 impl JobTasks for &Fake {
+    fn list(&self) -> R<Vec<Task>> {
+        check(!self.broken.get(), "SCHEDULER")?;
+        Ok(Vec::new())
+    }
     fn get(&self, name: &str) -> R<Task> {
         let task = self.task.borrow();
         let (_, xml) = task
@@ -48,7 +52,7 @@ impl JobTasks for &Fake {
     }
 }
 
-struct Fixture {
+pub(super) struct Fixture {
     temp: tempfile::TempDir,
     job: Job,
     fake: Fake,
@@ -59,12 +63,12 @@ impl Drop for Fixture {
     }
 }
 // load() also requires the installed runner, which a test binary cannot be.
-fn stored() -> R<Value> {
+pub(super) fn stored() -> R<Value> {
     read(&policy()?)
 }
 impl Fixture {
     /// An armed job with its registered task.
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let temp = tempfile::tempdir().unwrap();
         TEST_ROOT.with_borrow_mut(|r| *r = Some(temp.path().into()));
         for name in ["state", "manifests"] {
@@ -247,25 +251,66 @@ fn sent_or_uncertain_results_stay_quarantined() {
 }
 
 #[test]
-fn missing_or_altered_tasks_fail_closed() {
+fn direct_pause_clears_only_verified_missing_unsent_jobs() {
+    for folder_missing in [true, false] {
+        let f = Fixture::new();
+        f.fake.task.take();
+        f.fake.enabled.set(false);
+        if folder_missing {
+            pause_with::<&Fake>(Duration::ZERO, stored, || Err("NOT_INSTALLED")).unwrap();
+        } else {
+            f.fake.broken.set(true);
+            assert_eq!(f.pause(), Err("SCHEDULER"));
+            f.assert_pending();
+            f.fake.broken.set(false);
+            assert_eq!(f.resume(), Err("MISSING_TASK"));
+            f.assert_pending();
+            f.pause().unwrap();
+        }
+        f.assert_clean();
+        assert_eq!(f.manifest()["execution"]["failureCode"], "PAUSED");
+        assert_eq!(f.fake.disabled.get(), 0);
+    }
+}
+#[test]
+fn missing_task_never_discards_sending_evidence_or_other_jobs() {
+    for case in ["sent", "other", "cancel"] {
+        let f = Fixture::new();
+        f.fake.task.take();
+        match case {
+            "sent" => {
+                f.finish("INDETERMINATE", "UNCONFIRMED", true);
+            }
+            "other" => save(&f.job.path.with_file_name("extra.json"), &f.job.data).unwrap(),
+            _ => save(
+                &f.job.path.with_extension("json.cancel"),
+                &json!({"jobId":"other"}),
+            )
+            .unwrap(),
+        }
+        let before = f.manifest();
+        assert!(f.pause().is_err());
+        f.assert_pending();
+        assert_eq!(f.manifest(), before);
+    }
+}
+#[test]
+fn altered_tasks_fail_closed() {
     for enabled in [true, false] {
-        for altered in [
-            None,
-            Some(("LeastPrivilege", "HighestAvailable")),
-            Some(("--live", "--live --other")),
-            Some(("<TimeTrigger>", "<TimeTrigger><Enabled>false</Enabled>")),
+        for (from, to) in [
+            ("LeastPrivilege", "HighestAvailable"),
+            ("--live", "--live --other"),
+            ("<TimeTrigger>", "<TimeTrigger><Enabled>false</Enabled>"),
         ] {
             let f = Fixture::new();
             f.fake.enabled.set(enabled);
             let original = f.fake.task.take().unwrap();
-            if let Some((from, to)) = altered {
-                let changed = original.1.replace(from, to);
-                assert_ne!(changed, original.1);
-                f.fake.task.replace(Some((original.0.clone(), changed)));
-            }
+            let changed = original.1.replace(from, to);
+            assert_ne!(changed, original.1);
+            f.fake.task.replace(Some((original.0.clone(), changed)));
             let failed = f.pause();
             assert!(failed.is_err());
-            assert_eq!(failed == Err("MISSING_TASK"), altered.is_none());
+            assert_ne!(failed, Err("MISSING_TASK"));
             assert_eq!(f.resume(), failed);
             f.assert_pending();
             assert_eq!(f.manifest(), f.job.data);
@@ -338,7 +383,7 @@ fn unverified_job_is_left_alone() {
 fn cleanup_refuses_an_enabled_policy() {
     let f = Fixture::new();
     let mut p = stored().unwrap();
-    assert_eq!(finish_pause(&mut p, &&f.fake), Err("POLICY"));
+    assert_eq!(finish_pause(&mut p, Ok(&&f.fake), true), Err("POLICY"));
     assert_eq!(stored().unwrap(), p);
     assert!(!f.job.cancelled() && f.fake.enabled.get());
     assert_eq!(f.status()["pausePending"], false);
@@ -373,8 +418,25 @@ fn windows_task_stays_verifiable_after_disabling() {
         let mut p = stored().unwrap();
         p["enabled"] = json!(false);
         assert_eq!(disable_job_task(tasks, &f.job), Ok(false));
-        assert_eq!(finish_pause(&mut p, tasks), Ok(true));
+        assert_eq!(finish_pause(&mut p, Ok(tasks), true), Ok(true));
         assert!(!tasks.get(&f.job.name).unwrap().enabled);
         assert!(stored().unwrap()["currentJob"].is_null());
+    });
+}
+
+#[test]
+#[ignore = "Uses an empty, isolated Windows scheduler folder"]
+fn confirmed_missing_tasks_can_be_retired_by_direct_pause() {
+    let f = Fixture::new();
+    Tasks::isolated(|tasks| {
+        let mut p = stored().unwrap();
+        p["enabled"] = json!(false);
+        store(&mut p).unwrap();
+        assert_eq!(finish_pause(&mut p, Ok(tasks), false), Err("MISSING_TASK"));
+        f.assert_pending();
+        assert_eq!(finish_pause(&mut p, Ok(tasks), true), Ok(true));
+        assert!(stored().unwrap()["currentJob"].is_null());
+        assert_eq!(f.manifest()["execution"]["failureCode"], "PAUSED");
+        assert!(tasks.list().unwrap().is_empty());
     });
 }

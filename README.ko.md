@@ -4,13 +4,15 @@ Codex에 저장된 [사용 한도 초기화 항목(banked reset)](https://help.o
 
 **Usage limit resets**에서 가장 먼저 만료되는 항목을 예약합니다. 새로 구매하지 않습니다.
 
-[Windows x64 다운로드 · v3.0.0-beta.9][release] · [English](README.md)
+[Windows x64 다운로드 · v3.0.0-beta.10][release] · [English](README.md)
 
-**베타 9**에서는 Windows 업데이트 중 누락되거나 꺼진 동기화 작업을 복구할 수 있습니다. **F1**을 누르면 사용 안내가 열립니다. Linux에서는 systemd 조회 시간이 초과돼도 기존 예약을 유지합니다.
+**베타 10**에서는 Codex CLI 업데이트 후에도 검증을 통과하면 Windows 예약 시각을 유지합니다. 트레이에서 일시정지에 실패하면 자동 사용이 켜져 있는지 알려 줍니다. Linux는 일시적인 systemd 연결 장애에서 기존 예약을 보호합니다.
 
 ![10시 만료 항목을 9시 55분에 사용하도록 예약한 Windows 관리창 예시](docs/images/manager-native-ko.png)
 
 ## Windows 10/11 (x64)
+
+Windows 10은 [창 배율 API](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setprocessdpiawarenesscontext) 때문에 최소 버전 1703이 필요합니다. 현재 실행 검증은 Windows 11을 기준으로 합니다.
 
 Windows 11 ARM64에서는 같은 x64 앱을 에뮬레이션으로 실행합니다.
 
@@ -33,7 +35,11 @@ Windows 11 ARM64에서는 같은 x64 앱을 에뮬레이션으로 실행합니�
 - **자동 사용 일시정지**를 누르면 새 요청을 중지합니다. 이미 전송한 요청의 결과는 **상세 정보**에서 확인하세요.
 - **X**를 누르면 창이 트레이로 숨겨집니다. 관리창을 종료해도 예약 작업은 계속되며, 시작 메뉴에서 다시 열 수 있습니다.
 
-**알림** — 예약, 30분 주기 동기화, 일시적인 시간·통신 오류, 정상 복구, 사용 성공 시에는 알림이 뜨지 않습니다. 창을 숨기거나 최소화한 동안 처리 실패, 결과 불명, 자동 사용을 막는 문제만 소리 없이 알립니다. 같은 차단 오류는 관리창이 실행 중인 동안 24시간에 한 번만 알립니다. 현재 상태는 **상세 정보**에서 확인하세요.
+**알림** — 예약, 30분 주기 동기화, 일시적인 시간·통신 오류, 정상 복구와 사용 성공은 조용히 처리합니다. 창을 숨기거나 최소화하면 사용 실패·결과 불명·조치가 필요한 오류를 소리 없이 알립니다. 백그라운드의 같은 차단 오류는 관리창 실행 중 24시간에 한 번만 알립니다.
+
+트레이에서 직접 **자동 사용 일시정지**를 눌렀는데 자동 사용이 계속 켜져 있다면 무음 안내를 한 번 요청합니다. 알림을 놓쳐도 트레이 메뉴에서 상태를 확인하고 다시 시도할 수 있습니다.
+
+![일시정지에 실패한 뒤 자동 사용이 여전히 켜져 있음을 알리는 화면](docs/images/manager-native-pause-failed-ko.png)
 
 <details>
 <summary>Windows · 예약 상태, 일시정지 및 로그 보기</summary>
@@ -47,6 +53,8 @@ Windows 11 ARM64에서는 같은 x64 앱을 에뮬레이션으로 실행합니�
 ![사용 결과를 확인할 수 없을 때 내역 확인을 안내하는 창](docs/images/manager-native-uncertain-ko.png)
 
 Windows는 만료 8분 45초 전부터 45초 전까지 1분 간격으로 최대 9번 작업을 시작할 기회를 둡니다. 실행 중인 작업은 중복으로 시작하지 않습니다. 실제 사용 요청은 만료 5분 전부터 가능하며 마지막 15초에는 보내지 않습니다. 로그인이나 네트워크 연결이 늦어지면 사용하지 못할 수 있습니다.
+
+이미 예약한 항목의 CLI가 바뀌면 서명, 계정, 대상과 실행 조건을 다시 검사합니다. 전송 전에 검증을 마치면 새 예약을 만들 시간이 부족해도 기존 예약을 유지합니다. 검증에 실패하면 사용 요청을 보내지 않습니다.
 
 **실행 보류**가 표시되면 시각이 남아 있어도 실행이 차단된 상태입니다. 로그인이나 CLI 설정을 확인한 뒤 **예약 새로고침**을 누르세요. **기존 예약 유지**는 일시적인 동기화 문제로, 예약은 그대로입니다.
 
@@ -83,7 +91,10 @@ Windows 기본 제목 표시줄과 무채색 초기화 시계 아이콘을 사�
 
 ![누락된 동기화 작업을 업데이트로 복구할 수 있다고 안내하는 설치 화면](docs/images/manager-native-repair-ko.png)
 
-누락되거나 꺼진 동기화 작업을 복구하다가 중단됐다면 베타 9 이상으로 복구하세요.
+- 예약 작업까지 사라진 경우에는 기존 앱에서 직접 **자동 사용 일시정지**를 누르세요. 필요하면 **예약 정리**(F5)를 누릅니다. 작업이 실제로 없고 전송 전 상태인 경우에만 정리됩니다. 업데이트 후 자동 사용을 다시 켜세요.
+- 설치한 앱의 실행 파일이 사라졌다면 먼저 보안 프로그램의 격리 여부를 확인하세요. 복구하려면 **이전에 설치한 파일과 SHA-256이 같은 설치본**이 필요합니다. 다른 버전으로 덮어쓰지 않습니다.
+
+![원래 실행 파일과 일치하는 설치본으로 복구할 수 있는 화면](docs/images/manager-native-runner-ko.png)
 
 설치가 중단되면 **복구 점검**을 누르세요. 설정과 예약 작업을 변경하지 않고 백업 상태를 확인합니다. **복구**를 누른 뒤 확인창에 표시된 사용 예정 시각이 기존 예약과 일치할 때만 진행하세요. [자세한 복구 안내](native/README.md#한국어-복구-안내)
 
@@ -108,9 +119,11 @@ Codex CLI 오류가 발생하면 설치 여부, 경로, 버전에 따라 화면�
 
 systemd 조회 시간이 초과되면 기존 예약을 유지합니다. 실행 가능한 시간이 남아 있으면 `status --json`의 `reservationStatus`에 검증 대기를 뜻하는 `verifying`이 표시됩니다. 사용 직전에 타이머와 서비스, 실행 중인 프로세스를 다시 확인합니다. 검증에 실패하거나 마감이 지나면 사용 요청을 보내지 않습니다.
 
-**베타 9 검증 범위** · QEMU의 Debian 12 x64와 ARM64에서 systemd 응답을 20초간 지연시켰습니다. 두 환경 모두 응답이 돌아온 뒤 같은 모의 예약이 예약 상태로 복귀했습니다. 실제 사용 요청은 보내지 않았습니다.
+사용자 버스 연결이 일시적으로 거부되면 두 번 더 조회합니다. 권한 오류나 작업 변경이 확인되면 실행을 차단합니다.
 
-[베타 9 소스 압축 파일][source]을 받아 압축을 풉니다. 처음 설치할 때는 프로젝트 폴더에서 `sudo` 없이 다음 명령을 실행하세요.
+**전송 전에 중단된 예약**이 만료되고 목록에서 사라지면 계정, CLI와 이전 작업의 종료 상태를 확인한 후 다음 항목을 예약할 수 있습니다. 작업 정의 검사 실패(`PRE_DISPATCH_TASK_CONTRACT`)라면 원인을 해결한 뒤 직접 `~/.local/bin/codex-reset-manager enable`을 실행해야 합니다. 전송 여부가 불명확한 항목은 다시 사용하지 않습니다.
+
+[베타 10 소스 압축 파일][source]을 받아 압축을 풉니다. 처음 설치할 때는 프로젝트 폴더에서 `sudo` 없이 다음 명령을 실행하세요.
 
 ```sh
 sh setup-linux.sh
@@ -134,7 +147,7 @@ sh setup-linux.sh
 
 예약한 항목을 미리 직접 사용하면 30분마다 또는 **예약 새로고침**을 누를 때 목록에서 사라진 것을 확인하고 다음 사용 가능한 항목을 예약합니다.
 
-[release]: https://github.com/godxxy1229/codex-banked-reset-manager/releases/tag/v3.0.0-beta.9
-[source]: https://github.com/godxxy1229/codex-banked-reset-manager/archive/refs/tags/v3.0.0-beta.9.tar.gz
-[exe]: https://github.com/godxxy1229/codex-banked-reset-manager/releases/download/v3.0.0-beta.9/CodexResetManager-x64.exe
-[checksums]: https://github.com/godxxy1229/codex-banked-reset-manager/releases/download/v3.0.0-beta.9/SHA256SUMS.txt
+[release]: https://github.com/godxxy1229/codex-banked-reset-manager/releases/tag/v3.0.0-beta.10
+[source]: https://github.com/godxxy1229/codex-banked-reset-manager/archive/refs/tags/v3.0.0-beta.10.tar.gz
+[exe]: https://github.com/godxxy1229/codex-banked-reset-manager/releases/download/v3.0.0-beta.10/CodexResetManager-x64.exe
+[checksums]: https://github.com/godxxy1229/codex-banked-reset-manager/releases/download/v3.0.0-beta.10/SHA256SUMS.txt

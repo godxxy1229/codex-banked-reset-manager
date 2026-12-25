@@ -3,11 +3,11 @@ use crate::common::*;
 use std::{path::Path, ptr::null_mut};
 use windows::{
     Win32::{
-        Foundation::VARIANT_FALSE,
+        Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, VARIANT_FALSE},
         System::{Com::*, TaskScheduler::*, Variant::VARIANT},
         UI::Shell::{IShellLinkW, ShellLink},
     },
-    core::{BSTR, Interface, PCWSTR},
+    core::{BSTR, HRESULT, Interface, PCWSTR},
 };
 use windows_sys::Win32::{
     Foundation::{CloseHandle, LocalFree},
@@ -15,6 +15,8 @@ use windows_sys::Win32::{
     System::Threading::{GetCurrentProcess, OpenProcessToken},
 };
 pub const SYNC: &str = "ManagerSync";
+#[cfg(test)]
+mod lookup_tests;
 #[cfg(test)]
 mod repeat_probe;
 pub const PREFIX: &str = r"\CodexResetCredit\";
@@ -27,6 +29,58 @@ pub struct Task {
 }
 fn com<T>(v: windows::core::Result<T>) -> R<T> {
     v.map_err(|_| "SCHEDULER")
+}
+const FILE_NOT_FOUND: HRESULT = ERROR_FILE_NOT_FOUND.to_hresult();
+const PATH_NOT_FOUND: HRESULT = ERROR_PATH_NOT_FOUND.to_hresult();
+
+// GetTask can also return FILE_NOT_FOUND on a stale folder handle. Only the
+// failure path reopens the folder, without ever creating it.
+fn resolve_task(
+    found: windows::core::Result<IRegisteredTask>,
+    confirm_folder: impl FnOnce() -> R<()>,
+) -> R<IRegisteredTask> {
+    match found {
+        Ok(task) => Ok(task),
+        Err(e) if e.code() == FILE_NOT_FOUND => {
+            confirm_folder()?;
+            Err("MISSING_TASK")
+        }
+        Err(_) => Err("TASK"),
+    }
+}
+fn resolve_folder(
+    found: windows::core::Result<ITaskFolder>,
+    create: bool,
+    make: impl FnOnce() -> R<ITaskFolder>,
+) -> R<ITaskFolder> {
+    match found {
+        Ok(folder) => Ok(folder),
+        Err(e) if matches!(e.code(), FILE_NOT_FOUND | PATH_NOT_FOUND) => {
+            if create {
+                make()
+            } else {
+                Err("NOT_INSTALLED")
+            }
+        }
+        Err(_) => Err("SCHEDULER"),
+    }
+}
+enum Listing<'a> {
+    Full,
+    Inventory(Option<&'a str>),
+}
+impl Listing<'_> {
+    fn needs_xml(&self, name: &str, state: TASK_STATE, enabled: bool) -> bool {
+        match self {
+            Self::Full => true,
+            Self::Inventory(current) => {
+                enabled || state != TASK_STATE_DISABLED || name == SYNC || *current == Some(name)
+            }
+        }
+    }
+}
+fn running(state: TASK_STATE) -> bool {
+    matches!(state, TASK_STATE_RUNNING | TASK_STATE_QUEUED)
 }
 thread_local! {static COM:bool=unsafe{CoInitializeEx(None,COINIT_APARTMENTTHREADED).is_ok()};}
 fn sid() -> R<String> {
@@ -80,32 +134,51 @@ impl Tasks {
         }
     }
     pub fn open(create: bool) -> R<Self> {
+        Self::open_folder(PREFIX.trim_matches('\\'), create)
+    }
+    fn open_folder(name: &str, create: bool) -> R<Self> {
         check(COM.with(|c| *c), "COM")?;
         unsafe {
             let s: ITaskService =
                 com(CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER))?;
             let v = VARIANT::default();
             com(s.Connect(&v, &v, &v, &v))?;
-            match s.GetFolder(&BSTR::from(r"\CodexResetCredit")) {
-                Ok(f) => Ok(Self(f)),
-                Err(_) if create => Ok(Self(com(com(s.GetFolder(&BSTR::from(r"\")))?
-                    .CreateFolder(&BSTR::from("CodexResetCredit"), &v))?)),
-                _ => Err("NOT_INSTALLED"),
-            }
+            let found = s.GetFolder(&BSTR::from(format!(r"\{name}")));
+            resolve_folder(found, create, || {
+                let root = com(s.GetFolder(&BSTR::from(r"\")))?;
+                com(root.CreateFolder(&BSTR::from(name), &v))
+            })
+            .map(Self)
         }
     }
+    /// Installation and backups need every definition, even when disabled.
     pub fn list(&self) -> R<Vec<Task>> {
+        self.read_list(Listing::Full)
+    }
+    /// Enumerate every task. Only disabled history has an empty xml field.
+    /// Pass the current task's leaf name, without the scheduler folder.
+    pub fn inventory_list(&self, current: Option<&str>) -> R<Vec<Task>> {
+        self.read_list(Listing::Inventory(current))
+    }
+    fn read_list(&self, listing: Listing<'_>) -> R<Vec<Task>> {
         unsafe {
-            let items = com(self.0.GetTasks(1))?;
+            let items = com(self.0.GetTasks(TASK_ENUM_HIDDEN.0))?;
             let mut tasks = Vec::new();
             for i in 1..=com(items.Count())? {
                 let t = com(items.get_Item(&VARIANT::from(i)))?;
                 let st = com(t.State())?;
+                let name = com(t.Name())?.to_string();
+                let enabled = com(t.Enabled())?.0 != 0;
+                let xml = if listing.needs_xml(&name, st, enabled) {
+                    com(t.Xml())?.to_string()
+                } else {
+                    String::new()
+                };
                 tasks.push(Task {
-                    name: com(t.Name())?.to_string(),
-                    xml: com(t.Xml())?.to_string(),
-                    enabled: com(t.Enabled())?.0 != 0,
-                    running: st == TASK_STATE_RUNNING || st == TASK_STATE_QUEUED,
+                    name,
+                    xml,
+                    enabled,
+                    running: running(st),
                 });
             }
             Ok(tasks)
@@ -113,17 +186,17 @@ impl Tasks {
     }
     pub fn get(&self, name: &str) -> R<Task> {
         unsafe {
-            let t = self
-                .0
-                .GetTask(&BSTR::from(name))
-                .map_err(|_| "MISSING_TASK")?;
+            let t = resolve_task(self.0.GetTask(&BSTR::from(name)), || {
+                let path = com(self.0.Path())?.to_string();
+                Self::open_folder(path.trim_start_matches('\\'), false).map(|_| ())
+            })?;
             check(com(t.Name())? == name, "TASK_ACTION")?;
             let st = com(t.State())?;
             Ok(Task {
                 name: name.into(),
                 xml: com(t.Xml())?.to_string(),
                 enabled: com(t.Enabled())?.0 != 0,
-                running: st == TASK_STATE_RUNNING || st == TASK_STATE_QUEUED,
+                running: running(st),
             })
         }
     }

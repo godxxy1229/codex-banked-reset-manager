@@ -9,6 +9,7 @@ use serde_json::json;
 type Hook = Box<dyn FnOnce(&mut Fake)>;
 struct Fake {
     ms: i64,
+    replacement: Option<Value>,
     /// Monotonic time. It also advances while the clock is frozen.
     spent: u64,
     frozen: bool,
@@ -31,6 +32,7 @@ impl Fake {
     fn new(f: &Fixture, outcomes: Vec<R<Outcome>>) -> Self {
         Self {
             ms: (f.job.t - 525) * 1000,
+            replacement: None,
             spent: 0,
             frozen: false,
             outage: None,
@@ -79,6 +81,11 @@ impl Fake {
     }
 }
 impl Io for Fake {
+    fn refresh_cli(&mut self, j: &mut Job, p: &Value) -> R<()> {
+        self.step("refresh_cli")?;
+        let pin = self.replacement.take().ok_or("CLI_CHANGED")?;
+        crate::controller::test_commit_cli(&mut p.clone(), j, &pin, store)
+    }
     type Session = ();
     fn allowed(&mut self, j: &Job, _: bool) -> R<Value> {
         self.step("allowed")?;
@@ -692,4 +699,80 @@ fn a_pause_seen_at_admission_is_finished_once_the_locks_are_free() {
         assert_eq!(retire_paused(&f.job.path, &stored), Err("NOT_ARMED"));
         assert_eq!(read(&f.job.path).unwrap(), before);
     }
+}
+
+#[test]
+fn only_one_verified_cli_change_before_the_first_request() {
+    for failure in [
+        None,
+        Some("ACCOUNT"),
+        Some("SIGNATURE"),
+        Some("WRITE"),
+        Some("CANCELLED"),
+        Some("CLI_CHANGED"),
+    ] {
+        let f = Fixture::new(3600);
+        let mut io = Fake::new(&f, vec![Ok(Outcome::Success)]).fail("open", "CLI_CHANGED", 1);
+        io.replacement = Some(json!({"codexVersion":"updated"}));
+        if let Some(e) = failure {
+            io = io.fail(
+                if e == "CLI_CHANGED" {
+                    "open"
+                } else {
+                    "refresh_cli"
+                },
+                e,
+                1,
+            );
+        }
+        let result = conclude(&mut io, &mut job());
+        assert_eq!(result.err(), failure);
+        assert_eq!(io.count("refresh_cli"), 1);
+        assert_eq!(io.count("consume"), usize::from(failure.is_none()));
+        if failure.is_none() {
+            assert_eq!(stored().unwrap()["approvedCli"]["codexVersion"], "updated");
+            assert_eq!(io.count("open"), 2);
+        }
+        restart_never_sends(&f);
+    }
+}
+
+#[test]
+fn changing_cli_after_a_request_never_changes_approval_or_sends_again() {
+    for reply in [Ok(Outcome::Empty), Err("LOST")] {
+        let f = Fixture::new(3600);
+        let mut io =
+            Fake::new(&f, vec![reply]).on("consume", |io| io.faults.push(("open", "CLI_CHANGED")));
+        io.replacement = Some(json!({"codexVersion":"updated"}));
+        assert_eq!(conclude(&mut io, &mut job()), Err("CLI_CHANGED"));
+        assert_eq!((io.count("refresh_cli"), io.count("consume")), (0, 1));
+        assert_eq!(stored().unwrap()["approvedCli"]["codexVersion"], "test");
+        restart_never_sends(&f);
+    }
+}
+
+#[test]
+fn busy_reapproval_retries_without_retiring_the_job() {
+    let f = Fixture::new(3600);
+    let mut io = Fake::new(&f, vec![Ok(Outcome::Success)])
+        .fail("open", "CLI_CHANGED", 2)
+        .fail("refresh_cli", "BUSY", 1);
+    io.replacement = Some(json!({"codexVersion":"new"}));
+    conclude(&mut io, &mut job()).unwrap();
+    assert_eq!((io.count("refresh_cli"), io.count("consume")), (2, 1));
+    assert!(io.count("sleep") > 0);
+    restart_never_sends(&f);
+}
+
+#[test]
+fn removed_during_handover_is_never_rearmed() {
+    let f = Fixture::new(3600);
+    let mut io =
+        Fake::new(&f, vec![])
+            .fail("open", "CLI_CHANGED", 1)
+            .fail("refresh_cli", REMOVED, 1);
+    assert_eq!(conclude(&mut io, &mut job()), Err(REMOVED));
+    assert_eq!(io.count("consume"), 0);
+    recorded(&f, "FAILED", Some(REMOVED), "preDispatch");
+    restart_never_sends(&f);
 }

@@ -37,7 +37,7 @@ from typing import Any, Callable, Iterable, Mapping, Sequence
 
 
 UTC = timezone.utc
-APP_VERSION = "3.0.0-beta.9"
+APP_VERSION = "3.0.0-beta.10"
 LEGACY_MANIFEST_SCHEMA_VERSION = 1
 MANIFEST_SCHEMA_VERSION = 2
 WINDOWS_MANIFEST_VERSION = 3
@@ -64,6 +64,7 @@ SYSTEMD_CONSUME_TIMER_RE = re.compile(
 )
 LINUX_LIVE_SYSTEM_PATH = "/usr/bin:/bin"
 SYSTEMD_TRIGGER_SETTLE_SECONDS = 30
+SYSTEMD_BUS_RETRY_DELAYS = (0.25, 0.5)
 # Every wait before the first request ends at the cutoff. The second limit keeps
 # a clock that moved back from outlasting TimeoutStartSec=10min in the service.
 LINUX_PRE_DISPATCH_WAIT_SECONDS = 540.0
@@ -108,6 +109,7 @@ FAILURE_PRE_DISPATCH_TRANSPORT = "PRE_DISPATCH_TRANSPORT_ERROR"
 FAILURE_PRE_DISPATCH_CLI = "PRE_DISPATCH_CLI_VALIDATION"
 FAILURE_PRE_DISPATCH_TASK = "PRE_DISPATCH_TASK_CONTRACT"
 FAILURE_PRE_DISPATCH_TASK_QUERY = "PRE_DISPATCH_TASK_QUERY_TIMEOUT"
+FAILURE_PRE_DISPATCH_BUS = "PRE_DISPATCH_TASK_QUERY_BUS_UNAVAILABLE"
 FAILURE_PRE_DISPATCH_TIME = "PRE_DISPATCH_TIME_SYNC"
 FAILURE_PRE_DISPATCH_ACCOUNT = "PRE_DISPATCH_ACCOUNT_MISMATCH"
 FAILURE_PRE_DISPATCH_INVENTORY = "PRE_DISPATCH_INVENTORY_INVALID"
@@ -210,6 +212,10 @@ class SystemdTriggerElapsedError(GuardError):
 
 class SystemdQueryTimeoutError(GuardError):
     """systemctl gave no answer in time, so the unit state is still unknown."""
+
+
+class SystemdBusUnavailableError(GuardError):
+    """A read-only query could not connect to the local user bus."""
 
 
 class RpcError(GuardError):
@@ -2613,20 +2619,51 @@ def _systemctl_user(
             capture_output=True,
             text=True,
             encoding="utf-8",
-            errors="replace",
+            errors="strict",
             timeout=timeout,
             check=False,
             env=env,
             creationflags=_subprocess_creationflags(),
         )
     except subprocess.TimeoutExpired as error:
+        if error.stdout or error.stderr:
+            raise GuardError("systemd user-manager response was incomplete") from error
         raise SystemdQueryTimeoutError("systemd user-manager command timed out") from error
-    except OSError as error:
+    except (OSError, UnicodeError) as error:
         raise GuardError("systemd user-manager command failed") from error
 
 
+def _systemd_query(arguments: Sequence[str]) -> str:
+    """Only classify exact C-locale diagnostics from read-only --user commands."""
+    if not arguments or arguments[0] not in {"list-unit-files", "list-units", "show"}:
+        raise GuardError("unsupported systemd query")
+    completed = _systemctl_user(arguments)
+    if (completed.returncode == 1 and completed.stdout == ""
+            and re.fullmatch(
+                r"Failed to connect to (?:bus|user scope bus via local transport): "
+                r"(?:Connection refused|Connection reset by peer|Connection timed out)\n?",
+                completed.stderr,
+            )):
+        raise SystemdBusUnavailableError("systemd user bus connection failed")
+    if completed.returncode != 0 or completed.stderr:
+        raise GuardError("systemd user-manager query failed")
+    return completed.stdout
+
+
+def _systemd_properties(output: str, properties: set[str]) -> dict[str, str]:
+    result: dict[str, str] = {}
+    for line in output.splitlines():
+        key, sep, value = line.partition("=")
+        if not sep or key in result:
+            raise GuardError("systemd user unit properties are ambiguous")
+        result[key] = value
+    if set(result) != properties:
+        raise GuardError("systemd user unit properties are incomplete")
+    return result
+
+
 def _systemd_show(unit_name: str, properties: set[str]) -> dict[str, str]:
-    completed = _systemctl_user(
+    output = _systemd_query(
         [
             "show",
             unit_name,
@@ -2634,19 +2671,32 @@ def _systemd_show(unit_name: str, properties: set[str]) -> dict[str, str]:
             *(f"--property={name}" for name in sorted(properties)),
         ]
     )
-    if completed.returncode != 0:
-        raise GuardError("the systemd user unit was not found")
-    result: dict[str, str] = {}
-    for line in completed.stdout.splitlines():
-        if not line or "=" not in line:
-            continue
-        key, value = line.split("=", 1)
-        if key in result:
-            raise GuardError("systemd user unit properties are ambiguous")
-        result[key] = value
-    if set(result) != properties:
-        raise GuardError("systemd user unit properties are incomplete")
-    return result
+    return _systemd_properties(output, properties)
+
+
+def _validate_sole_live_timer(task_name: str) -> None:
+    """After a manager bus outage, prove this is the only enabled and active timer."""
+    options = ["--type=timer", "--no-legend", "--no-pager", "--plain", "--full",
+               "codex-reset-consume-*.timer"]
+    for command in (["list-unit-files"], ["list-units", "--all"]):
+        files = command[0] == "list-unit-files"
+        seen: set[str] = set()
+        for line in _systemd_query([*command, *options]).splitlines():
+            fields = line.split()
+            if (len(fields) < (2 if files else 4) or fields[0] in seen
+                    or not SYSTEMD_CONSUME_TIMER_RE.fullmatch(fields[0])):
+                raise GuardError("invalid systemd consume timer inventory")
+            name = fields[0]
+            seen.add(name)
+            if files:
+                valid = fields[1] == ("enabled" if name == task_name else "disabled")
+            else:
+                allowed = {"active"} if name == task_name else {"inactive", "failed"}
+                valid = fields[1] == "loaded" and fields[2] in allowed
+            if not valid:
+                raise GuardError("systemd consume timer inventory changed")
+        if task_name not in seen:
+            raise GuardError("systemd consume timer is missing")
 
 
 def _secure_systemd_unit_file(path: Path) -> None:
@@ -2925,13 +2975,22 @@ def _parse_task_boundary(value: str) -> int:
     return int(parsed.astimezone(UTC).timestamp())
 
 
-def _validate_systemd_task_contract(
+# setup keeps terminal service files when it switches the runtimeGuard pin.
+# These are the LF and CRLF copies of the beta.9 guard at 4be20ab2. Only read
+# these files as evidence for a retired job, never import or execute them.
+_RETIRED_GUARD_DIGESTS = {
+    "117bacff3a848f72bb47b07b425e46e2b0034a5a4b9b8b9bb6c4bbe9d42b7d6c",
+    "748baa5603498bd6fb8b6f1d75361ae2e84c28a729f6a525b3855687bc88c2d7",
+}
+
+
+def _validate_systemd_task_files(
     task_name: str,
     manifest_path: Path,
     manifest: Mapping[str, Any],
     *,
-    require_live_identity: bool,
-) -> None:
+    retired: bool = False,
+) -> tuple[Path, Path]:
     timer_name, service_name = _systemd_unit_names(task_name)
     unit_directory = _systemd_user_unit_directory()
     _secure_systemd_unit_directory(unit_directory)
@@ -2982,6 +3041,16 @@ def _validate_systemd_task_contract(
         for part in actual_command
     ]
     runner = Path(__file__).resolve()
+    if retired and len(actual_command) == 7 and actual_command[2] != str(runner):
+        archived = Path(actual_command[2])
+        if (runner.parent != manifest_path.parent.parent / "runners"
+                or archived.parent != runner.parent
+                or archived.name not in {f"codex_reset_guard-{digest}.py" for digest in _RETIRED_GUARD_DIGESTS}):
+            raise GuardError("systemd retired guard path changed")
+        _validate_safe_linux_path(archived, label="retired guard", directory=False)
+        if _sha256_file(archived) != archived.stem.rsplit("-", 1)[1]:
+            raise GuardError("systemd retired guard content changed")
+        runner = archived
     expected_command = [
         str(Path(sys.executable).resolve()),
         "-I",
@@ -3013,6 +3082,52 @@ def _validate_systemd_task_contract(
     for key, expected in expected_service.items():
         if service_directives[key] != expected:
             raise GuardError(f"systemd consume service {key} changed")
+    return timer_path, service_path
+
+
+def _validate_retired_systemd_task_contract(
+    task_name: str, manifest_path: Path, manifest: Mapping[str, Any]
+) -> None:
+    """Recheck both unit files and their loaded state without rearming the timer."""
+    _validate_manifest(manifest)
+    execution = manifest.get("execution", {})
+    if (manifest["schemaVersion"] != 2 or manifest["armed"] or manifest["state"] != "FAILED"
+            or execution["phase"] != "preDispatch"
+            or execution["failureCode"] not in {FAILURE_PRE_DISPATCH_CLI, FAILURE_PRE_DISPATCH_TASK}
+            or manifest["task"]["name"] != task_name):
+        raise GuardError("invalid failed reservation")
+    timer, service = _validate_systemd_task_files(task_name, manifest_path, manifest, retired=True)
+    for path in (timer, service):
+        properties = _validate_linux_unit_loaded(
+            path.name, path, require_enabled_active=False,
+            extra_properties={"Id"} if path == timer else {"Id", "MainPID"},
+        )
+        if (properties["Id"] != path.name or properties["ActiveState"] not in {"inactive", "failed"}
+                or properties["UnitFileState"] != ("disabled" if path == timer else "static")
+                or (path == service and properties["MainPID"] != "0")):
+            raise GuardError("systemd consume job is not retired")
+    # Disabling a timer does not stop a service it has already started.
+    output = _systemd_query([
+        "list-units", "--all", "--type=service", "--no-legend", "--no-pager",
+        "--plain", "--full", "codex-reset-consume-*.service",
+    ])
+    for line in output.splitlines():
+        fields = line.split()
+        if (len(fields) < 4 or not fields[0].endswith(".service")
+                or not SYSTEMD_CONSUME_TIMER_RE.fullmatch(fields[0].removesuffix(".service") + ".timer")
+                or fields[1] != "loaded" or fields[2] not in {"inactive", "failed"}):
+            raise GuardError("unexpected systemd consume service")
+
+
+def _validate_systemd_task_contract(
+    task_name: str,
+    manifest_path: Path,
+    manifest: Mapping[str, Any],
+    *,
+    require_live_identity: bool,
+) -> None:
+    timer_path, service_path = _validate_systemd_task_files(task_name, manifest_path, manifest)
+    timer_name, service_name = timer_path.name, service_path.name
     timer_properties = _validate_linux_unit_loaded(
         timer_name,
         timer_path,
@@ -3341,7 +3456,12 @@ class _LinuxLiveWindow:
         """Back off after a transient failure. False makes the failure final."""
         if self.request_possible or not _is_transient_pre_dispatch_failure(error):
             return False
-        delay = min(2.0 ** min(attempt, 4), PRE_DISPATCH_RETRY_MAX_SECONDS, self.remaining())
+        if isinstance(error, SafetyCheckError) and error.check == "task-bus":
+            if attempt >= len(SYSTEMD_BUS_RETRY_DELAYS):
+                return False
+            delay = min(SYSTEMD_BUS_RETRY_DELAYS[attempt], self.remaining())
+        else:
+            delay = min(2.0 ** min(attempt, 4), PRE_DISPATCH_RETRY_MAX_SECONDS, self.remaining())
         if delay <= 0:
             return False
         self.log(
@@ -3404,6 +3524,7 @@ def _guard_failure_code(error: GuardError, *, post_dispatch: bool) -> str:
             ("cli", False): FAILURE_PRE_DISPATCH_CLI,
             ("task", False): FAILURE_PRE_DISPATCH_TASK,
             ("task-query", False): FAILURE_PRE_DISPATCH_TASK_QUERY,
+            ("task-bus", False): FAILURE_PRE_DISPATCH_BUS,
             ("time", False): FAILURE_PRE_DISPATCH_TIME,
             ("time", True): FAILURE_POST_DISPATCH_TIME,
             ("account", False): FAILURE_PRE_DISPATCH_ACCOUNT,
@@ -3442,6 +3563,8 @@ def _guard_failure_code(error: GuardError, *, post_dispatch: bool) -> str:
 
 def _task_check_error(error: GuardError) -> SafetyCheckError:
     """Only an unanswered systemd query may be repeated. Any other result is final."""
+    if isinstance(error, SystemdBusUnavailableError):
+        return SafetyCheckError("task-bus", str(error), transient=True)
     timed_out = isinstance(error, SystemdQueryTimeoutError)
     return SafetyCheckError(
         "task-query" if timed_out else "task", str(error), transient=timed_out
@@ -3480,7 +3603,10 @@ def _check_manager_binding(
         if _is_linux():
             # The manager got no answer from systemd and kept the reservation.
             # This run still has to verify the timer, service and PID itself.
-            accepted.add("TASK_QUERY_TIMEOUT")
+            accepted.update({"TASK_QUERY_TIMEOUT", "TASK_QUERY_BUS_UNAVAILABLE"})
+            if (rates is None and isinstance(block, Mapping)
+                    and block.get("code") == "TASK_QUERY_BUS_UNAVAILABLE"):
+                _validate_sole_live_timer(manifest["task"]["name"])
         if block is not None and (
             not isinstance(block, Mapping) or block.get("code") not in accepted
         ):

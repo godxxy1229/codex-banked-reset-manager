@@ -138,10 +138,107 @@ fn landing(saved: i32, busy: bool, usable: impl Fn(i32) -> bool) -> Option<i32> 
 // Work area. Text keeps the size chosen in Windows and Details scrolls.
 
 pub(super) unsafe fn work_area(h: HWND) -> Option<RECT> {
+    monitor_work(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST))
+}
+unsafe fn monitor_work(monitor: HMONITOR) -> Option<RECT> {
     let mut info: MONITORINFO = std::mem::zeroed();
     info.cbSize = size_of_val(&info) as _;
-    (GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut info) != 0)
-        .then_some(info.rcWork)
+    (GetMonitorInfoW(monitor, &mut info) != 0).then_some(info.rcWork)
+}
+
+// A window can straddle two displays or sit in a gap in the virtual desktop.
+// Leave it alone if any work area still offers a piece of draggable caption.
+fn recovery_position(
+    bounds: RECT,
+    caption: RECT,
+    areas: &[RECT],
+    nearest: RECT,
+) -> Option<(i32, i32)> {
+    if areas.is_empty()
+        || areas.iter().any(|r| {
+            r.left < caption.right
+                && r.right > caption.left
+                && r.top < caption.bottom
+                && r.bottom > caption.top
+        })
+    {
+        return None;
+    }
+    let width = bounds.right - bounds.left;
+    let height = bounds.bottom - bounds.top;
+    let x = bounds.left.min(nearest.right - width).max(nearest.left);
+    let y = bounds.top.min(nearest.bottom - height).max(nearest.top);
+    ((x, y) != (bounds.left, bounds.top)).then_some((x, y))
+}
+
+unsafe extern "system" fn collect_work(
+    monitor: HMONITOR,
+    _: HDC,
+    _: *mut RECT,
+    data: LPARAM,
+) -> BOOL {
+    let Some(area) = monitor_work(monitor) else {
+        return 0;
+    };
+    (*(data as *mut Vec<RECT>)).push(area);
+    1
+}
+
+/// Repair an unreachable normal position without activating or showing the window.
+pub(super) unsafe fn ensure_reachable(h: HWND) {
+    let mut bounds: RECT = std::mem::zeroed();
+    if IsIconic(h) != 0 || GetWindowRect(h, &mut bounds) == 0 {
+        return;
+    }
+    let Some(nearest) = work_area(h) else { return };
+    let mut origin = POINT { x: 0, y: 0 };
+    if ClientToScreen(h, &mut origin) == 0 {
+        return;
+    }
+    // Exclude the frame, system menu and caption buttons. A close button
+    // remaining on screen does not let the user drag the window back.
+    let dpi = GetDpiForWindow(h);
+    let height = GetSystemMetricsForDpi(SM_CYCAPTION, dpi);
+    let mut title: TITLEBARINFOEX = std::mem::zeroed();
+    title.cbSize = size_of_val(&title) as _;
+    SendMessageW(
+        h,
+        WM_GETTITLEBARINFOEX,
+        0,
+        (&mut title as *mut TITLEBARINFOEX) as _,
+    );
+    let caption = RECT {
+        left: origin.x + height,
+        top: origin.y - height,
+        right: title.rgrect[2..]
+            .iter()
+            .filter(|r| r.right > r.left && r.left > origin.x)
+            .map(|r| r.left)
+            .min()
+            .unwrap_or_else(|| bounds.right - 3 * GetSystemMetricsForDpi(SM_CXSIZE, dpi)),
+        bottom: origin.y,
+    };
+    let mut areas = Vec::new();
+    if EnumDisplayMonitors(
+        null_mut(),
+        null(),
+        Some(collect_work),
+        (&mut areas as *mut Vec<RECT>) as _,
+    ) == 0
+    {
+        return;
+    }
+    if let Some((x, y)) = recovery_position(bounds, caption, &areas, nearest) {
+        SetWindowPos(
+            h,
+            null_mut(),
+            x,
+            y,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
 }
 /// Logical client height available on the current monitor, or 0 if unknown.
 pub(super) unsafe fn room(h: HWND, scale: i32) -> i32 {
@@ -156,6 +253,7 @@ fn logical_room(pixels: i32, scale: i32) -> i32 {
 }
 /// Moved to a monitor of another size, or the resolution changed.
 pub(super) unsafe fn refit(h: HWND) {
+    ensure_reachable(h);
     let s = view();
     if room(h, s.scale) != s.room {
         stop_slide(h);

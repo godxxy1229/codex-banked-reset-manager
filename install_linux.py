@@ -31,7 +31,7 @@ from types import ModuleType
 from typing import Any, Iterator, Mapping, Sequence
 
 
-APP_VERSION = "3.0.0-beta.9"
+APP_VERSION = "3.0.0-beta.10"
 MINIMUM_CODEX_VERSION = (0, 144, 1)
 MANAGER_SERVICE = "codex-reset-manager-sync.service"
 MANAGER_TIMER = "codex-reset-manager-sync.timer"

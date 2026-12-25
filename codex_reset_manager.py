@@ -33,7 +33,7 @@ from typing import Any, Callable, Mapping, Protocol, Sequence
 
 
 UTC = timezone.utc
-APP_VERSION = "3.0.0-beta.9"
+APP_VERSION = "3.0.0-beta.10"
 REMOVED_BEFORE_DISPATCH = "REMOVED_BEFORE_DISPATCH"
 POLICY_SCHEMA_VERSION = 1
 MINIMUM_SCHEDULE_MARGIN_SECONDS = 600
@@ -98,9 +98,12 @@ def _ui_tone_for_text(value: object) -> str:
 
 
 NONTERMINAL_STATES = {"UNARMED", "ARMED", "WAITING", "DISPATCHING"}
+FAILED_CLI_CHECK = "PRE_DISPATCH_CLI_VALIDATION"
+FAILED_TASK_CHECK = "PRE_DISPATCH_TASK_CONTRACT"
 TRANSIENT_PRE_DISPATCH_FAILURES = {
     "PRE_DISPATCH_TIME_SYNC",
     "PRE_DISPATCH_TASK_QUERY_TIMEOUT",
+    "PRE_DISPATCH_TASK_QUERY_BUS_UNAVAILABLE",
     "PRE_DISPATCH_RPC_ERROR",
     "PRE_DISPATCH_TRANSPORT_ERROR",
 }
@@ -187,11 +190,13 @@ class PreserveActiveJobError(ManagerError):
     """A failed probe that proves no change and must not cancel the pinned job."""
 
 
-# systemd gave no answer in time. This proves neither a valid nor a changed job.
+# An unanswered query proves neither a valid nor a changed job.
 TASK_QUERY_TIMEOUT = "TASK_QUERY_TIMEOUT"
+TASK_QUERY_BUS_UNAVAILABLE = "TASK_QUERY_BUS_UNAVAILABLE"
+UNANSWERED_TASK_QUERIES = {TASK_QUERY_TIMEOUT, TASK_QUERY_BUS_UNAVAILABLE}
 # Blocks that keep the reservation. Any other block reports a real mismatch.
 RESERVATION_KEEPING_BLOCKS = {
-    "TIME_NOT_SYNCHRONIZED", "CLI_VALIDATION_FAILED", "CLI_PACKAGE_MISMATCH", TASK_QUERY_TIMEOUT
+    "TIME_NOT_SYNCHRONIZED", "CLI_VALIDATION_FAILED", "CLI_PACKAGE_MISMATCH", *UNANSWERED_TASK_QUERIES
 }
 
 
@@ -456,6 +461,16 @@ class Job:
     @property
     def pre_dispatch(self) -> bool:
         return self.phase == "preDispatch"
+
+    @property
+    def failed_before_dispatch(self) -> bool:
+        """Only the two final Linux check failures eligible for retirement."""
+        return (self.schema_version == 2 and self.state == "FAILED" and not self.armed
+                and self.pre_dispatch and self.failure_code in {FAILED_CLI_CHECK, FAILED_TASK_CHECK})
+
+    def matches_linux_timer(self) -> bool:
+        suffix = f"{self.credit_sha256[:12]}-{uuid.UUID(self.job_id).hex[:8]}"
+        return self.task_name == f"codex-reset-consume-{suffix}.timer"
 
 
 @dataclass(frozen=True)
@@ -1078,9 +1093,7 @@ class LinuxServices(RealServices):
 
     supports_approved_cli_cache = True
     _TASK_PATTERN = r"codex-reset-consume-[0-9a-f]{12}-[0-9a-f]{8}\.timer"
-    # Stay below the 25 second D-Bus limit of systemctl. Past that limit it exits
-    # with an error that looks the same as a rejected request.
-    _QUERY_TIMEOUT_SECONDS = 20
+    _BUS_RETRY_DELAYS = (0.25, 0.5)
 
     def maintain_logs(self, path: Path, now: int, rendered: str | None = None) -> bool:
         # Use the same pinned guard and lock as the one-shot jobs.
@@ -1092,25 +1105,6 @@ class LinuxServices(RealServices):
                 maintain(path, now, rendered)
                 return True
         return False
-
-    @staticmethod
-    def _systemctl_environment() -> dict[str, str]:
-        environment = os.environ.copy()
-        environment.update(
-            {
-                "LC_ALL": "C",
-                "SYSTEMD_COLORS": "0",
-                "SYSTEMD_PAGER": "cat",
-            }
-        )
-        return environment
-
-    @staticmethod
-    def _systemctl() -> str:
-        executable = shutil.which("systemctl")
-        if not executable:
-            raise ManagerError("SYSTEMD_UNAVAILABLE")
-        return executable
 
     def validate_cli(
         self,
@@ -1171,139 +1165,128 @@ class LinuxServices(RealServices):
         except Exception:
             return False
 
+    def _read_systemd(self, query: Callable[[], Any], failure: str, guard: ModuleType | None = None) -> Any:
+        """Retry a whole read-only check, discarding any partial inventory."""
+        retries = iter(self._BUS_RETRY_DELAYS)
+        while True:
+            try:
+                return query()
+            except Exception as error:
+                bus = getattr(guard, "SystemdBusUnavailableError", None)
+                if ((isinstance(bus, type) and isinstance(error, bus))
+                        or (isinstance(error, ManagerError) and error.code == TASK_QUERY_BUS_UNAVAILABLE)):
+                    delay = next(retries, None)
+                    if delay is None:
+                        raise ManagerError(TASK_QUERY_BUS_UNAVAILABLE) from error
+                    time.sleep(delay)
+                    continue
+                if isinstance(error, ManagerError):
+                    raise
+                for name, code in (
+                    ("SystemdQueryTimeoutError", TASK_QUERY_TIMEOUT),
+                    ("SystemdTriggerInProgressError", "TASK_TRIGGER_IN_PROGRESS"),
+                    ("SystemdTriggerElapsedError", "PRE_DISPATCH_TRIGGER_ELAPSED"),
+                ):
+                    kind = getattr(guard, name, None)
+                    if isinstance(kind, type) and isinstance(error, kind):
+                        raise ManagerError(code) from error
+                raise ManagerError(failure) from error
+
     def validate_task(self, job: Job) -> None:
         if not isinstance(job.task_name, str) or re.fullmatch(self._TASK_PATTERN, job.task_name) is None:
             raise ManagerError("TASK_CONTRACT_INVALID")
         guard = self._guard_module()
-        try:
+
+        def validate() -> None:
             manifest = guard._load_json(job.path)
             guard._validate_manifest(manifest)
             guard._validate_scheduled_task_contract(job.task_name, job.path, manifest)
-        except Exception as error:
-            in_progress = getattr(guard, "SystemdTriggerInProgressError", None)
-            if isinstance(in_progress, type) and isinstance(error, in_progress):
-                raise ManagerError("TASK_TRIGGER_IN_PROGRESS") from error
-            elapsed = getattr(guard, "SystemdTriggerElapsedError", None)
-            if isinstance(elapsed, type) and isinstance(error, elapsed):
-                raise ManagerError("PRE_DISPATCH_TRIGGER_ELAPSED") from error
-            timed_out = getattr(guard, "SystemdQueryTimeoutError", None)
-            if isinstance(timed_out, type) and isinstance(error, timed_out):
-                raise ManagerError(TASK_QUERY_TIMEOUT) from error
-            raise ManagerError("TASK_CONTRACT_INVALID") from error
+
+        self._read_systemd(validate, "TASK_CONTRACT_INVALID", guard)
 
     def consume_tasks(self) -> Sequence[ScheduledTask]:
-        systemctl = self._systemctl()
-        environment = self._systemctl_environment()
-        try:
-            inventory_commands = (
-                [
-                    systemctl,
-                    "--user",
-                    "list-unit-files",
-                    "--type=timer",
-                    "--no-legend",
-                    "--no-pager",
-                    "--plain",
-                ],
-                [
-                    systemctl,
-                    "--user",
-                    "list-units",
-                    "--all",
-                    "--type=timer",
-                    "--no-legend",
-                    "--no-pager",
-                    "--plain",
-                ],
-            )
-            names: set[str] = set()
-            for command in inventory_commands:
+        # The pinned runtimeGuard may predate this manager during an upgrade.
+        # Keep inventory reads independent of its internal API.
+        return self._read_systemd(self._consume_tasks_once, "TASK_ENUMERATION_FAILED")
+
+    def _consume_tasks_once(self) -> list[ScheduledTask]:
+        systemctl = shutil.which("systemctl")
+        if not systemctl:
+            raise ManagerError("SYSTEMD_UNAVAILABLE")
+        environment = dict(os.environ, LC_ALL="C", SYSTEMD_COLORS="0", SYSTEMD_PAGER="cat")
+
+        def query(*arguments: str) -> str:
+            try:
                 completed = subprocess.run(
-                    command,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=self._QUERY_TIMEOUT_SECONDS,
-                    check=False,
-                    env=environment,
-                    creationflags=WINDOWLESS_SUBPROCESS_FLAGS,
+                    [systemctl, "--user", *arguments], capture_output=True, text=True,
+                    encoding="utf-8", errors="strict", timeout=20, check=False,
+                    env=environment, creationflags=WINDOWLESS_SUBPROCESS_FLAGS,
                 )
-                if completed.returncode != 0:
+            except subprocess.TimeoutExpired as error:
+                if error.stdout or error.stderr:
+                    raise ManagerError("TASK_ENUMERATION_FAILED") from error
+                raise ManagerError(TASK_QUERY_TIMEOUT) from error
+            # Match the guard's allowlist only on a failed, entirely unanswered read.
+            if (completed.returncode == 1 and completed.stdout == ""
+                    and re.fullmatch(
+                        r"Failed to connect to (?:bus|user scope bus via local transport): "
+                        r"(?:Connection refused|Connection reset by peer|Connection timed out)\n?",
+                        completed.stderr,
+                    )):
+                raise ManagerError(TASK_QUERY_BUS_UNAVAILABLE)
+            if completed.returncode != 0 or completed.stderr:
+                raise ManagerError("TASK_ENUMERATION_FAILED")
+            return completed.stdout
+
+        unit_files: dict[str, str] = {}
+        loaded: dict[str, str] = {}
+        options = ["--type=timer", "--no-legend", "--no-pager", "--plain", "--full"]
+        for command in (["list-unit-files"], ["list-units", "--all"]):
+            files = command[0] == "list-unit-files"
+            observed = unit_files if files else loaded
+            for line in query(*command, *options).splitlines():
+                fields = line.split()
+                if not fields:
+                    continue
+                name = fields[0]
+                if not name.endswith(".timer") or len(fields) < (2 if files else 4):
                     raise ManagerError("TASK_ENUMERATION_FAILED")
-                observed_in_command: set[str] = set()
-                for line in completed.stdout.splitlines():
-                    fields = line.split()
-                    if not fields:
-                        continue
-                    name = fields[0]
-                    if not (
-                        name.startswith("codex-reset-consume-")
-                        and name.endswith(".timer")
-                    ):
-                        continue
-                    if (
-                        re.fullmatch(self._TASK_PATTERN, name) is None
-                        or name in observed_in_command
-                    ):
-                        raise ManagerError("TASK_ENUMERATION_FAILED")
-                    observed_in_command.add(name)
-                    names.add(name)
-            tasks: list[ScheduledTask] = []
-            ordered = sorted(names)
-            for start in range(0, len(ordered), 64):
-                batch = ordered[start:start + 64]
-                state = subprocess.run(
-                    [
-                        systemctl,
-                        "--user",
-                        "show",
-                        "--no-pager",
-                        "--property=Id",
-                        "--property=UnitFileState",
-                        "--property=ActiveState",
-                        *batch,
-                    ],
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=self._QUERY_TIMEOUT_SECONDS,
-                    check=False,
-                    env=environment,
-                    creationflags=WINDOWLESS_SUBPROCESS_FLAGS,
-                )
-                if state.returncode != 0:
+                if not name.startswith("codex-reset-consume-"):
+                    continue
+                if (not re.fullmatch(self._TASK_PATTERN, name) or name in observed
+                        or (files and fields[1] not in {"enabled", "disabled"})
+                        or (not files and (fields[1] != "loaded"
+                                           or fields[2] not in {"active", "inactive", "failed"}))):
                     raise ManagerError("TASK_ENUMERATION_FAILED")
-                # systemctl separates units with blank lines. Match by Id,
-                # never by output order, and reject partial or aliased replies.
-                observed: dict[str, bool] = {}
-                for block in state.stdout.rstrip("\n").split("\n\n"):
-                    properties: dict[str, str] = {}
-                    for line in block.splitlines():
-                        key, sep, value = line.partition("=")
-                        if not sep or key in properties:
-                            raise ManagerError("TASK_ENUMERATION_FAILED")
-                        properties[key] = value
-                    if set(properties) != {"Id", "UnitFileState", "ActiveState"}:
+                observed[name] = fields[1] if files else fields[2]
+
+        # Match by Id rather than response order and reject aliased or partial replies.
+        tasks: list[ScheduledTask] = []
+        ordered = sorted(unit_files.keys() | loaded.keys())
+        for start in range(0, len(ordered), 64):
+            batch = ordered[start:start + 64]
+            output = query("show", "--no-pager", "--property=Id", "--property=UnitFileState",
+                           "--property=ActiveState", *batch)
+            states: dict[str, bool] = {}
+            for block in output.removesuffix("\n").split("\n\n"):
+                properties: dict[str, str] = {}
+                for line in block.splitlines():
+                    key, sep, value = line.partition("=")
+                    if not sep or key in properties:
                         raise ManagerError("TASK_ENUMERATION_FAILED")
-                    name = properties["Id"]
-                    unit_state = properties["UnitFileState"]
-                    active_state = properties["ActiveState"]
-                    if (name in observed or unit_state not in {"enabled", "disabled"}
-                            or active_state not in {"active", "inactive", "failed"}):
-                        raise ManagerError("TASK_ENUMERATION_FAILED")
-                    observed[name] = unit_state == "enabled" or active_state == "active"
-                if set(observed) != set(batch):
+                    properties[key] = value
+                if set(properties) != {"Id", "UnitFileState", "ActiveState"}:
                     raise ManagerError("TASK_ENUMERATION_FAILED")
-                tasks.extend(ScheduledTask(name, observed[name]) for name in batch)
-            return tasks
-        except ManagerError:
-            raise
-        except subprocess.TimeoutExpired as error:
-            raise ManagerError(TASK_QUERY_TIMEOUT) from error
-        except OSError as error:
-            raise ManagerError("TASK_ENUMERATION_FAILED") from error
+                name = properties["Id"]
+                unit, active = properties["UnitFileState"], properties["ActiveState"]
+                if (name in states or unit != unit_files.get(name)
+                        or active != loaded.get(name, "inactive")):
+                    raise ManagerError("TASK_ENUMERATION_FAILED")
+                states[name] = unit == "enabled" or active == "active"
+            if set(states) != set(batch):
+                raise ManagerError("TASK_ENUMERATION_FAILED")
+            tasks.extend(ScheduledTask(name, states[name]) for name in batch)
+        return tasks
 
     def disable_task(self, task_name: str) -> None:
         if not isinstance(task_name, str) or re.fullmatch(self._TASK_PATTERN, task_name) is None:
@@ -1318,17 +1301,25 @@ class LinuxServices(RealServices):
     def verify_retired(self, job: Job) -> None:
         """A disabled timer alone does not prove its service has stopped."""
         guard = self._guard_module()
-        try:
+
+        def verify() -> None:
+            if job.failed_before_dispatch:
+                validator = getattr(guard, "_validate_retired_systemd_task_contract", None)
+                if not callable(validator):
+                    raise ManagerError("GUARD_RUNTIME_OUTDATED")
+                validator(job.task_name, job.path, guard._load_json(job.path))
+                return
             timer, service = guard._systemd_unit_names(job.task_name)
             timer_state = guard._systemd_show(timer, {"Id", "UnitFileState", "ActiveState"})
             service_state = guard._systemd_show(service, {"Id", "ActiveState", "MainPID"})
-        except Exception as error:
-            raise ManagerError("DISARM_FAILED") from error
-        if (timer_state["Id"] != timer or timer_state["UnitFileState"] != "disabled"
-                or timer_state["ActiveState"] not in {"inactive", "failed"}
-                or service_state["Id"] != service or service_state["MainPID"] != "0"
-                or service_state["ActiveState"] not in {"inactive", "failed"}):
-            raise ManagerError("DISARM_FAILED")
+            if (timer_state["Id"] != timer or timer_state["UnitFileState"] != "disabled"
+                    or timer_state["ActiveState"] not in {"inactive", "failed"}
+                    or service_state["Id"] != service or service_state["MainPID"] != "0"
+                    or service_state["ActiveState"] not in {"inactive", "failed"}):
+                raise ManagerError("DISARM_FAILED")
+
+        failure = "TASK_CONTRACT_INVALID" if job.failed_before_dispatch else "DISARM_FAILED"
+        self._read_systemd(verify, failure, guard)
 
     def create_child(
         self,
@@ -1965,6 +1956,13 @@ class Controller:
         referenced: Job | None = None
         if policy["currentJob"] is not None:
             referenced = self._ref_job(policy, jobs)
+            if (isinstance(self.services, LinuxServices) and referenced is not None
+                    and referenced.failed_before_dispatch):
+                # A legacy active manifest must not replace the failed reference.
+                if active:
+                    raise ManagerError("MULTIPLE_ACTIVE_JOBS")
+                if referenced.account_sha256 != policy["accountEmailSha256"]:
+                    raise ManagerError("ACCOUNT_CHANGED")
         if active:
             candidate = active[0]
             if (candidate.schema_version == 3 or candidate.path.name.startswith("managed-")) and (
@@ -1989,7 +1987,9 @@ class Controller:
             return candidate
         return referenced
 
-    def _validate_task_inventory(self, jobs: Sequence[Job], *, repair: bool = True) -> None:
+    def _validate_task_inventory(
+        self, jobs: Sequence[Job], *, repair: bool = True, retired: Job | None = None
+    ) -> None:
         """Require a one-to-one match between enabled consume tasks and live jobs.
 
         Disabled tasks are immutable audit records and are intentionally
@@ -2007,6 +2007,8 @@ class Controller:
             and sorted(enabled_names) == sorted(expected_names)
         )
         if valid:
+            if retired and sum(task.name == retired.task_name for task in tasks) != 1:
+                raise ManagerError("TASK_INVENTORY_MISMATCH")
             return
         if repair:
             for task in enabled:
@@ -2220,6 +2222,8 @@ class Controller:
         policy: dict[str, Any],
         job: Job,
         credits: Sequence[Credit],
+        *,
+        explicit_enable: bool = False,
     ) -> bool:
         """Return True when the terminal job's succession barrier has cleared."""
         policy["lastResult"] = {
@@ -2252,6 +2256,23 @@ class Controller:
             )
             return self._verified_now() >= job.expires_at and current is None
         if job.state == "FAILED":
+            if isinstance(self.services, LinuxServices) and job.failed_before_dispatch:
+                # A fresh CLI, clock, account and complete inventory were checked
+                # by this sync. Never retry this credit, even with a new job ID.
+                if (current is not None or self._verified_now() < job.expires_at
+                        or (job.failure_code == FAILED_TASK_CHECK and not explicit_enable)):
+                    raise ManagerError(job.failure_code)
+                marker = job.path.with_suffix(".json.cancel")
+                if (not job.matches_linux_timer() or job.path.parent != self.manifest_dir
+                        or job.account_sha256 != policy["accountEmailSha256"]
+                        or marker.exists() or marker.is_symlink()):
+                    raise ManagerError("TASK_CONTRACT_INVALID")
+                self.services.verify_retired(job)
+                self._validate_task_inventory([job], repair=False, retired=job)
+                if _read_job(job.path) != job or marker.exists() or marker.is_symlink():
+                    raise ManagerError("TASK_CONTRACT_INVALID")
+                self._quarantine_credit(policy, job, job.failure_code)
+                return True
             if (job.pre_dispatch and job.schema_version >= 2 and not job.armed
                     and job.failure_code == REMOVED_BEFORE_DISPATCH
                     and job.account_sha256 == policy["accountEmailSha256"]
@@ -2392,16 +2413,18 @@ class Controller:
         self._log("scheduled", expiresAtUtc=_utc_text(child.expires_at))
         return child
 
-    def _sync_locked(self, policy: dict[str, Any], jobs: Sequence[Job]) -> dict[str, Any]:
+    def _sync_locked(
+        self, policy: dict[str, Any], jobs: Sequence[Job], *, explicit_enable: bool = False
+    ) -> dict[str, Any]:
         current = self._adopt(policy, jobs)
-        inventory_timeout: ManagerError | None = None
+        inventory_error: ManagerError | None = None
         try:
             self._validate_task_inventory(jobs)
         except ManagerError as error:
-            if error.code != TASK_QUERY_TIMEOUT or current is None or current.terminal:
+            if error.code not in UNANSWERED_TASK_QUERIES or current is None or current.terminal:
                 raise
             # The task check below can still prove a real change from the unit files.
-            inventory_timeout = error
+            inventory_error = error
 
         # Check the task first. Probe a separate, older pinned binary only
         # when global validation fails or the verified global pin differs.
@@ -2411,9 +2434,13 @@ class Controller:
             try:
                 self.services.validate_task(current)
             except ManagerError as error:
-                if error.code == TASK_QUERY_TIMEOUT:
+                if error.code in UNANSWERED_TASK_QUERIES:
+                    if inventory_error and inventory_error.code == TASK_QUERY_BUS_UNAVAILABLE:
+                        raise PreserveActiveJobError(inventory_error.code) from inventory_error
                     raise PreserveActiveJobError(error.code) from error
                 if error.code == "TASK_TRIGGER_IN_PROGRESS":
+                    if inventory_error and inventory_error.code == TASK_QUERY_BUS_UNAVAILABLE:
+                        raise PreserveActiveJobError(inventory_error.code) from inventory_error
                     self._save_policy(policy)
                     return self._status_from(
                         policy,
@@ -2442,10 +2469,10 @@ class Controller:
                     "warning",
                 )
                 current = None
-        if inventory_timeout is not None:
+        if inventory_error is not None:
             if current is None:
-                raise inventory_timeout
-            raise PreserveActiveJobError(inventory_timeout.code) from inventory_timeout
+                raise inventory_error
+            raise PreserveActiveJobError(inventory_error.code) from inventory_error
         if not policy["enabled"]:
             self._save_policy(policy)
             return self._status_from(policy, current, time_state="unknown")
@@ -2479,7 +2506,7 @@ class Controller:
             return self._status_from(policy, current, time_state=time_state, reservation="waiting")
 
         if current is not None and current.terminal:
-            if not self._terminal_reconciled(policy, current, credits):
+            if not self._terminal_reconciled(policy, current, credits, explicit_enable=explicit_enable):
                 self._save_policy(policy)
                 return self._status_from(policy, current, time_state=time_state, reservation="waiting")
             # Quarantine may have been added while reconciling.
@@ -2631,8 +2658,9 @@ class Controller:
                             self.services.disarm(active_job)
                 previous = policy["blocked"]["code"] if policy["blocked"] else None
                 # No answer is weaker evidence than a mismatch that was found before.
-                if (error.code != TASK_QUERY_TIMEOUT or previous is None
-                        or previous in RESERVATION_KEEPING_BLOCKS):
+                if (error.code not in UNANSWERED_TASK_QUERIES or previous is None
+                        or (previous in RESERVATION_KEEPING_BLOCKS
+                            and previous != TASK_QUERY_BUS_UNAVAILABLE)):
                     self._block(policy, error.code)
                 self._save_policy(policy)
                 return self._status_from(policy, preserved, time_state=(
@@ -2670,7 +2698,7 @@ class Controller:
             # Persist consent while controller+dispatch locks still serialize
             # the transition; a later failure is written back as blocked.
             self._save_policy(policy)
-            return self._sync_locked(policy, jobs)
+            return self._sync_locked(policy, jobs, explicit_enable=True)
 
         return self._mutating_operation(action)
 
@@ -2693,11 +2721,18 @@ class Controller:
             # crash-safe terminal INDETERMINATE sentinel while it retains the
             # raw ID in memory. Request cancellation for the referenced job
             # even though its persisted state already looks terminal.
-            if current is not None:
+            failed_check = (isinstance(self.services, LinuxServices) and current is not None
+                            and current.failed_before_dispatch)
+            if failed_check:
+                # These final failures cannot send. Keep the timer stopped without
+                # fabricating a pending cancellation on an already finished job.
+                if current.matches_linux_timer():
+                    self.services.disable_task(current.task_name)
+            elif current is not None:
                 cancellation_targets[current.job_id] = current
             for job in cancellation_targets.values():
                 self.services.disarm(job)
-            if len(active) == 1:
+            if len(active) == 1 and not failed_check:
                 current = active[0]
                 with contextlib.suppress(ManagerError):
                     current = _read_job(active[0].path)
@@ -2707,7 +2742,7 @@ class Controller:
                     "state": current.state if current.terminal else "CANCEL_REQUESTED",
                     "atUtc": _utc_text(self.now()),
                     "expiresAtUtc": _utc_text(current.expires_at),
-                    "failureCode": None,
+                    "failureCode": current.failure_code if failed_check else None,
                 }
             self._save_policy(policy)
             self._notify_once(
@@ -2827,7 +2862,7 @@ class Controller:
         else:
             automation = "paused"
         if reservation is None:
-            if (blocked_code == TASK_QUERY_TIMEOUT and current is not None and not current.terminal
+            if (blocked_code in UNANSWERED_TASK_QUERIES and current is not None and not current.terminal
                     and current.armed and current.pre_dispatch
                     and self.now() < current.expires_at - 15):
                 reservation = "verifying"
@@ -2887,10 +2922,18 @@ ERROR_MESSAGES = {
     TASK_QUERY_TIMEOUT: (
         "systemd did not answer in time. Any existing reservation is kept and will be checked again."
     ),
+    TASK_QUERY_BUS_UNAVAILABLE: (
+        "The systemd user bus could not be reached. The reservation needs verification before use."
+    ),
+    FAILED_TASK_CHECK: (
+        "The previous job failed a safety check. After it expires, check the units and run "
+        "'codex-reset-manager enable' to verify them again."
+    ),
     "INSUFFICIENT_LEAD_TIME": "There is not enough time left to schedule this reset safely.",
     "LIVE_DISPATCH_ACTIVE": "A usage limit reset is being used now. Try again shortly.",
     "CONTROLLER_BUSY": "Another manager check is already running.",
     "SYSTEMD_UNAVAILABLE": "The systemd user manager is unavailable.",
+    "GUARD_RUNTIME_OUTDATED": "Update the Linux installation to verify the previous failed job.",
     "UI_UNAVAILABLE_ON_LINUX": "The manager UI is not available on Linux.",
 }
 

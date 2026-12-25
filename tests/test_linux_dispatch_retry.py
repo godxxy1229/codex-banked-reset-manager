@@ -477,6 +477,65 @@ class TaskQueryTimeoutTests(LinuxRunCase):
         self.assertEqual(self.outcome(), ("FAILED", "preDispatch", "PRE_DISPATCH_TASK_QUERY_TIMEOUT"))
         self.assertIn(self.outcome()[2], manager.TRANSIENT_PRE_DISPATCH_FAILURES)
 
+    def test_bus_outage_requires_fresh_inventory_and_live_identity_before_dispatch(self) -> None:
+        self.block("TASK_QUERY_BUS_UNAVAILABLE")
+        name = self.manifest()["task"]["name"]
+        listed = f"{name} enabled enabled\n"
+        loaded = f"{name} loaded active running test\n"
+        self.answers = [guard.SystemdBusUnavailableError(), None]
+        with mock.patch.object(guard, "_systemd_query", side_effect=[
+            listed, guard.SystemdBusUnavailableError(), listed, loaded, listed, loaded
+        ]) as query:
+            self.assertEqual(self.run_live(self.server, self.clock).state, "SUCCEEDED")
+        self.assertEqual([call.args[0][0] for call in query.call_args_list],
+                         ["list-unit-files", "list-units"] * 3)
+        self.assertEqual(self.checks[:6], ["cli", "cli", "task", "cli", "task", "time"])
+        self.assertEqual(self.clock.sleeps, [0.25, 0.5])
+        self.assertEqual((self.server.connections, len(self.server.consumed)), (1, 1))
+
+    def test_persistent_bus_outage_is_bounded_and_never_opens_a_connection(self) -> None:
+        self.block("TASK_QUERY_BUS_UNAVAILABLE")
+        failed = subprocess.CompletedProcess([], 1, "", "Failed to connect to bus: Connection refused")
+        with (mock.patch.object(guard, "_systemctl_user", return_value=failed) as query,
+              self.assertRaises(guard.SafetyCheckError)):
+            self.run_live(self.server, self.clock)
+        self.assertEqual(query.call_count, 3)
+        self.assertEqual(self.clock.sleeps, [0.25, 0.5])
+        self.assertEqual((self.server.connections, self.server.consumed), (0, []))
+        self.assertEqual(self.outcome(), ("FAILED", "preDispatch", "PRE_DISPATCH_TASK_QUERY_BUS_UNAVAILABLE"))
+        self.assertIn(self.outcome()[2], manager.TRANSIENT_PRE_DISPATCH_FAILURES)
+
+    def test_bus_recovery_rejects_missing_partial_or_additional_live_timers(self) -> None:
+        name = self.manifest()["task"]["name"]
+        other = "codex-reset-consume-fedcba987654-01234567.timer"
+        listed = f"{name} enabled enabled\n"
+        loaded = f"{name} loaded active running test\n"
+        for replies in (
+            [""], [name], [listed + listed], [listed + f"{other} enabled enabled\n"],
+            [listed, ""], [listed, f"{name} loaded active"],
+            [listed, loaded + f"{other} loaded active waiting orphan\n"],
+        ):
+            self.path = write_job(self.root)
+            self.block("TASK_QUERY_BUS_UNAVAILABLE")
+            with (self.subTest(replies=replies),
+                  mock.patch.object(guard, "_systemd_query", side_effect=replies),
+                  self.assertRaises(guard.SafetyCheckError)):
+                self.run_live(self.server, self.clock)
+            self.assertEqual(self.outcome()[2], "PRE_DISPATCH_TASK_CONTRACT")
+            self.assertEqual((self.server.connections, self.clock.sleeps), (0, []))
+
+    def test_bus_retry_observes_cutoff_and_cancellation(self) -> None:
+        self.lasting = guard.SystemdBusUnavailableError()
+        self.clock = Clock(CUTOFF - 0.125)
+        with self.assertRaises(guard.SafetyCheckError):
+            self.run_live(self.server, self.clock)
+        self.assertEqual(self.clock.now(), CUTOFF)
+        self.assertEqual(self.checks.count("task"), 1)
+        self.path = write_job(self.root)
+        self.clock = Clock(PROCESS, lambda _: guard._request_cancellation(self.path, self.manifest()))
+        self.assertEqual(self.run_live(self.server, self.clock).state, "DISARMED")
+        self.assertEqual(self.server.connections, 0)
+
     def test_answer_at_the_cutoff_is_too_late(self) -> None:
         for late, state in ((-1, "SUCCEEDED"), (0, "NO_ACTION")):
             with self.subTest(late=late):

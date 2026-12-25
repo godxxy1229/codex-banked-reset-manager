@@ -17,6 +17,7 @@ from unittest import mock
 
 import codex_reset_guard as guard
 import install_linux
+from tests.test_manager import credit, set_terminal, write_manifest
 
 
 VERSION = "0.144.3"
@@ -658,6 +659,81 @@ NoNewPrivileges=yes
                 require_live_identity=True,
             )
 
+    def test_failed_job_requires_unchanged_files_and_stopped_loaded_units(self) -> None:
+        expiry = guard._parse_iso_utc(self.manifest["schedule"]["triggerAtUtc"]) + 345
+        path = write_manifest(self.root, credit("retired", expiry), schema=2)
+        set_terminal(path, "FAILED", failure_code=guard.FAILURE_PRE_DISPATCH_TASK)
+        manifest = guard._load_json(path)
+        manifest["task"]["name"] = TIMER
+        overrides = {}
+
+        def show(name, properties):
+            values = self.show(name, properties - {"Id"})
+            values.update(Id=name, ActiveState="inactive")
+            if name == TIMER:
+                values.update(UnitFileState="disabled")
+            else:
+                values.update(MainPID="0", ActiveState="failed")
+            values.update(overrides.get(name, {}))
+            return values
+
+        def verify():
+            guard._validate_retired_systemd_task_contract(TIMER, path, manifest)
+
+        patches = self.patches()
+        with (patches[0], patches[1], patches[2], patches[4], patches[5],
+              mock.patch.object(guard, "_systemd_show", side_effect=show),
+              mock.patch.object(guard, "_systemd_query", return_value="") as query):
+            verify()
+            for name, change in (
+                (TIMER, {"Id": "other.timer"}), (TIMER, {"UnitFileState": "enabled"}),
+                (TIMER, {"ActiveState": "active"}), (TIMER, {"NeedDaemonReload": "yes"}),
+                (self.service_name, {"MainPID": "42"}), (self.service_name, {"ActiveState": "activating"}),
+                (self.service_name, {"DropInPaths": "/tmp/override.conf"}),
+                (self.service_name, {"FragmentPath": str(self.root / "other")}),
+                (self.service_name, {"LoadState": "not-found"}),
+            ):
+                overrides = {name: change}
+                with self.subTest(change=change), self.assertRaises(guard.GuardError):
+                    verify()
+            overrides = {}
+            query.return_value = "codex-reset-consume-abcdef123456-abcdef12.service loaded activating start\n"
+            with self.assertRaisesRegex(guard.GuardError, "unexpected systemd consume service"):
+                verify()
+            query.return_value = ""
+            self.service_text = self.service_text.replace("--live", "--other")
+            self.write_units()
+            with self.assertRaisesRegex(guard.GuardError, "command changed"):
+                verify()
+
+    def test_older_immutable_runner_is_evidence_only_for_retired_jobs(self) -> None:
+        runners = self.root / "runners"
+        runners.mkdir()
+        new = runners / ("codex_reset_guard-" + "a" * 64 + ".py")
+        digest = next(iter(guard._RETIRED_GUARD_DIGESTS))
+        old = runners / f"codex_reset_guard-{digest}.py"
+        runner = Path(guard.__file__).resolve()
+        self.service_text = self.service_text.replace(
+            shlex.quote(str(runner)), shlex.quote(str(old))
+        ).replace(str(runner.parent.parent), str(self.root))
+        self.write_units()
+        patches = self.patches()
+        with (patches[2], patches[4], patches[5], mock.patch.object(guard, "__file__", str(new)),
+              mock.patch.object(guard, "_validate_safe_linux_path") as safe,
+              mock.patch.object(guard, "_sha256_file", return_value=digest) as sha):
+            guard._validate_systemd_task_files(TIMER, self.manifest_path, self.manifest, retired=True)
+            safe.assert_called_once_with(old, label="retired guard", directory=False)
+            sha.assert_called_once_with(old)
+            with self.assertRaisesRegex(guard.GuardError, "command changed"):
+                guard._validate_systemd_task_files(TIMER, self.manifest_path, self.manifest)
+            sha.return_value = "b" * 64
+            with self.assertRaisesRegex(guard.GuardError, "content changed"):
+                guard._validate_systemd_task_files(TIMER, self.manifest_path, self.manifest, retired=True)
+            self.service_text = self.service_text.replace(digest, "b" * 64)
+            self.write_units()
+            with self.assertRaisesRegex(guard.GuardError, "path changed"):
+                guard._validate_systemd_task_files(TIMER, self.manifest_path, self.manifest, retired=True)
+
     def test_real_installer_output_matches_guard_contract(self) -> None:
         runner = Path(guard.__file__).resolve()
         layout = install_linux.Layout(
@@ -1131,6 +1207,36 @@ NoNewPrivileges=yes
         error = validate(TIMER, subprocess.TimeoutExpired("systemctl", 20))
         self.assertNotIsInstance(error, guard.SystemdQueryTimeoutError)
         self.assertIn("command changed", str(error))
+
+    def test_user_bus_classification_excludes_bad_commands_permissions_and_partial_output(self) -> None:
+        bus = "Failed to connect to bus: Connection refused\n"
+        with (mock.patch.object(guard, "_is_linux", return_value=True),
+              mock.patch.object(guard, "_assert_supported_linux_host"),
+              mock.patch.object(guard.shutil, "which", return_value="systemctl"),
+              mock.patch.object(guard.subprocess, "run") as run):
+            for status, output, stderr, transient in (
+                (1, "", bus, True),
+                (1, "", "Failed to connect to user scope bus via local transport: Connection timed out", True),
+                (1, "", "Failed to connect to bus: Permission denied", False),
+                (1, "", "Failed to connect to bus: No such file or directory", False),
+                (1, "", "Failed to query unit: Connection refused", False),
+                (1, "", bus + "Access denied", False),
+                (1, "Id=partial", bus, False), (2, "", bus, False),
+                (0, "Id=partial", bus, False), (0, "Id=unit\ninvalid", "", False),
+            ):
+                run.return_value = subprocess.CompletedProcess([], status, output, stderr)
+                with self.subTest(stderr=stderr), self.assertRaises(guard.GuardError) as raised:
+                    guard._systemd_show(TIMER, {"Id"})
+                self.assertEqual(isinstance(raised.exception, guard.SystemdBusUnavailableError), transient)
+            run.side_effect = subprocess.TimeoutExpired("systemctl", 20, output=b"Id=partial")
+            with self.assertRaises(guard.GuardError) as raised:
+                guard._systemd_show(TIMER, {"Id"})
+            self.assertNotIsInstance(raised.exception, guard.SystemdQueryTimeoutError)
+            run.reset_mock(side_effect=True)
+            run.return_value = subprocess.CompletedProcess([], 1, "", bus)
+            self.assertFalse(guard._disable_task_best_effort(TIMER))
+            self.assertEqual(run.call_count, 1)
+            self.assertEqual(run.call_args.args[0][2], "disable")
 
     def test_unescaped_percent_specifier_is_rejected(self) -> None:
         with self.assertRaisesRegex(guard.GuardError, "percent specifier"):

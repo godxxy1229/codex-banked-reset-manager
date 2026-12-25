@@ -587,6 +587,10 @@ pub(super) unsafe fn exercise(h: HWND) {
     action(h, 2);
     assert!(view().on());
     let original = view().data;
+    edit(|v| v.complete_command("pause", Some("BUSY"), original.clone()));
+    localized_snapshots(h, "pause-failed");
+    assert_eq!(view().effective(), "pauseFailed");
+    edit(|v| v.failure = None);
     for (name, data) in [
         (
             "short-lead",
@@ -750,6 +754,9 @@ pub(super) unsafe fn exercise(h: HWND) {
         assert_eq!(view().setup_hint(), view().t(hint));
         assert_eq!(view().primary(), view().t("update"));
     }
+    edit(|v| v.data = json!({"ready":true, "migration":true, "repairRunner":true}));
+    localized_snapshots(h, "setup-runner");
+    assert_eq!(view().setup_hint(), view().t("repairRunner"));
     edit(|v| {
         v.msg = "MIGRATION";
         v.data = json!({"interrupted":true});
@@ -859,25 +866,323 @@ fn tray_pause_follows_the_reread_policy() {
             data: sample(),
             ..View::default()
         };
-        s.pause_completed(Some("BUSY"));
+        s.complete_command("pause", Some("BUSY"), sample());
         assert_eq!(s.effective(), "pauseFailed");
         assert!(s.tooltip().contains(tr(l, "pauseFailed")));
         assert_eq!(s.detail_code(), Some("BUSY"));
-        s.data = json!({"enabled":false});
-        s.pause_completed(Some("TASK"));
+        s.complete_command("pause", Some("TASK"), json!({"enabled":false}));
         assert_eq!(s.effective(), "pausePartial");
         assert!(s.tooltip().contains(tr(l, "pausePartial")));
-        s.pause_completed(None);
+        s.complete_command("pause", None, json!({"enabled":false}));
         assert!(s.tooltip().contains(tr(l, "off")));
         s.msg = "ok";
         assert_eq!(
             s.tooltip(),
             format!("Codex · {} · {}", tr(l, "off"), tr(l, "ok"))
         );
-        s.data = json!({"blocked":"READ"});
-        s.pause_completed(None);
+        s.complete_command("pause", None, json!({"blocked":"READ"}));
         assert_eq!(s.effective(), "pauseUnknown");
         assert!(s.tooltip().contains(tr(l, "pauseUnknown")));
+    }
+}
+
+#[test]
+fn taskbar_recreation_reuses_a_surviving_icon_without_replaying_notice() {
+    for (add, modify, expected) in [
+        (true, false, vec![NIM_ADD]),
+        (false, true, vec![NIM_ADD, NIM_MODIFY]),
+        (false, false, vec![NIM_ADD, NIM_MODIFY]),
+    ] {
+        let mut requests = Vec::new();
+        let mut icon: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+        icon.uID = 1;
+        let ok = send_icon(&mut icon, false, false, None, |mode, n| {
+            requests.push(mode);
+            assert_eq!(n.uID, 1);
+            assert_eq!(n.uFlags & NIF_INFO, 0);
+            if mode == NIM_ADD { add } else { modify }
+        });
+        assert_eq!(ok, add || modify);
+        assert_eq!(requests, expected);
+    }
+    let mut icon = unsafe { std::mem::zeroed() };
+    let mut requests = Vec::new();
+    assert!(send_icon(
+        &mut icon,
+        false,
+        false,
+        Some("test"),
+        |mode, n| {
+            requests.push((mode, n.uFlags & NIF_INFO != 0));
+            mode == NIM_MODIFY
+        }
+    ));
+    assert_eq!(
+        requests,
+        [(NIM_ADD, false), (NIM_MODIFY, false), (NIM_MODIFY, true)]
+    );
+}
+
+#[test]
+fn hidden_window_beyond_virtual_desktop_can_be_recovered_without_showing_it() {
+    unsafe {
+        // This private, hidden system control never runs the manager procedure.
+        let edge = GetSystemMetrics(SM_XVIRTUALSCREEN) + GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        let h = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            wide("STATIC").as_ptr(),
+            null(),
+            STYLE,
+            edge + 500,
+            80,
+            470,
+            300,
+            null_mut(),
+            null_mut(),
+            GetModuleHandleW(null()),
+            null(),
+        );
+        assert!(!h.is_null());
+        let mut bounds = std::mem::zeroed();
+        assert_ne!(GetWindowRect(h, &mut bounds), 0);
+        assert!(bounds.left >= edge);
+        let work = access::work_area(h).unwrap();
+        access::ensure_reachable(h);
+        assert_ne!(GetWindowRect(h, &mut bounds), 0);
+        assert!(bounds.left >= work.left && bounds.left < work.right);
+        assert!(bounds.top >= work.top && bounds.top < work.bottom);
+        assert_eq!(IsWindowVisible(h), 0);
+        assert_ne!(GetForegroundWindow(), h);
+        DestroyWindow(h);
+    }
+}
+
+#[test]
+fn hidden_command_failure_is_silent_and_not_replayed_by_the_watcher() {
+    for (op, code, data, retry) in [
+        ("pause", "BUSY", sample(), TRAY_PAUSE),
+        (
+            "check",
+            "ACCOUNT",
+            json!({"enabled":true,"blocked":"ACCOUNT"}),
+            TRAY_CHECK,
+        ),
+        (
+            "enable",
+            "ACCOUNT",
+            json!({"enabled":false,"blocked":"ACCOUNT"}),
+            TRAY_ENABLE,
+        ),
+        (
+            "finishPause",
+            "TASK",
+            json!({"enabled":false,"pausePending":true}),
+            TRAY_CLEANUP,
+        ),
+    ] {
+        let mut s = View {
+            l: 1,
+            ..View::default()
+        };
+        s.complete_command(op, Some(code), data.clone());
+        assert_eq!(s.detail_code(), Some(code));
+        assert_eq!(s.command_notice(false), None);
+        let notice = s.command_notice(true).unwrap();
+        if op == "pause" {
+            assert_eq!(
+                notice,
+                "일시정지하지 못했습니다. 자동 사용이 켜져 있습니다."
+            );
+        }
+        let header = s.tray_status().unwrap();
+        assert_eq!(s.retry_id(), Some(retry));
+        assert_eq!(s.tray_command(retry), Some(op));
+        assert!(s.tray_label(retry, "test").starts_with("다시 시도"));
+        let mut requests = 0;
+        let mut send = |mode, n: &NOTIFYICONDATAW| {
+            assert_eq!(mode, NIM_MODIFY);
+            if n.uFlags & NIF_INFO != 0 {
+                assert_ne!(n.dwInfoFlags & NIIF_NOSOUND, 0);
+                requests += 1;
+            }
+            true
+        };
+        let mut icon = unsafe { std::mem::zeroed() };
+        assert!(send_icon(&mut icon, true, false, Some(&notice), &mut send));
+        for extra in [Value::Null, json!(true)] {
+            let old = s.clone();
+            let mut update = data.clone();
+            update["windowClosed"] = extra;
+            s.observe(update);
+            let mut icon = unsafe { std::mem::zeroed() };
+            assert!(send_icon(&mut icon, true, false, s.notice(&old), &mut send));
+            assert_eq!(s.tray_status().as_ref(), Some(&header));
+            assert_eq!(s.retry_id(), Some(retry));
+        }
+        assert_eq!(requests, 1);
+        s.complete_command(op, None, json!({"enabled":op == "enable" || op == "check"}));
+        assert!(s.command_notice(true).is_none());
+        assert!(s.tray_status().is_none());
+        assert!(s.retry_id().is_none());
+    }
+}
+
+#[test]
+fn delayed_block_is_the_same_failure_but_an_unrelated_block_still_alerts() {
+    let mut s = View::default();
+    s.complete_command("check", Some("ACCOUNT"), sample());
+    assert!(s.command_notice(true).is_some());
+    let old = s.clone();
+    s.observe(json!({"enabled":true,"blocked":"ACCOUNT"}));
+    assert_eq!(s.notice(&old), None);
+    assert_eq!(s.retry_id(), Some(TRAY_CHECK));
+    let old = s.clone();
+    s.observe(json!({"enabled":true,"blocked":"CLI_CHANGED"}));
+    assert_eq!(s.notice(&old), Some("CLI_CHANGED"));
+    assert_eq!(s.retry_id(), None);
+    assert_eq!(s.effective(), "CLI_CHANGED");
+}
+
+#[test]
+fn stale_tray_retries_cannot_reverse_a_new_policy() {
+    let mut s = View::default();
+    s.complete_command("pause", Some("BUSY"), sample());
+    let pause = s.retry_id().unwrap();
+    s.observe(json!({"enabled":false}));
+    assert_eq!(s.tray_command(pause), None);
+    s.complete_command("enable", Some("ACCOUNT"), json!({"enabled":false}));
+    let start = s.retry_id().unwrap();
+    s.observe(sample());
+    assert_eq!(s.tray_command(start), None);
+    s.complete_command("check", Some("BUSY"), sample());
+    let check = s.retry_id().unwrap();
+    s.observe(json!({"enabled":false,"pausePending":true}));
+    assert_eq!(s.tray_command(check), None);
+    assert_eq!(s.tray_command(TRAY_CLEANUP), Some("finishPause"));
+    s.observe(sample());
+    assert_eq!(s.tray_command(TRAY_CLEANUP), None);
+    s.busy = true;
+    assert_eq!(s.tray_command(TRAY_PAUSE), None);
+}
+
+#[test]
+fn cleanup_is_distinct_from_failure_to_turn_off() {
+    let mut s = View {
+        l: 1,
+        ..View::default()
+    };
+    let pending = json!({"enabled":false,"pausePending":true});
+    s.complete_command("pause", None, pending.clone());
+    assert!(s.command_notice(true).is_none());
+    assert_eq!(s.tray_status().unwrap(), "자동 사용 꺼짐 · 예약 정리 대기");
+    s.complete_command("pause", Some("MISSING_TASK"), pending);
+    assert_eq!(
+        s.command_notice(true).unwrap(),
+        "자동 사용 꺼짐 · 예약 정리 대기"
+    );
+    assert_eq!(s.detail_code(), Some("MISSING_TASK"));
+    assert_eq!(s.retry_id(), Some(TRAY_CLEANUP));
+    s.observe(json!({"enabled":false,"pausePending":false}));
+    assert_eq!(s.effective(), "off");
+    assert!(s.tray_status().is_none());
+    s.complete_command("pause", Some("READ"), json!({"blocked":"READ"}));
+    assert_eq!(s.effective(), "pauseUnknown");
+    assert_eq!(s.retry_id(), Some(TRAY_CHECK));
+    s.observe(sample());
+    assert_eq!(s.retry_id(), Some(TRAY_PAUSE));
+    s.observe(json!({"enabled":false}));
+    assert!(s.retry_id().is_none());
+}
+
+#[test]
+fn manual_success_and_transient_errors_stay_quiet() {
+    let mut s = View::default();
+    for op in ["pause", "check", "enable", "finishPause", "doctor"] {
+        s.complete_command(
+            op,
+            None,
+            json!({"enabled":matches!(op, "check" | "enable")}),
+        );
+        assert!(s.command_notice(true).is_none());
+        for code in ["TIME", "RPC", "LOST", "COMMAND"] {
+            s.complete_command(op, Some(code), json!({"enabled":true,"blocked":code}));
+            assert!(s.command_notice(true).is_none());
+            assert!(s.tray_status().is_some());
+        }
+    }
+    s.complete_command("check", Some("ACCOUNT"), sample());
+    s.preview = true;
+    assert!(s.command_notice(true).is_none());
+    s.preview = false;
+    s.setup = true;
+    assert!(s.command_notice(true).is_none());
+}
+
+#[test]
+fn setup_describes_runner_repair_and_preserves_sync_task_guidance() {
+    for l in 0..5 {
+        let mut s = View {
+            l,
+            setup: true,
+            data: json!({"ready":true,"migration":true,"repairRunner":true}),
+            ..View::default()
+        };
+        for (repair, hint) in [
+            (Value::Null, "repairRunner"),
+            (json!("missing"), "repairMissing"),
+            (json!("disabled"), "repairDisabled"),
+        ] {
+            s.data["repair"] = repair;
+            assert!(!s.warning());
+            assert_eq!(s.setup_action(), "install");
+            assert_eq!(s.primary(), tr(l, "update"));
+            assert_eq!(s.setup_hint(), tr(l, hint));
+            assert_eq!(
+                s.spoken(),
+                format!("{}\n{}", tr(l, "repairRunnerTitle"), tr(l, hint))
+            );
+            assert_ne!(tr(l, hint), tr(l, "attention"));
+        }
+        s.data = json!({"ready":true,"migration":true});
+        assert_eq!(s.effective(), "ok");
+        assert_eq!(s.setup_hint(), tr(l, "keep"));
+
+        s.data = Value::Null;
+        s.msg = "RUNNER_MISMATCH";
+        assert!(s.warning());
+        assert_eq!(s.setup_action(), "preflight");
+        assert_ne!(tr(l, s.effective()), tr(l, "BINARY"));
+        assert_eq!(s.setup_hint(), tr(l, "RUNNER_MISMATCH.next"));
+        assert!(s.spoken().contains(s.setup_hint()));
+    }
+}
+
+#[test]
+fn missing_scheduler_folder_and_missing_task_have_the_same_next_step() {
+    for l in 0..5 {
+        for code in ["MISSING_TASK", "NOT_INSTALLED"] {
+            assert_eq!(tr(l, code), tr(l, "MISSING_TASK"));
+            assert_eq!(next_step(l, code), Some(tr(l, "checkSetup")));
+            let mut s = View {
+                l,
+                setup: true,
+                msg: code,
+                ..View::default()
+            };
+            assert!(s.warning());
+            assert_eq!(s.setup_hint(), tr(l, "checkTaskFolder"));
+            assert_ne!(s.setup_hint(), tr(l, "checkSetup"));
+            assert_eq!(s.setup_action(), "preflight");
+            s.setup = false;
+            s.complete_command(
+                "finishPause",
+                Some(code),
+                json!({"enabled":false,"pausePending":true}),
+            );
+            assert_eq!(s.detail_code(), Some(code));
+            assert_eq!(s.message().1, tr(l, "checkSetup"));
+            assert_eq!(s.retry_id(), Some(TRAY_CLEANUP));
+        }
     }
 }
 
@@ -1259,6 +1564,9 @@ fn error_texts_fit_at_common_dpi() {
                 checks.push((tr(l, "result").into(), 14, false, 104));
                 checks.push((tr(l, "recoverPaused").into(), 14, true, 185));
                 for key in [
+                    "repairRunnerTitle",
+                    "RUNNER_MISMATCH",
+                    "NOT_INSTALLED",
                     "MIGRATION",
                     "restoredPaused",
                     "recoverReady",
@@ -1271,6 +1579,12 @@ fn error_texts_fit_at_common_dpi() {
                     checks.push((tr(l, key).into(), 17, true, 402));
                 }
                 for key in [
+                    "repairRunner",
+                    "repairMissing",
+                    "repairDisabled",
+                    "RUNNER_MISMATCH.next",
+                    "checkTaskFolder",
+                    "checkSetup",
                     "migrationHint",
                     "recoverJob",
                     "recoverSettings",

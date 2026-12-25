@@ -4,13 +4,15 @@ Automatically use your [Codex banked reset](https://help.openai.com/en/articles/
 
 If you have several under **Usage limit resets**, the manager schedules the one that expires first. It never buys a reset.
 
-[Windows x64 · v3.0.0-beta.9][release] · [Korean](README.ko.md)
+[Windows x64 · v3.0.0-beta.10][release] · [Korean](README.ko.md)
 
-**Beta 9** can restore a missing or disabled Windows sync task during an update. Press **F1** for a quick guide. On Linux, a systemd query timeout keeps the existing reservation pending verification.
+**Beta 10** keeps the scheduled time on Windows when a replacement Codex CLI passes verification. A failed pause in the tray now shows whether automatic use is still on. Linux preserves reservations during temporary systemd connection failures.
 
 ![Windows manager showing a sample reset scheduled for 09:55, five minutes before expiry](docs/images/manager-native.png)
 
 ## Windows 10/11 (x64)
+
+The [window scaling API](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setprocessdpiawarenesscontext) requires at least Windows 10 version 1703. Current runtime testing targets Windows 11.
 
 On Windows 11 ARM64, the same x64 app runs under emulation.
 
@@ -33,7 +35,11 @@ Press **F1** or select **Quick guide** in setup, **Details** or the tray. The fo
 - **Pause automatic use** stops new requests. If a request was already sent, check **Details** for its result.
 - **X** hides the window in the tray. Scheduled tasks keep running even if you exit the manager. Reopen it from Start.
 
-**Notifications** — Scheduling, the 30-minute sync, temporary clock or connection errors, recovery and successful use stay quiet. When the window is hidden or minimized, the tray can send a silent alert for failed or unconfirmed use, or a problem that blocks automation. Each blocking error code can alert at most once in 24 hours while the manager stays running. Check **Details** for the current status.
+**Notifications** — Scheduling, the 30-minute sync, temporary clock or connection errors, recovery and successful use stay quiet. With the window hidden or minimized, failed or unconfirmed use and problems that require action can trigger a silent alert. The same background error can alert once per 24 hours while the manager stays running.
+
+If you select **Pause automatic use** in the tray and automatic use stays on, the manager requests one silent alert. The tray menu keeps the status and a retry action available even if you miss the alert.
+
+![A failed pause with automatic use still on](docs/images/manager-native-pause-failed.png)
 
 <details>
 <summary>Windows · Reservation status, pause and logs</summary>
@@ -45,6 +51,8 @@ Press **F1** or select **Quick guide** in setup, **Details** or the tray. The fo
 **Check your reset history** means a request may already have succeeded. Check Codex before taking further action. A restarted task cannot resend a request once dispatch may have begun. If the previous reset expired and disappeared from the list, the manager can show **Too late to schedule** for a different reset while keeping the earlier result in **Details**.
 
 ![Unconfirmed result with a reminder to check reset history](docs/images/manager-native-uncertain.png)
+
+When the CLI changes, the manager checks the replacement signature, account, reset and scheduled task again. If verification succeeds before the first request, an existing reservation can keep its time even when it is too late to create a new one. Failed verification blocks use.
 
 Windows can start the task once a minute from 8 minutes 45 seconds to 45 seconds before expiry, up to nine starts. It skips overlapping starts. Requests can begin five minutes before expiry and stop 15 seconds before expiry. A late sign-in or a prolonged outage can still prevent use.
 
@@ -83,7 +91,10 @@ If a sync failed, try **Refresh schedule** before exiting. If the native install
 
 ![Setup offering to restore a missing sync task during an update](docs/images/manager-native-repair.png)
 
-Use beta 9 or later to recover an interrupted repair of a missing or disabled sync task.
+- If the reservation task is missing too, choose **Pause automatic use** in the installed app and retry cleanup with F5 if needed. Cleanup requires confirmed absence and proof that no request was sent. Turn automatic use back on after updating.
+- If the installed app file is missing, check for antivirus quarantine first. Restoration requires **the same SHA-256 as the file you installed**. A different build cannot replace it during repair.
+
+![Setup offering to restore a missing app file from a matching installer](docs/images/manager-native-runner.png)
 
 If setup was interrupted, choose **Check recovery**. This checks the backup without changing settings or scheduled tasks. Choose **Restore** and confirm only if the displayed reservation matches your previous schedule. [Recovery guide](native/README.md#upgrade-and-recovery)
 
@@ -108,9 +119,11 @@ Use a logged-in systemd session with a synchronized clock, CPython 3.11+ outside
 
 If a systemd query times out, the manager keeps the existing reservation. While it can still run, `status --json` shows `verifying` in `reservationStatus`. The guard checks the timer, service and process identity again before use. If verification fails or the cutoff passes, it sends no request.
 
-**Beta 9 validation** · We delayed systemd responses for 20 seconds on Debian 12 x64 and ARM64 in QEMU. The same test reservation returned to scheduled status on both architectures. No live reset was used.
+The manager retries a temporary refusal from the user bus twice. Permission errors or changed task definitions block use.
 
-Download and extract the [beta 9 source archive][source]. For a new installation, run these commands from the project folder without `sudo`.
+**If verification failed before sending**, the manager can schedule another reset after the original expires and disappears, once the account, CLI and inactive units pass verification. For a failed task check (`PRE_DISPATCH_TASK_CONTRACT`), correct the cause and run `~/.local/bin/codex-reset-manager enable` yourself. A reset with an uncertain result stays protected from resubmission.
+
+Download and extract the [beta 10 source archive][source]. For a new installation, run these commands from the project folder without `sudo`.
 
 ```sh
 sh setup-linux.sh
@@ -134,7 +147,7 @@ To update, run `sh setup-linux.sh` from the new source folder. If an active rese
 
 If you use a scheduled reset yourself, the next check (every 30 minutes or **Refresh schedule**) schedules the next eligible reset once the old one disappears.
 
-[release]: https://github.com/godxxy1229/codex-banked-reset-manager/releases/tag/v3.0.0-beta.9
-[source]: https://github.com/godxxy1229/codex-banked-reset-manager/archive/refs/tags/v3.0.0-beta.9.tar.gz
-[exe]: https://github.com/godxxy1229/codex-banked-reset-manager/releases/download/v3.0.0-beta.9/CodexResetManager-x64.exe
-[checksums]: https://github.com/godxxy1229/codex-banked-reset-manager/releases/download/v3.0.0-beta.9/SHA256SUMS.txt
+[release]: https://github.com/godxxy1229/codex-banked-reset-manager/releases/tag/v3.0.0-beta.10
+[source]: https://github.com/godxxy1229/codex-banked-reset-manager/archive/refs/tags/v3.0.0-beta.10.tar.gz
+[exe]: https://github.com/godxxy1229/codex-banked-reset-manager/releases/download/v3.0.0-beta.10/CodexResetManager-x64.exe
+[checksums]: https://github.com/godxxy1229/codex-banked-reset-manager/releases/download/v3.0.0-beta.10/SHA256SUMS.txt

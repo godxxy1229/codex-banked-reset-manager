@@ -1,4 +1,4 @@
-# Windows native manager · v3.0.0-beta.9
+# Windows native manager · v3.0.0-beta.10
 
 The same x64 executable is the installer, manager, tray and scheduled guard.
 The window is optional. There is no UI startup task, permanent Codex process,
@@ -30,7 +30,11 @@ The display language can be overridden (English, Korean, Japanese, simplified or
 The tray keeps **Paused** visible after a successful check. If a pause fails,
 the manager reads the policy again and shows whether automatic use is still on,
 paused with a reservation to check, or unconfirmed. Selecting an existing
-warning opens Details. No new background alerts are required.
+warning opens Details. When the window is hidden, a failed direct command
+can request one silent alert. The tray menu keeps the failure and retry
+action visible. Routine checks and successful commands stay quiet.
+Restoring the window also checks that the title bar is reachable. The tray
+reuses a surviving icon after a display change.
 At the cutoff, a local display timer replaces a stale schedule with an
 unconfirmed result. Local time never authorizes a request. Details includes
 the expiry date and preserves the original failure code when available.
@@ -48,7 +52,11 @@ from `lastResult`. Its values are `NONE`, `SCHEDULED`, `BLOCKED`, `WINDOW_CLOSED
 Pause waits up to 10 seconds for a concurrent controller. Once automatic use
 is off, a running guard can still finish an in-flight request. When
 `pausePending` is true, the next scheduled sync retries offline cleanup.
-An unverifiable task stays bound for inspection.
+An unverifiable task stays bound for inspection. If the reservation task
+or its entire folder is confirmed missing, a direct **Pause** or manual
+cleanup can retire the unsent job. A background sync cannot authorize this.
+A missing runner can be restored during explicit setup only with the exact
+file recorded at installation. Check the reason for removal first.
 
 ## Timing and recovery
 
@@ -59,11 +67,26 @@ null). Windows also reports `reservationReasonExpiresAtUtc`. The display uses
 the last observed inventory. Check the usage history first if the result is
 unconfirmed. A new reservation needs 18 min 45 s on Windows or 15 min 45 s
 on Linux before expiry.
+
+An existing Windows reservation keeps its task ID and trigger when a CLI
+update replaces the old executable. The manager must verify the replacement
+package, signature, schema, account, earliest reset, clock and scheduled
+commands. It blocks use while the new binding is committed. After an
+interruption, refresh the schedule before trying setup again. A running
+guard may verify a replacement once before the first request. It may never
+switch the CLI after a request.
+
 An older unconfirmed outcome remains in Details. The current timing hint
 can appear alongside it only when the old reset has expired, was observed
 absent and can be distinguished from the current reset.
 
 On Linux a timed-out systemd query preserves the existing reservation.
+The manager retries an unambiguous, temporary user bus connection failure
+twice. Partial responses and changed units block use. After a pre-dispatch
+CLI failure, the manager can move on to another reset once the original has
+expired and disappeared, the account and CLI validate, and the old units
+are verified inactive. A pre-dispatch task contract failure additionally
+requires a manual `codex-reset-manager enable` after correcting the cause.
 The status becomes `verifying` while the reservation can still run.
 The guard rechecks the timer, service and process identity before proceeding.
 An actual mismatch still blocks dispatch. With no successful verification
@@ -131,14 +154,20 @@ unsigned placeholders. On an x64 development PC, run
 `pwsh -File tests/ci_windows_arm.ps1 -HostArchitecture X64` for a baseline.
 Add `-MeasureDetails` for a one-minute check of the packaged EXE on an
 isolated desktop. It compares GDI and USER counts after 20 and 220 toggles.
-Each Windows runner also runs `tests/ci_signed_cli.ps1` with its own platform
-package. The test verifies a pinned npm digest, PE architecture and OpenAI
+Each Windows runner also runs `tests/ci_signed_cli.ps1 -Version All` with
+its platform packages for 0.144.1, 0.178.0 and 0.180.0. The test verifies a pinned npm digest, PE architecture and OpenAI
 signature, then calls `check-cli` to check the version and reset schema in a
 temporary profile. No sign-in is required. On x64, `-Architecture arm64
 -InspectOnly` checks the package without executing the ARM64 CLI.
 On non-PR runs a separate Windows ARM64 job verifies the checksum of an x64
-test binary from the same workflow run and runs the five isolated COM tests.
+test binary from the same workflow run and runs the eight isolated COM tests.
 That test binary is excluded from release packages.
+
+To compare scheduler reads, run
+`cargo test --locked --release tasks::lookup_tests::benchmark_inventory -- --ignored --nocapture`.
+The benchmark uses triggerless tasks in a temporary folder. It reports
+median and p95 timings for full and selective XML reads, with and without
+active tasks. The locked scan includes manifest reads and excludes CLI time.
 
 The Python implementation remains available for systemd Linux and legacy
 Windows installations. Run the platform-aware suite with
@@ -245,8 +274,15 @@ Do not share local state files or backups.
 
 예약, 일반 동기화, 복구, 사용 성공 시 알림이 뜨지 않습니다.
 창을 숨기거나 최소화한 동안 처리 실패, 결과 불명, 조치가 필요한 오류만 소리 없이 알립니다.
-같은 차단 오류는 앱이 실행 중인 동안 24시간에 한 번만 알립니다. 일시적인 오류를 포함한
+백그라운드에서 발생한 같은 차단 오류는 앱이 실행 중인 동안 24시간에 한 번만 알립니다.
+트레이에서 직접 누른 일시정지가 실패하면 무음으로 한 번 알립니다. 메뉴에서
+자동 사용 상태를 확인한 뒤 다시 시도하세요. 일시적인 오류를 포함한
 상태는 **상세 정보**에서 확인하세요.
+
+예약 작업이 사라져 업데이트가 중단되면 기존 앱에서 **자동 사용 일시정지**를 누르세요.
+예약 정리가 남았다면 F5로 재시도하세요. 전송 전 상태와 작업 부재가 확인된 경우에만
+이를 정리합니다. 설치된 실행 파일이 사라졌다면 삭제 또는 격리 원인을 먼저 확인하세요.
+설치할 때 사용한 파일과 해시가 같은 실행 파일에서만 복구할 수 있습니다.
 
 기존 트레이 앱의 **관리창 종료**를 선택한 뒤 새 EXE를 실행하세요. 설치 중 중단되어
 `state\migration.json`이 남았다면 새 설치창의 **복구 점검**을 누르세요.
