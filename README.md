@@ -4,7 +4,7 @@ Automatically use your [Codex banked reset](https://help.openai.com/en/articles/
 
 If you have several under **Usage limit resets**, the manager schedules the one that expires first. It never buys a reset.
 
-[Windows x64 · v3.0.0-beta.12][release] · [Linux source][source] · [한국어](README.ko.md)
+[Windows x64 · v3.0.0-beta.12][release] · [Linux source][source] · [Korean](README.ko.md)
 
 **Beta 12** helps you tell whether a reservation can run. Windows flags a missing or disabled reset task. Linux stops new requests when a pause completes and keeps the reservation details if an update loses contact with systemd.
 
