@@ -101,9 +101,27 @@ fn native_time(line: &[u8]) -> Option<i64> {
     epoch(at).ok()
 }
 
+// Hash the raw bytes during both passes of an over-budget legacy sweep.
+// This includes malformed and oversized lines discarded by the parser.
+struct ScanReader<'a> {
+    file: &'a File,
+    hash: Option<&'a mut Sha256>,
+}
+
+impl Read for ScanReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.file.read(buf)?;
+        if let Some(hash) = &mut self.hash {
+            hash.update(&buf[..n]);
+        }
+        Ok(n)
+    }
+}
+
 struct Source<'a> {
     path: PathBuf,
     handle: File,
+    hash: Option<Sha256>,
     before: [u32; 7],
     replaceable: bool,
     size: u64,
@@ -159,6 +177,7 @@ impl<'a> Source<'a> {
         Ok(Self {
             path,
             handle: file,
+            hash: None,
             before: file_stamp(&info),
             replaceable,
             size: (info.nFileSizeHigh as u64) << 32 | info.nFileSizeLow as u64,
@@ -175,7 +194,11 @@ impl<'a> Source<'a> {
         let cutoff = at.saturating_sub(KEEP_SECONDS);
         // The handle excludes writers. Read exactly its known length so a
         // lock past EOF cannot turn a failed append into a failed inspection.
-        let mut reader = BufReader::new((&self.handle).take(self.size));
+        let input = ScanReader {
+            file: &self.handle,
+            hash: self.hash.as_mut(),
+        };
+        let mut reader = BufReader::new(input.take(self.size));
         let mut line = Vec::new();
         let mut previous = Vec::new();
         let mut time = self.fallback;
@@ -271,7 +294,7 @@ impl<'a> Source<'a> {
         if !self.dirty && (self.oldest > boundary || (self.oldest == boundary && *skip == 0)) {
             return Ok(Update::Keep);
         }
-        if self.oldest == i64::MAX {
+        if self.oldest == i64::MAX && self.hash.is_none() {
             return Ok(Update::Delete);
         }
         self.handle.rewind().map_err(|_| "LOG")?;
@@ -340,12 +363,13 @@ struct Scanned {
     path: PathBuf,
     before: [u32; 7],
     changed: i64,
+    content: [u8; 32],
     oldest: i64,
     dirty: bool,
 }
 
 fn change_time(file: &File) -> R<i64> {
-    // ChangeTime also changes for an in-place edit with restored LastWriteTime.
+    // A fast metadata check. Multiple writes can share a clock tick.
     let mut info: FILE_BASIC_INFO = unsafe { std::mem::zeroed() };
     check(
         unsafe {
@@ -365,11 +389,13 @@ impl Scanned {
     fn inspect(path: PathBuf, at: i64, limit: usize, budget: &mut Budget) -> R<Self> {
         let mut file = Source::open(path, &[])?;
         let changed = change_time(&file.handle)?;
+        file.hash = Some(Sha256::new());
         file.inspect(at, limit, true, budget)?;
         Ok(Self {
             path: file.path,
             before: file.before,
             changed,
+            content: file.hash.ok_or("LOG")?.finalize().into(),
             oldest: file.oldest,
             dirty: file.dirty,
         })
@@ -386,7 +412,14 @@ impl Scanned {
         )?;
         file.oldest = self.oldest;
         file.dirty = self.dirty;
-        file.apply(at, limit, boundary, skip)
+        file.hash = Some(Sha256::new());
+        let mut remaining = *skip;
+        let update = file.stage(at, limit, boundary, &mut remaining)?;
+        let content: [u8; 32] = file.hash.take().ok_or("LOG")?.finalize().into();
+        check(content == self.content, "BUSY")?;
+        file.commit(update)?;
+        *skip = remaining;
+        Ok(())
     }
 }
 

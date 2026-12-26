@@ -38,7 +38,11 @@ def verify(root: Path, node: Path, bootstrap: Path, npm_version: str, arch: str)
     run(bootstrap, "install", "--prefix", str(tools), *options, f"npm@{npm_version}")
     launcher = tools / "bin"
     launcher.mkdir(mode=0o700)
-    (launcher / "node").symlink_to(node)
+    # Hosted tool caches may grant group write access. Use a private copy
+    # without changing the shared runner or relaxing the app's path checks.
+    runtime = launcher / "node"
+    shutil.copyfile(node, runtime)
+    runtime.chmod(0o700)
     (launcher / "npm").symlink_to(tools / "node_modules/npm/bin/npm-cli.js")
     os.environ["CODEX_RESET_NPM"] = str(launcher / "npm")
     os.environ["PATH"] = str(launcher) + os.pathsep + os.environ["PATH"]
@@ -78,6 +82,7 @@ def main() -> None:
     node, npm = shutil.which("node"), shutil.which("npm")
     if not node or not npm:
         raise SystemExit("Node.js and npm are required")
+    os.umask(0o077)
     with tempfile.TemporaryDirectory(prefix="codex-linux-check-") as directory:
         root = Path(directory).resolve()
         home = root / "home"

@@ -340,6 +340,35 @@ fn rechecking_legacy_rejects_changes_before_replacing_or_deleting() {
 }
 
 #[test]
+fn equal_metadata_cannot_hide_edits_during_a_legacy_sweep() {
+    let (_base, dir) = fixture();
+    let file = dir.join("manager.jsonl");
+    for keep in [false, true] {
+        let mut data = row(NOW - KEEP_SECONDS - 1);
+        if keep {
+            data.push_str(&row(NOW).repeat(2));
+        }
+        fs::write(&file, &data).unwrap();
+        let mut scanned =
+            Scanned::inspect(file.clone(), NOW, MAX_BYTES, &mut Budget::default()).unwrap();
+        let changed = data.replacen("테스트", "new value", 1);
+        assert_eq!(changed.len(), data.len());
+        fs::write(&file, &changed).unwrap();
+        // Simulate a coarse filesystem clock deterministically. The edit
+        // affects only a row which the sweep would otherwise discard.
+        let current = Source::open(file.clone(), &[]).unwrap();
+        scanned.before = current.before;
+        scanned.changed = change_time(&current.handle).unwrap();
+        drop(current);
+        let mut skip = 1;
+        assert_eq!(scanned.apply(NOW, MAX_BYTES, NOW, &mut skip), Err("BUSY"));
+        assert_eq!(skip, 1);
+        assert_eq!(fs::read_to_string(&file).unwrap(), changed);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+    }
+}
+
+#[test]
 fn corrupt_rows_use_file_time_and_valid_rows_keep_their_bytes() {
     let (_base, dir) = fixture();
     let manager = dir.join("manager.jsonl");
