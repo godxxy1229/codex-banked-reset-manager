@@ -13,6 +13,269 @@ fn snapshot(l: usize, data: Value) -> View {
 }
 
 #[test]
+fn empty_sync_status_does_not_promise_checks_or_send_a_balloon() {
+    for l in 0..5 {
+        for last in [json!(utc(AT - 300)), Value::Null, json!(utc(AT - 7200))] {
+            let mut ready = snapshot(
+                l,
+                json!({"enabled":true,"schedule":null,
+                "lastSync":last,"syncState":"ready","reservationStatus":"NONE"}),
+            );
+            ready.sync_grace_until = AT + SYNC_INTERVAL;
+            assert_eq!(ready.message(), (tr(l, "waiting"), tr(l, "auto").into()));
+            let guide = guide::pages(&ready);
+            assert_eq!(guide.tabs[guide.initial], tr(l, "checksTab"));
+            assert!(guide.text[guide.initial].contains(ready.check_label()));
+            for (state, title, code) in [
+                ("missing", "syncMissing", "MISSING_TASK"),
+                ("disabled", "syncDisabled", "TASK_ACTION"),
+                ("unknown", "syncUnknown", "TASK"),
+            ] {
+                let mut s = ready.clone();
+                let mut data = ready.data.clone();
+                data["syncState"] = json!(state);
+                if state == "unknown" {
+                    data["syncError"] = json!(code);
+                }
+                assert!(s.observe_at(data.clone(), AT));
+                assert!(s.warning() && !s.delayed() && !s.scheduled());
+                assert_eq!(s.detail_code(), Some(code));
+                assert_eq!(s.notification(&ready, true, TrayEvent::Update), None);
+                assert_eq!(s.emphasized(1), state == "unknown");
+                assert!(!s.emphasized(2));
+                assert!(!s.spoken().contains(tr(l, "auto")));
+                let hint = tr(
+                    l,
+                    if state == "unknown" {
+                        "syncRetry"
+                    } else {
+                        "syncRepair"
+                    },
+                );
+                assert_eq!(s.message(), (tr(l, title), hint.into()));
+                assert!(s.spoken().contains(hint) && s.tooltip().contains(tr(l, title)));
+                let guide = guide::pages(&s);
+                assert!(guide.text[guide.initial].contains(hint));
+                let mut uncertain = s.clone();
+                uncertain.data["lastResult"] = json!("INDETERMINATE");
+                uncertain.data["reservationReason"] = json!(controller::TOO_LATE);
+                assert_eq!(uncertain.status_line(), tr(l, "historyFirst"));
+                assert!(uncertain.spoken().contains(tr(l, "historyFirst")));
+                assert!(!uncertain.spoken().contains(tr(l, "manualCheck")));
+                let guide = guide::pages(&uncertain);
+                assert!(guide.text[guide.initial].contains(tr(l, "historyFirst")));
+                data["blocked"] = json!(code);
+                s.complete_command("check", Some(code), data);
+                assert_eq!(s.effective(), title);
+                assert_eq!(s.detail_code(), Some(code));
+                assert!(s.observe_at(ready.data.clone(), AT + 1));
+                assert_eq!(s.message(), ready.message());
+            }
+        }
+    }
+}
+
+#[test]
+fn original_account_check_preserves_diagnosis_and_requires_explicit_start() {
+    for l in 0..5 {
+        let saved = json!({"enabled":false,"blocked":"ACCOUNT","schedule":null,
+            "pausePending":false,"reservationStatus":"PAUSED","lastResult":null});
+        let mut s = snapshot(l, json!({"enabled":false}));
+        s.complete_command("enable", Some("ACCOUNT"), saved.clone());
+        assert_eq!(s.detail_code(), Some("ACCOUNT"));
+        assert!(s.emphasized(1) && !s.emphasized(2));
+        assert!(s.message().1.contains(s.check_label()));
+        assert!(s.spoken().contains(tr(l, "accountVerify")));
+        for _ in 0..2 {
+            s.complete_command("check", Some("BLOCKED"), saved.clone());
+            assert_eq!(s.data, saved);
+            assert!(!s.on() && !s.scheduled() && !s.held());
+            assert_eq!(s.detail_code(), Some("ACCOUNT"));
+            assert_eq!(s.code_label(), tr(l, "previousErrorCode"));
+            s.details = true;
+            assert!(
+                s.spoken()
+                    .contains(&format!("{} ACCOUNT", tr(l, "previousErrorCode")))
+            );
+            assert_eq!(s.status_line(), tr(l, "pausedTitle"));
+            assert!(s.emphasized(2) && !s.emphasized(1));
+            assert!(s.message().1.contains(s.primary()));
+            assert_eq!(s.command_notice(true), None);
+            let guide = guide::pages(&s);
+            for text in [s.spoken(), guide.text[guide.initial].clone()] {
+                assert!(text.contains(tr(l, "accountStart")));
+                assert!(!text.contains(tr(l, "BLOCKED")));
+            }
+        }
+        for code in ["ACCOUNT", "TIME", "LOGIN"] {
+            s.complete_command("check", Some(code), saved.clone());
+            assert_eq!(s.detail_code(), Some(code));
+            assert_eq!(s.code_label(), tr(l, "errorCode"));
+            assert!(s.emphasized(1) && !s.emphasized(2));
+        }
+        for (field, value) in [
+            ("pausePending", json!(true)),
+            ("lastResult", json!("INDETERMINATE")),
+            ("blocked", json!("CLI_CHANGED")),
+        ] {
+            let mut other = saved.clone();
+            other[field] = value;
+            s.complete_command("check", Some("BLOCKED"), other);
+            assert_ne!(s.effective(), "accountReady");
+            assert!(!s.emphasized(2));
+        }
+    }
+}
+
+#[test]
+fn guide_follows_the_hold_wait_and_confirmation_without_manual_advice() {
+    for l in 0..5 {
+        let mut s = snapshot(
+            l,
+            json!({"enabled":true,"blocked":"ACCOUNT",
+            "schedule":schedule(AT + 3600)}),
+        );
+        let manual = guide::pages(&snapshot(l, json!({"enabled":false}))).text[2].clone();
+        let guide = guide::pages(&s);
+        assert_eq!(guide.tabs[guide.initial], tr(l, "onHold"));
+        assert!(guide.text[guide.initial].contains(s.check_label()));
+        assert!(s.spoken().contains(s.check_label()) && s.emphasized(1));
+        assert!(!guide.text.contains(&manual));
+        s.observe(
+            json!({"enabled":true,"reservationReason":controller::WAITING_FOR_PREVIOUS,
+            "reservationReasonExpiresAtUtc":utc(AT + 300)}),
+        );
+        let guide = guide::pages(&s);
+        assert_eq!(guide.tabs[guide.initial], tr(l, "waitTab"));
+        assert!(guide.text[guide.initial].contains(&s.late_hint()));
+        assert!(guide.text[guide.initial].contains(tr(l, "previousHelp")));
+        assert!(!guide.text.contains(&manual));
+        s.data["reservationReason"] = json!(controller::TOO_LATE);
+        let guide = guide::pages(&s);
+        assert_eq!(guide.text[guide.initial], manual);
+        s.data["lastResult"] = json!("INDETERMINATE");
+        let guide = guide::pages(&s);
+        assert_eq!(guide.initial, 3);
+        assert!(!guide.text.contains(&manual));
+        assert!(!s.spoken().contains(s.t("manualCheck")));
+    }
+}
+
+#[test]
+fn pause_and_watcher_share_one_terminal_notice_in_either_order() {
+    for l in 0..5 {
+        let pending = json!({"enabled":true,"state":"INDETERMINATE",
+            "lastResult":"INDETERMINATE","lastResultJobId":"a",
+            "lastResultProvisional":true,"lastFailureCode":"UNCONFIRMED"});
+        let mut paused = pending.clone();
+        paused["enabled"] = json!(false);
+        paused["pausePending"] = json!(true);
+        let mut terminal = paused.clone();
+        terminal["lastFailureCode"] = json!("CANCELLED");
+        terminal["lastResultProvisional"] = json!(false);
+        let mut retired = terminal.clone();
+        retired["pausePending"] = json!(false);
+        retired["state"] = Value::Null;
+        for hidden in [false, true] {
+            for done in [&paused, &terminal, &retired] {
+                let mut s = snapshot(l, pending.clone());
+                let old = s.clone();
+                s.complete_command("pause", None, done.clone());
+                let notice = s.notification(&old, hidden, TrayEvent::Command);
+                let expected = ("INDETERMINATE", tr(l, "historyFirst").to_owned());
+                assert_eq!(
+                    notice,
+                    (hidden && done != &paused).then_some(expected.clone())
+                );
+                if done != &retired {
+                    let old = s.clone();
+                    s.observe_at(terminal.clone(), AT + 1);
+                    assert_eq!(
+                        s.notification(&old, hidden, TrayEvent::Update),
+                        (hidden && done == &paused).then_some(expected.clone())
+                    );
+                    assert!(s.spoken().contains(tr(l, "historyFirst")));
+                }
+                let old = s.clone();
+                s.observe_at(retired.clone(), AT + 2);
+                assert_eq!(s.notification(&old, true, TrayEvent::Update), None);
+                assert!(s.spoken().contains(tr(l, "historyFirst")));
+                assert!(!s.emphasized(2));
+            }
+        }
+        for (result, code) in [
+            ("DISARMED", "PAUSED"),
+            ("FAILED", "CANCELLED"),
+            ("SUCCEEDED", ""),
+            ("NO_ACTION", "CUTOFF"),
+        ] {
+            let old = snapshot(l, sample());
+            let mut s = old.clone();
+            s.complete_command(
+                "pause",
+                None,
+                json!({"enabled":false,
+                "lastResult":result,"lastResultJobId":"b","lastFailureCode":code}),
+            );
+            assert_eq!(s.notification(&old, true, TrayEvent::Command), None);
+            assert_eq!(s.notification(&old, true, TrayEvent::Update), None);
+        }
+    }
+}
+
+#[test]
+fn enrollment_rollback_cannot_replay_a_previous_failure() {
+    let a = json!({"enabled":true,"state":"FAILED","lastResult":"FAILED",
+        "lastFailureCode":"CLI_CHANGED","lastResultJobId":"a","lastResultExpiresAtUtc":utc(AT)});
+    let mut history = a.clone();
+    history["state"] = Value::Null;
+    let mut prepared = history.clone();
+    prepared["state"] = json!("PREPARED");
+    let interim = json!({"enabled":true,"state":"DISARMED","lastResult":"DISARMED",
+        "lastFailureCode":"ENROLLMENT","lastResultJobId":"b"});
+    let mut rollback = history.clone();
+    rollback["blocked"] = json!("LOST");
+    let mut c = a.clone();
+    c["lastResultJobId"] = json!("c");
+    for split in [false, true] {
+        for hidden_at_a in [false, true] {
+            let mut s = snapshot(1, sample());
+            let mut jobs = Vec::new();
+            for (i, data) in [&a, &history, &prepared, &interim, &rollback, &c]
+                .into_iter()
+                .enumerate()
+            {
+                if i == 3 && !split {
+                    continue;
+                }
+                let old = s.clone();
+                if s.observe_at(data.clone(), AT + i as i64)
+                    && let Some((code, _)) =
+                        s.notification(&old, i != 0 || hidden_at_a, TrayEvent::Update)
+                {
+                    assert_eq!(code, "FAILED");
+                    jobs.push(val(&s.data, "lastResultJobId").to_owned());
+                }
+            }
+            assert_eq!(
+                jobs,
+                if hidden_at_a {
+                    vec!["a", "c"]
+                } else {
+                    vec!["c"]
+                }
+            );
+        }
+    }
+    // Opening on historical A and seeing B only at command completion is quiet too.
+    let mut s = snapshot(1, history);
+    s.complete_command("check", None, interim);
+    let old = s.clone();
+    s.observe(rollback);
+    assert_eq!(s.notification(&old, true, TrayEvent::Update), None);
+}
+
+#[test]
 fn lost_response_is_final_before_reconciliation_in_every_language() {
     for l in 0..5 {
         let ready = snapshot(l, json!({"enabled":true,"schedule":schedule(AT + 300)}));
@@ -66,10 +329,10 @@ fn simultaneous_refresh_errors_leave_the_history_check_visible() {
     }
     let mut s = old.clone();
     s.complete_command("pause", Some("BUSY"), finished);
-    assert_eq!(
-        s.notification(&old, true, TrayEvent::Command).unwrap().1,
-        s.t("pauseFailedNotice")
-    );
+    let (code, notice) = s.notification(&old, true, TrayEvent::Command).unwrap();
+    assert_eq!(code, "INDETERMINATE");
+    assert!(notice.contains(s.t("pauseFailedNotice")));
+    assert!(notice.contains(s.t("historyFirst")));
 }
 
 #[test]

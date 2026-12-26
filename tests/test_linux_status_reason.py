@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -143,7 +144,247 @@ class LinuxStatusReasonTests(unittest.TestCase):
         self.services.rows = [first, second]
         self.assertEqual(self.controller.sync()["blockedCode"], "QUARANTINED_CREDIT_REAPPEARED")
         self.assertEqual(self.services.created, 1)
-        self.assertEqual(len(self.services.disarmed), 1)
+        self.assertEqual(self.services.disarmed, [])
+        self.services.rows = [second]
+        self.clock[0] = second["expiresAt"] - MINIMUM + 1
+        self.assertEqual(self.controller.sync()["reservationStatus"], "scheduled")
+        self.assertEqual(self.services.created, 1)
+
+    def finish_first(self, state: str = "SUCCEEDED", failure: str | None = None) -> Path:
+        self.first = credit("first", NOW + 300)
+        self.second = credit("second", NOW + 1150)
+        self.clock[0] = NOW - 1000
+        self.services.rows = [self.second, self.first]
+        self.assertEqual(self.controller.enable()["reservationStatus"], "scheduled")
+        path = Path(self.policy()["currentJob"]["manifestPath"])
+        self.assertEqual(manager._read_job(path).credit_sha256, self.first["creditIdSha256"])
+        self.clock[0] = NOW
+        set_terminal(path, state, failure_code=failure)
+        self.services.rows = [self.second]
+        return path
+
+    def assert_only_second(self, status: dict[str, Any]) -> None:
+        self.assertEqual(status["reservationStatus"], "scheduled")
+        self.assertIsNone(status["blockedCode"])
+        self.assert_no_reason(status)
+        active = [job for job in self.controller._jobs() if not job.terminal]
+        self.assertEqual([job.credit_sha256 for job in active], [self.second["creditIdSha256"]])
+        self.assertEqual(self.policy()["currentJob"], self.controller._current_ref(active[0]))
+        self.assertEqual([task.name for task in self.services.consume_tasks() if task.enabled],
+                         [active[0].task_name])
+
+    def test_success_reappearance_does_not_cost_the_next_window(self) -> None:
+        self.finish_first()
+        self.assert_only_second(self.controller.sync())
+        entry, = self.policy()["quarantine"]
+        self.assertEqual(entry["creditIdSha256"], self.first["creditIdSha256"])
+        self.assertEqual(entry["absentObservedAtUtc"], manager._utc_text(NOW))
+        self.clock[0] += 10
+        self.services.rows.append(self.first)
+        for operation in (self.controller.sync, self.controller.enable):
+            self.assertEqual(operation()["blockedCode"], "QUARANTINED_CREDIT_REAPPEARED")
+            self.assertEqual(self.services.created, 2)
+        self.assertEqual(self.services.disarmed, [])
+        reference = self.policy()["currentJob"]
+        path = Path(reference["manifestPath"])
+        before = path.read_bytes()
+        # B can no longer be enrolled from scratch when A vanishes again.
+        for remaining in (946, 945, 944, 850):
+            with self.subTest(remaining=remaining):
+                self.clock[0] = self.second["expiresAt"] - remaining - 1
+                self.services.rows = [dict(self.first, expiresAt=NOW + 15_000), self.second]
+                blocked = self.controller.sync()
+                self.assertEqual(blocked["blockedCode"], "QUARANTINED_CREDIT_REAPPEARED")
+                self.assertEqual(blocked["reservationStatus"], "attention")
+                self.services.rows = [self.second]
+                self.clock[0] += 1
+                self.assert_only_second(self.controller.sync(scheduled=True))
+                self.assertEqual(self.policy()["currentJob"], reference)
+                self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(self.services.created, 2)
+        self.assertEqual(self.services.disarmed, [])
+        self.assertEqual(self.policy()["quarantine"], [entry])
+
+    def test_returned_expiry_tied_or_null_keeps_distinct_verified_successor(self) -> None:
+        self.finish_first()
+        self.assert_only_second(self.controller.sync())
+        reference = self.policy()["currentJob"]
+        self.clock[0] = self.second["expiresAt"] - 850
+        for expiry in (None, self.second["expiresAt"]):
+            self.services.rows = [dict(self.first, expiresAt=expiry), self.second]
+            self.assertEqual(self.controller.sync()["blockedCode"], "QUARANTINED_CREDIT_REAPPEARED")
+            self.assertEqual(self.policy()["currentJob"], reference)
+            self.services.rows = [self.second]
+            self.assert_only_second(self.controller.sync())
+        self.assertEqual(self.services.disarmed, [])
+        self.assertEqual(self.services.created, 2)
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX flock")
+    def test_live_result_is_provisional_only_while_guard_holds_the_lock(self) -> None:
+        import codex_reset_guard as guard
+
+        self.finish_first()
+        self.assert_only_second(self.controller.sync())
+        path = Path(self.policy()["currentJob"]["manifestPath"])
+        lock = path.with_suffix(".json.lock")
+        with guard.ManifestLock(path):
+            set_terminal(path, "INDETERMINATE", failure_code="POST_DISPATCH_UNCONFIRMED")
+            before = lock.read_bytes()
+            status = self.controller.bootstrap_status()
+            self.assertTrue(status["lastResultProvisional"])
+            self.assertIn("result is pending", manager._human_status(status))
+            self.assertEqual(lock.read_bytes(), before)
+        status = self.controller.bootstrap_status()
+        self.assertFalse(status.get("lastResultProvisional"))
+        self.assertEqual(status["lastResult"]["state"], "INDETERMINATE")
+        self.assertIn("Outcome unknown", manager._human_status(status))
+
+    def test_current_result_overrides_older_success_even_when_sync_fails(self) -> None:
+        for outcome, code in (("NO_ACTION", "POST_DISPATCH_NOTHING_TO_RESET"),
+                              ("INDETERMINATE", "POST_DISPATCH_UNCONFIRMED")):
+            with self.subTest(outcome=outcome):
+                if outcome == "NO_ACTION":
+                    self.finish_first()
+                    self.assert_only_second(self.controller.sync())
+                saved = self.policy()
+                self.assertEqual(saved["lastResult"]["state"], "SUCCEEDED")
+                path = Path(saved["currentJob"]["manifestPath"])
+                set_terminal(path, outcome, failure_code=code)
+                status = self.controller.bootstrap_status()
+                self.assertEqual(status["lastResult"]["state"], outcome)
+                self.assertNotIn("Used successfully", manager._human_status(status))
+                self.assertEqual(self.policy(), saved)
+                with mock.patch.object(self.services, "validate_cli",
+                                       side_effect=manager.ManagerError("CLI_VALIDATION_FAILED")):
+                    failed = self.controller.sync()
+                self.assertEqual(failed["blockedCode"], "CLI_VALIDATION_FAILED")
+                self.assertEqual(failed["lastResult"]["state"], outcome)
+                if outcome == "INDETERMINATE":
+                    with mock.patch.object(self.controller, "_result_pending", return_value=True):
+                        pending = self.controller.bootstrap_status()
+                    self.assertTrue(pending["lastResultProvisional"])
+                    self.assertIn("result is pending", manager._human_status(pending))
+                    self.assertNotIn("Outcome unknown", manager._human_status(pending))
+
+    def test_success_needs_verified_absence_and_rejects_changed_expiry_after_restart(self) -> None:
+        path = self.finish_first()
+        self.controller.pause()
+        self.services.rows.append(self.first)
+        self.assertEqual(self.controller.enable()["reservationStatus"], "waiting")
+        self.services.rows[-1] = dict(self.first, expiresAt=None)
+        self.assertEqual(self.controller.sync()["blockedCode"], "TARGET_METADATA_CHANGED")
+        self.assertEqual(self.policy()["currentJob"]["manifestPath"], str(path))
+        self.assertEqual(self.services.created, 1)
+        self.services.rows = []
+        self.assertEqual(self.controller.sync()["reservationStatus"], "none")
+        self.assertIsNone(self.policy()["currentJob"])
+        self.controller = manager.Controller(self.root, services=self.services, now=lambda: self.clock[0])
+        self.clock[0] = self.first["expiresAt"] + 1
+        self.services.rows = [self.later, dict(self.first, expiresAt=NOW + 1700)]
+        self.assertEqual(self.controller.enable()["blockedCode"], "QUARANTINED_CREDIT_REAPPEARED")
+        self.assertEqual(self.services.created, 1)
+
+    def test_legacy_job_cannot_displace_an_unrecorded_success(self) -> None:
+        path = self.finish_first()
+        write_manifest(self.root, self.second, suffix="legacy")
+        self.assertEqual(self.controller.sync()["blockedCode"], "MULTIPLE_ACTIVE_JOBS")
+        self.assertEqual(self.policy()["currentJob"]["manifestPath"], str(path))
+        self.assertEqual(self.services.created, 1)
+        self.assert_only_second(self.controller.sync())
+        self.assertEqual(self.policy()["quarantine"][0]["creditIdSha256"], self.first["creditIdSha256"])
+
+    def test_interrupted_release_keeps_the_result_and_absence_with_the_reference(self) -> None:
+        self.finish_first()
+        reference = self.policy()["currentJob"]
+        save = self.controller._save_policy
+
+        def interrupt(policy):
+            if policy["currentJob"] is None:
+                raise OSError("interrupted before enrollment")
+            save(policy)
+
+        with mock.patch.object(self.controller, "_save_policy", side_effect=interrupt):
+            with self.assertRaisesRegex(OSError, "interrupted"):
+                self.controller.sync()
+        saved = self.policy()
+        self.assertEqual(saved["currentJob"], reference)
+        self.assertEqual(saved["lastResult"]["state"], "SUCCEEDED")
+        self.assertIsNotNone(saved["quarantine"][0]["absentObservedAtUtc"])
+        self.services.rows.append(self.first)
+        self.assertEqual(self.controller.sync()["blockedCode"], "QUARANTINED_CREDIT_REAPPEARED")
+        self.services.rows.pop()
+        self.assert_only_second(self.controller.sync())
+        self.assertEqual(self.services.created, 2)
+
+    def test_beta12_late_reappearance_can_recover_once_absent(self) -> None:
+        self.finish_first()
+        self.services.rows = []
+        self.controller.sync()
+        entry, = self.policy()["quarantine"]
+        self.edit_policy(quarantine=[dict(entry, reason="EARLIER_CREDIT_TOO_LATE", absentObservedAtUtc=None)])
+        self.services.rows = [self.second]
+        self.assert_only_second(self.controller.sync())
+        self.services.rows.append(self.first)
+        self.assertEqual(self.controller.sync()["blockedCode"], "QUARANTINED_CREDIT_REAPPEARED")
+
+    def test_beta12_detached_success_cannot_be_enrolled_again(self) -> None:
+        self.finish_first()
+        self.assert_only_second(self.controller.sync())
+        # beta.12 retained the successful manifest but not its quarantine entry.
+        self.edit_policy(quarantine=[])
+        self.clock[0] = self.second["expiresAt"] - 850
+        self.services.rows.append(dict(self.first, expiresAt=NOW + 1050))
+        for _ in range(2):
+            self.assertEqual(self.controller.sync()["blockedCode"], "QUARANTINED_CREDIT_REAPPEARED")
+            self.assertIsNone(self.policy()["quarantine"][0]["absentObservedAtUtc"])
+        self.assertEqual(self.services.disarmed, [])
+        self.assertEqual(self.services.created, 2)
+        self.services.rows = [self.second]
+        self.assert_only_second(self.controller.sync())
+        entry, = self.policy()["quarantine"]
+        self.assertEqual(entry["creditIdSha256"], self.first["creditIdSha256"])
+        self.assertIsNotNone(entry["absentObservedAtUtc"])
+
+    def test_reappearance_does_not_release_a_possibly_dispatched_successor(self) -> None:
+        self.finish_first()
+        self.assert_only_second(self.controller.sync())
+        path = Path(self.policy()["currentJob"]["manifestPath"])
+        data = json.loads(path.read_text(encoding="utf-8"))
+        data.update(state="WAITING", armed=False)
+        data["execution"]["phase"] = "postDispatch"
+        path.write_text(json.dumps(data), encoding="utf-8")
+        self.services.rows.append(self.first)
+        lost = self.controller.sync()
+        self.assertEqual(lost["lastResult"]["state"], "INDETERMINATE")
+        self.services.rows = [self.second, self.later]
+        self.assertEqual(self.controller.enable()["reservationStatus"], "waiting")
+        self.services.rows = [self.later]
+        self.clock[0] = self.second["expiresAt"] - 1
+        self.assertEqual(self.controller.sync()["reservationStatus"], "waiting")
+        self.assertEqual(self.services.created, 2)
+        self.clock[0] += 1
+        self.assertEqual(self.controller.sync()["reservationStatus"], "scheduled")
+        self.assertEqual(self.services.created, 3)
+
+    def test_absent_success_does_not_hide_a_late_successor(self) -> None:
+        self.finish_first()
+        self.clock[0] = self.second["expiresAt"] - MINIMUM + 1
+        status = self.controller.sync()
+        self.assertEqual(status["lastResult"]["state"], "SUCCEEDED")
+        self.assertEqual(status["reservationReason"], LATE)
+        self.assertEqual(self.controller.bootstrap_status()["reservationReason"], LATE)
+        self.assertEqual(self.services.created, 1)
+
+    def test_absent_unconfirmed_request_still_waits_for_expiry(self) -> None:
+        self.finish_first("INDETERMINATE", "POST_DISPATCH_UNCONFIRMED")
+        for at in (NOW, self.first["expiresAt"] - 1):
+            self.clock[0] = at
+            status = self.controller.enable()
+            self.assertEqual(status["reservationStatus"], "waiting")
+            self.assert_no_reason(status)
+        self.clock[0] += 1
+        self.assertEqual(self.controller.sync()["reservationReason"], LATE)
+        self.assertEqual(self.services.created, 1)
 
     def test_unfinished_setup_keeps_the_paused_reference_until_verified(self) -> None:
         self.services.rows = [self.later]

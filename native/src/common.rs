@@ -69,7 +69,35 @@ pub fn valid_hash(s: &str) -> bool {
         && s.bytes()
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
+// A v3/v4 manifest describes one job (roughly 1-2 KiB in the review
+// fixtures). Leave room for escaped executable/home paths and legacy fields.
+// Snapshots can include multiple task XML documents and have no such bound.
+pub(crate) const MAX_MANIFEST_BYTES: usize = 256 * 1024;
+
+fn live_manifest(p: &Path) -> bool {
+    p.parent()
+        .and_then(Path::file_name)
+        .is_some_and(|dir| dir.eq_ignore_ascii_case("manifests"))
+        && p.extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+}
+fn parse_manifest(reader: impl Read) -> R<Value> {
+    let mut bytes = Vec::with_capacity(4096);
+    reader
+        .take(MAX_MANIFEST_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "READ")?;
+    check(bytes.len() <= MAX_MANIFEST_BYTES, "MANIFEST_TOO_LARGE")?;
+    serde_json::from_slice(&bytes).map_err(|_| "JSON")
+}
+pub(crate) fn read_manifest(p: &Path) -> R<Value> {
+    parse_manifest(File::open(p).map_err(|_| "READ")?)
+}
 pub fn read(p: &Path) -> R<Value> {
+    // Guard/controller also re-read the live file directly under their locks.
+    if live_manifest(p) {
+        return read_manifest(p);
+    }
     serde_json::from_slice(&fs::read(p).map_err(|_| "READ")?).map_err(|_| "JSON")
 }
 pub fn atomic(p: &Path, bytes: &[u8]) -> R<()> {
@@ -88,8 +116,15 @@ const REPLACE_POLL: Duration = Duration::from_millis(20);
 
 /// Moves the synced file into place, retrying the same file for a limited time.
 /// The wait must not hide another writer, so any change to the destination ends it.
-fn replace(mut tmp: tempfile::NamedTempFile, p: &Path, mut wait: impl FnMut(Duration)) -> R<()> {
-    let before = stamp(p);
+fn replace(tmp: tempfile::NamedTempFile, p: &Path, wait: impl FnMut(Duration)) -> R<()> {
+    replace_from(tmp, p, stamp(p), wait)
+}
+fn replace_from(
+    mut tmp: tempfile::NamedTempFile,
+    p: &Path,
+    before: R<Option<[u32; 7]>>,
+    mut wait: impl FnMut(Duration),
+) -> R<()> {
     let start = Instant::now();
     loop {
         let failed = match tmp.persist(p) {
@@ -129,7 +164,10 @@ fn stamp(p: &Path) -> R<Option<[u32; 7]>> {
             && info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_READONLY) == 0,
         "WRITE",
     )?;
-    Ok(Some([
+    Ok(Some(file_stamp(&info)))
+}
+fn file_stamp(info: &BY_HANDLE_FILE_INFORMATION) -> [u32; 7] {
+    [
         info.dwVolumeSerialNumber,
         info.nFileIndexHigh,
         info.nFileIndexLow,
@@ -137,10 +175,14 @@ fn stamp(p: &Path) -> R<Option<[u32; 7]>> {
         info.nFileSizeLow,
         info.ftLastWriteTime.dwHighDateTime,
         info.ftLastWriteTime.dwLowDateTime,
-    ]))
+    ]
 }
 pub fn save(p: &Path, v: &Value) -> R<()> {
-    atomic(p, &serde_json::to_vec_pretty(v).map_err(|_| "JSON")?)
+    let bytes = serde_json::to_vec_pretty(v).map_err(|_| "JSON")?;
+    if live_manifest(p) {
+        check(bytes.len() <= MAX_MANIFEST_BYTES, "MANIFEST_TOO_LARGE")?;
+    }
+    atomic(p, &bytes)
 }
 pub fn text<'a>(v: &'a Value, k: &str) -> R<&'a str> {
     v[k].as_str()
@@ -244,6 +286,48 @@ pub fn hold(p: &Path, write: bool) -> File {
         .open(p)
         .unwrap()
 }
+
+#[cfg(test)]
+mod manifest_tests {
+    use super::*;
+
+    #[test]
+    fn manifest_reader_stops_at_the_first_excess_byte() {
+        let mut bytes = std::io::Cursor::new(vec![b'{'; MAX_MANIFEST_BYTES * 4]);
+        assert_eq!(parse_manifest(&mut bytes), Err("MANIFEST_TOO_LARGE"));
+        assert_eq!(bytes.position(), MAX_MANIFEST_BYTES as u64 + 1);
+        struct Failed;
+        impl Read for Failed {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("read interrupted"))
+            }
+        }
+        let partial = b"{}".as_slice().chain(Failed);
+        assert_eq!(parse_manifest(partial), Err("READ"));
+    }
+
+    #[test]
+    fn only_live_manifests_have_the_job_size_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("manifests/managed-test.json");
+        let oversized = Value::String("x".repeat(MAX_MANIFEST_BYTES));
+        save(&file, &Value::Null).unwrap();
+        assert_eq!(save(&file, &oversized), Err("MANIFEST_TOO_LARGE"));
+        assert_eq!(read(&file), Ok(Value::Null));
+        fs::write(&file, oversized.to_string()).unwrap();
+        assert_eq!(read(&file), Err("MANIFEST_TOO_LARGE"));
+        for path in [
+            "backups/id/snapshot.json",
+            "backups/id/2",
+            "state/migration.json",
+        ] {
+            let backup = dir.path().join(path);
+            save(&backup, &oversized).unwrap();
+            assert_eq!(read(&backup).unwrap(), oversized);
+        }
+    }
+}
+
 /// Real file handles in a temporary directory.
 #[cfg(test)]
 mod replace_tests {

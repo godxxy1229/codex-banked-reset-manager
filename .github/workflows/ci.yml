@@ -100,13 +100,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+        python: ["3.11", "3.12", "3.14"]
         include:
           - { label: Windows x64, os: windows-latest, arch: x64, python: "3.13",
-              required: test_transport test_linux_pause test_installer_admission test_manager_subprocess test_ci_release_candidate }
-          - { label: Ubuntu x64, os: ubuntu-24.04, arch: x64, python: "3.12",
-              required: test_transport test_linux_guard test_linux_installer test_linux_manager test_linux_logs test_linux_python_recovery test_linux_dispatch_retry test_linux_pause test_linux_status_reason }
-          - { label: Ubuntu ARM64, os: ubuntu-24.04-arm, arch: arm64, python: "3.12",
-              required: test_transport test_linux_guard test_linux_installer test_linux_manager test_linux_logs test_linux_python_recovery test_linux_dispatch_retry test_linux_pause test_linux_status_reason test_linux_arm64 }
+              required: test_transport test_linux_pause test_manifest_limits test_cli_compatibility test_installer_admission test_manager_subprocess test_ci_release_candidate }
+          - { label: Ubuntu x64, os: ubuntu-24.04, arch: x64,
+              required: test_transport test_cli_compatibility test_manifest_limits test_linux_send_boundary test_linux_install_resume test_linux_guard test_linux_installer test_linux_manager test_linux_logs test_linux_python_recovery test_linux_dispatch_retry test_linux_pause test_linux_status_reason }
+          - { label: Ubuntu ARM64, os: ubuntu-24.04-arm, arch: arm64,
+              required: test_transport test_cli_compatibility test_manifest_limits test_linux_send_boundary test_linux_install_resume test_linux_guard test_linux_installer test_linux_manager test_linux_logs test_linux_python_recovery test_linux_dispatch_retry test_linux_pause test_linux_status_reason test_linux_arm64 }
     steps:
       - uses: actions/checkout@v5
         with: { persist-credentials: false }
@@ -168,6 +170,33 @@ jobs:
         if: always() && steps.session.outputs.mode == 'ci-user-service'
         run: sudo -n systemctl stop "user@$(id -u).service"
 
+  linux-cli:
+    name: Linux CLI (${{ matrix.arch }}, Python ${{ matrix.python }}, npm ${{ matrix.npm }})
+    if: github.event_name != 'pull_request'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+        npm: ["11.12.0", "12.2.3"]
+        include:
+          - { os: ubuntu-24.04, arch: x64 }
+          - { os: ubuntu-24.04-arm, arch: arm64 }
+          - { npm: "11.12.0", python: "3.11" }
+          - { npm: "12.2.3", python: "3.14" }
+    steps:
+      - uses: actions/checkout@v5
+        with: { persist-credentials: false }
+      - uses: actions/setup-python@v6
+        with: { python-version: "${{ matrix.python }}", architecture: "${{ matrix.arch }}" }
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+          package-manager-cache: false
+      - name: Check signed npm packages and schema in an isolated prefix
+        run: python3 -I -B tests/ci_linux_cli.py --arch "${{ matrix.arch }}" --npm "${{ matrix.npm }}"
+
   package:
     name: Package Windows x64 build for verification
     if: github.event_name != 'pull_request'
@@ -186,9 +215,15 @@ jobs:
         id: build
         shell: pwsh
         run: |
+          $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TEMP 'package target'
           ./native/package.ps1
+          $built = Join-Path $env:CARGO_TARGET_DIR 'x86_64-pc-windows-msvc/release/codex-reset-manager.exe'
           $sha = (Get-FileHash dist/CodexResetManager-x64.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ((Get-FileHash -LiteralPath $built).Hash -ine $sha) { throw 'Unexpected package source' }
           "sha256=$sha" >> $env:GITHUB_OUTPUT
+      - name: Check the packaged preview, storage and CLI detection on x64
+        shell: pwsh
+        run: tests/ci_windows_arm.ps1 -Executable dist/CodexResetManager-x64.exe -HostArchitecture X64
       - name: Check signed x64 CLIs (baseline, minimum and newer)
         shell: pwsh
         run: pwsh -NoProfile -File tests/ci_signed_cli.ps1 -Architecture x64 -Version All
@@ -282,7 +317,7 @@ jobs:
   release-candidate:
     name: Identify verified release candidate
     if: github.event_name != 'pull_request'
-    needs: [rust, python, com, package, windows-arm, com-tests-x64, windows-arm-com]
+    needs: [rust, python, com, linux-cli, package, windows-arm, com-tests-x64, windows-arm-com]
     runs-on: windows-latest
     timeout-minutes: 5
     outputs:

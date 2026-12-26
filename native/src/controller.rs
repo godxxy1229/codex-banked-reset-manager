@@ -413,10 +413,89 @@ pub(crate) fn reservation_status(s: &Value) -> &'static str {
     }
 }
 
+// Only accept a complete pre-dispatch record written by Job::finish.
+fn unsent_terminal(j: &Job, state: &str, code: &str) -> bool {
+    unsent_record(&j.data, state, code)
+}
+
+fn unsent_record(data: &Value, state: &str, code: &str) -> bool {
+    let exec = &data["execution"];
+    data["armed"] == false
+        && data["state"] == state
+        && exec.as_object().is_some_and(|fields| fields.len() == 4)
+        && exec["phase"] == "preDispatch"
+        && exec["result"] == state
+        && exec["failureCode"] == code
+        && exec["terminalAt"]
+            .as_str()
+            .is_some_and(|s| epoch(s).is_ok())
+}
+
+fn recorded_removal(j: &Job) -> bool {
+    removal_record(&j.data)
+}
+
+fn removal_record(data: &Value) -> bool {
+    unsent_record(data, "FAILED", REMOVED) || unsent_record(data, "DISARMED", REMOVED)
+}
+
+// Earlier versions could detach a failed pre-dispatch removal during pause
+// before sync saved its hash. Recover it as part of the normal inventory pass.
+// Do not reinterpret another account, the current job or a stronger barrier.
+pub(crate) fn recover_removals(
+    p: &mut Value,
+    current: Option<&Job>,
+    tasks: Option<&Tasks>,
+) -> R<()> {
+    let dir = root()?.join("manifests");
+    let scan = || {
+        let known: std::collections::HashSet<_> = p["quarantine"]
+            .as_array()
+            .ok_or("POLICY")?
+            .iter()
+            .filter_map(|item| item["creditIdSha256"].as_str())
+            .collect();
+        let mut missing = std::collections::BTreeMap::new();
+        inspect_history(&dir, current, |path, data| {
+            if data["execution"]["failureCode"] != REMOVED
+                || !p["accountEmailSha256"].is_string()
+                || data["account"]["emailSha256"] != p["accountEmailSha256"]
+            {
+                return Ok(());
+            }
+            check(removal_record(data), "JOB")?;
+            Job::check_archived(p, path, data)?;
+            let target = &data["target"];
+            let id = text(target, "creditIdSha256")?;
+            if !known.contains(id) {
+                let mut entry = target.clone();
+                entry["reason"] = json!(REMOVED);
+                for key in ["firstSeenAtUtc", "absentObservedAtUtc"] {
+                    entry[key] = data["execution"]["terminalAt"].clone();
+                }
+                missing.insert(id.to_owned(), entry);
+            }
+            Ok(())
+        })?;
+        Ok(missing)
+    };
+    let missing = match tasks {
+        Some(tasks) => tasks.check_inventory(current.map(|j| j.name.as_str()), scan)?,
+        None => scan()?,
+    };
+    if !missing.is_empty() {
+        p["quarantine"]
+            .as_array_mut()
+            .ok_or("POLICY")?
+            .extend(missing.into_values());
+    }
+    Ok(())
+}
+
 // Leave the original terminal evidence intact, including a guard failure
 // observed before a pause or a second cleanup after an interrupted sync.
 fn retire_unsent(p: &mut Value, j: &mut Job, reason: &str) -> R<()> {
-    if j.data["execution"]["result"].is_null() || reason == REMOVED {
+    if j.data["execution"]["result"].is_null() {
         j.finish("DISARMED", reason, false)?;
     }
     p["lastResult"] = outcome(j);
@@ -440,15 +519,15 @@ fn retire_sent(p: &mut Value, j: &Job) -> R<()> {
     p["lastResult"]["state"] = json!(result);
     Ok(())
 }
-/// The scheduler operations that a pause needs.
+/// The scheduler operations needed to retire a reservation.
 trait JobTasks {
-    fn list(&self) -> R<Vec<Task>>;
+    fn list_for(&self, current: &str) -> R<Vec<Task>>;
     fn get(&self, name: &str) -> R<Task>;
     fn disable(&self, name: &str) -> R<()>;
 }
 impl JobTasks for Tasks {
-    fn list(&self) -> R<Vec<Task>> {
-        Tasks::list(self)
+    fn list_for(&self, current: &str) -> R<Vec<Task>> {
+        self.inventory_list(Some(current))
     }
     fn get(&self, name: &str) -> R<Task> {
         Tasks::get(self, name)
@@ -517,7 +596,7 @@ fn finish_pause(p: &mut Value, tasks: R<&impl JobTasks>, explicit: bool) -> R<bo
         Ok(tasks) => match disable_job_task(tasks, &j) {
             Ok(true) => return Ok(false),
             Ok(false) => None,
-            Err("MISSING_TASK") if explicit => Some(tasks.list()?),
+            Err("MISSING_TASK") if explicit => Some(tasks.list_for(&j.name)?),
             Err(code) => return Err(code),
         },
         Err("NOT_INSTALLED") if explicit => Some(Vec::new()),
@@ -538,10 +617,8 @@ fn finish_pause(p: &mut Value, tasks: R<&impl JobTasks>, explicit: bool) -> R<bo
             && j.data["state"] == "PREPARED"
             && execution
                 == &json!({"phase":"preDispatch","result":null,"terminalAt":null,"failureCode":null});
-        let interrupted = j.data["armed"] == false
-            && j.data["state"] == "DISARMED"
-            && execution["result"] == "DISARMED"
-            && execution["failureCode"] == "PAUSED";
+        let interrupted = unsent_terminal(&j, "DISARMED", "PAUSED")
+            || unsent_terminal(&j, "DISARMED", "ENROLLMENT");
         check(
             j.cancel_matches()
                 && execution["phase"] == "preDispatch"
@@ -553,6 +630,12 @@ fn finish_pause(p: &mut Value, tasks: R<&impl JobTasks>, explicit: bool) -> R<bo
     if possibly_sent(&j) || j.data["execution"]["phase"] != "preDispatch" {
         retire_sent(p, &j)?;
     } else {
+        // A pause creates a cancel marker. It cannot undo an absence already
+        // confirmed by the guard. Persist it atomically with the unbinding.
+        if j.data["execution"]["failureCode"] == REMOVED {
+            check(recorded_removal(&j), "JOB")?;
+            quarantine(p, &j.data["target"], REMOVED)?;
+        }
         retire_unsent(p, &mut j, "PAUSED")?;
     }
     clear(p);
@@ -641,18 +724,17 @@ fn clear(p: &mut Value) {
     p["jobBinding"] = Value::Null;
 }
 fn removed_before_dispatch(j: &Job, present: bool, enabled: bool, at: i64) -> bool {
-    if j.data["execution"]["phase"] != "preDispatch" || j.cancelled() {
-        return false;
-    }
-    (matches!(j.data["state"].as_str(), Some("FAILED" | "DISARMED"))
-        && j.data["armed"] == false
-        && j.data["execution"]["result"] == j.data["state"]
-        && j.data["execution"]["failureCode"] == REMOVED)
-        || (!present && j.armed() && enabled && at < j.t - 15)
+    recorded_removal(j) || (!present && j.armed() && enabled && at < j.t - 15)
 }
-fn reconcile(p: &mut Value, tasks: &Tasks, j: &mut Job, rows: &[Credit], t: i64) -> R<bool> {
+fn reconcile(
+    p: &mut Value,
+    tasks: &impl JobTasks,
+    j: &mut Job,
+    rows: &[Credit],
+    t: i64,
+) -> R<bool> {
     let target = j.data["target"].clone();
-    let list = tasks.inventory_list(Some(&j.name))?;
+    let list = tasks.list_for(&j.name)?;
     check_active(&list, Some(j))?;
     let task = list.into_iter().find(|x| x.name == j.name);
     if let Some(ref x) = task {
@@ -666,14 +748,25 @@ fn reconcile(p: &mut Value, tasks: &Tasks, j: &mut Job, rows: &[Credit], t: i64)
         retire_sent(p, j)?;
     } else {
         check(j.data["execution"]["phase"] == "preDispatch", "JOB")?;
+        check(
+            j.data["execution"]["failureCode"] != REMOVED || recorded_removal(j),
+            "JOB",
+        )?;
         let same = earliest(rows)?.is_some_and(|x| x.target == target);
         let present = rows
             .iter()
             .find(|x| x.target["creditIdSha256"] == target["creditIdSha256"]);
         check(present.is_none_or(|x| x.target == target), "TARGET")?;
-        if j.armed() && same && t < j.t - 15 && task.as_ref().is_some_and(|x| x.enabled) {
+        if j.armed()
+            && present.is_some()
+            && t < j.t - 15
+            && task.as_ref().is_some_and(|x| x.enabled)
+        {
+            // A returning, earlier credit must not displace a valid successor.
             check(!barrier(p, rows, t)?, "QUARANTINE")?;
-            return Ok(true);
+            if same {
+                return Ok(true);
+            }
         }
         // An absence is not a redemption. Persist the observation before
         // retiring A, so a restart cannot silently re-arm it.
@@ -801,7 +894,7 @@ fn update(sync: &mut SyncLock, p: &mut Value, enable: bool, notify: &dyn Fn(Stag
     let tasks = Tasks::open(false)?;
     tasks.get(SYNC)?.verify(&exe()?, None, None)?;
     let mut current = Job::from(p)?;
-    inventory(&tasks, current.as_ref())?;
+    recover_removals(p, current.as_ref(), Some(&tasks))?;
     let _m = current
         .as_ref()
         .map(|j| lock(&j.path.with_extension("json.lock")))
@@ -1152,7 +1245,7 @@ fn only_proven_unsent_removals_can_advance() {
     assert!(!removed_before_dispatch(&j, true, true, 1700));
     assert!(!removed_before_dispatch(&j, false, false, 1700));
     assert!(!removed_before_dispatch(&j, false, true, 1985));
-    j.data = json!({"state":"FAILED","armed":false,"execution":{"phase":"preDispatch","result":"FAILED","failureCode":REMOVED}});
+    j.data = json!({"state":"FAILED","armed":false,"execution":{"phase":"preDispatch","result":"FAILED","failureCode":REMOVED,"terminalAt":utc(1700)}});
     assert!(removed_before_dispatch(&j, false, false, 1700));
     j.data["execution"]["phase"] = json!("postDispatch");
     assert!(!removed_before_dispatch(&j, false, false, 1700));

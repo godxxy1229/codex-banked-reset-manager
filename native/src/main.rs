@@ -5,6 +5,7 @@ mod controller;
 mod guard;
 mod model;
 mod server;
+mod storage;
 mod tasks;
 mod trust;
 use common::*;
@@ -14,8 +15,10 @@ mod ui;
 use serde_json::{Value, json};
 fn command(args: &[&str], notify: &dyn Fn(controller::Stage)) -> R<Value> {
     match args {
+        ["--version"] => return Ok(json!({"version":env!("CARGO_PKG_VERSION")})),
         [] | ["ui"] | ["preview"] => ui::run(args == ["preview"])?,
         ["preflight"] => return install::check_install(false),
+        ["storage"] => return storage::report(),
         // Isolate package, publisher, version and schema diagnostics from
         // sign-in, scheduling, clock checks and existing installation state.
         ["check-cli"] => {

@@ -18,13 +18,24 @@ struct Fake {
     broken: Cell<bool>,
     opened: Cell<usize>,
     disabled: Cell<usize>,
+    listed_only: Cell<bool>,
 }
 impl JobTasks for &Fake {
-    fn list(&self) -> R<Vec<Task>> {
+    fn list_for(&self, current: &str) -> R<Vec<Task>> {
         check(!self.broken.get(), "SCHEDULER")?;
-        Ok(Vec::new())
+        if self.listed_only.get() {
+            let task = self.task.borrow();
+            let (name, xml) = task.as_ref().unwrap();
+            return Ok(vec![Task::stored(name, xml)]);
+        }
+        match self.get(current) {
+            Ok(task) => Ok(vec![task]),
+            Err("MISSING_TASK") => Ok(Vec::new()),
+            Err(code) => Err(code),
+        }
     }
     fn get(&self, name: &str) -> R<Task> {
+        check(!self.listed_only.get(), "MISSING_TASK")?;
         let task = self.task.borrow();
         let (_, xml) = task
             .as_ref()
@@ -247,6 +258,166 @@ fn sent_or_uncertain_results_stay_quarantined() {
         assert_eq!(p["quarantine"].as_array().unwrap().len(), 1);
         assert_eq!(p["quarantine"][0]["reason"], expected);
         assert_eq!(p["quarantine"][0]["creditIdSha256"], digest(b"fake"));
+    }
+}
+
+#[test]
+fn pause_keeps_a_proven_removal_even_if_cleanup_is_delayed() {
+    for (state, delayed) in [("FAILED", false), ("FAILED", true), ("DISARMED", false)] {
+        let f = Fixture::new();
+        let evidence = f.finish(state, REMOVED, false);
+        let at = f.job.t - 300;
+        f.fake.running.set(delayed);
+        f.pause().unwrap();
+        if delayed {
+            f.assert_pending();
+            f.fake.running.set(false);
+            f.resume().unwrap();
+        }
+        f.assert_clean();
+        f.pause().unwrap();
+        assert_eq!(f.manifest(), evidence);
+        let mut p = stored().unwrap();
+        assert_eq!(p["lastResult"]["state"], "DISARMED");
+        assert_eq!(p["lastResult"]["failureCode"], REMOVED);
+        assert_eq!(p["quarantine"].as_array().unwrap().len(), 1);
+        assert_eq!(p["quarantine"][0]["reason"], REMOVED);
+        assert!(p["quarantine"][0]["absentObservedAtUtc"].is_string());
+        let row = |id: &str, t: i64| {
+            json!({"id":id,"expiresAt":t,"grantedAt":1,
+                   "status":"available","resetType":"codexRateLimits"})
+        };
+        p["enabled"] = json!(true);
+        let next =
+            server::parse(&json!({"availableCount":1,"credits":[row("next", at + 1300)]})).unwrap();
+        for expiry in [f.job.t, at + 2400] {
+            let rows = server::parse(&json!({"availableCount":2,
+                "credits":[row("fake", expiry),row("next", at + 1300)]}))
+            .unwrap();
+            release_unenrolled(&mut p, &rows, at).unwrap();
+            assert_eq!(barrier(&mut p, &rows, at), Err("QUARANTINE"));
+            assert_eq!(barrier(&mut p, &next, at), Ok(false));
+            assert!(available(at + 1300, at, at));
+            assert!(!available(at + 1300, f.job.t, f.job.t));
+        }
+    }
+}
+
+#[test]
+fn a_removal_code_alone_does_not_prove_an_unsent_result() {
+    let f = Fixture::new();
+    let mut invalid = f.finish("FAILED", REMOVED, false);
+    invalid["execution"]["terminalAt"] = Value::Null;
+    save(&f.job.path, &invalid).unwrap();
+    assert_eq!(f.pause(), Err("JOB"));
+    f.assert_pending();
+    assert_eq!(f.manifest(), invalid);
+    assert_eq!(stored().unwrap()["quarantine"], json!([]));
+
+    let evidence = f.finish("FAILED", REMOVED, true);
+    f.resume().unwrap();
+    f.assert_clean();
+    assert_eq!(f.manifest(), evidence);
+    let mut p = stored().unwrap();
+    assert_eq!(p["lastResult"]["state"], "INDETERMINATE");
+    assert_eq!(p["quarantine"][0]["reason"], "INDETERMINATE");
+    assert_eq!(barrier(&mut p, &[], f.job.t - 1), Ok(true));
+}
+
+#[test]
+fn returning_earlier_credit_does_not_cancel_an_existing_successor_inside_the_margin() {
+    for reason in [REMOVED, "SUCCEEDED"] {
+        let mut f = Fixture::new();
+        let mut p = stored().unwrap();
+        let at = f.job.t - 850;
+        let row = |id: &str, t: i64| {
+            json!({"id":id,"expiresAt":t,"grantedAt":1,
+                   "status":"available","resetType":"codexRateLimits"})
+        };
+        let rows = server::parse(&json!({"availableCount":2,
+            "credits":[row("prior", at + 300),row("fake", f.job.t)]}))
+        .unwrap();
+        quarantine(&mut p, &rows[0].target, reason).unwrap();
+        assert_eq!(barrier(&mut p, &rows[1..], at - 1), Ok(false));
+        assert!(!available(f.job.t, at, at));
+        let before = p.clone();
+        assert_eq!(
+            reconcile(&mut p, &&f.fake, &mut f.job, &rows, at),
+            Err("QUARANTINE")
+        );
+        assert_eq!(
+            reconcile(&mut p, &&f.fake, &mut f.job, &rows[1..], at + 1),
+            Ok(true)
+        );
+        assert_eq!(p, before);
+        assert_eq!(f.fake.disabled.get(), 0);
+        assert!(f.job.armed());
+        assert_eq!(f.manifest(), f.job.data);
+    }
+}
+
+#[test]
+fn direct_pause_can_retire_a_missing_task_after_failed_registration() {
+    let mut f = Fixture::new();
+    f.fake.task.take();
+    f.fake.enabled.set(false);
+    f.job.data["armed"] = json!(false);
+    f.job.data["state"] = json!("PREPARED");
+    f.job.save().unwrap();
+    let mut p = stored().unwrap();
+    f.job.bind(&mut p);
+    store(&mut p).unwrap();
+    // Enrollment stopped after writing the failure but before clearing the binding.
+    let evidence = f.finish("DISARMED", "ENROLLMENT", false);
+    f.fake.broken.set(true);
+    assert_eq!(f.pause(), Err("SCHEDULER"));
+    f.assert_pending();
+    f.fake.broken.set(false);
+    assert_eq!(f.resume(), Err("MISSING_TASK"));
+    f.assert_pending();
+    f.pause().unwrap();
+    f.assert_clean();
+    f.resume().unwrap();
+    f.pause().unwrap();
+    assert_eq!(f.manifest(), evidence);
+    assert_eq!(stored().unwrap()["lastResult"]["failureCode"], "ENROLLMENT");
+    assert_eq!(f.fake.disabled.get(), 0);
+}
+
+#[test]
+fn missing_task_requires_exact_unsent_enrollment_evidence() {
+    for case in [
+        "listed",
+        "phase",
+        "result",
+        "terminalAt",
+        "date",
+        "extra",
+        "armed",
+        "state",
+    ] {
+        let f = Fixture::new();
+        let mut data = f.finish("DISARMED", "ENROLLMENT", false);
+        if case == "listed" {
+            f.fake.listed_only.set(true);
+        } else {
+            f.fake.task.take();
+            match case {
+                "phase" => data["execution"]["phase"] = json!("postDispatch"),
+                "result" => data["execution"]["result"] = json!("INDETERMINATE"),
+                "terminalAt" => data["execution"]["terminalAt"] = Value::Null,
+                "date" => data["execution"]["terminalAt"] = json!("invalid"),
+                "extra" => data["execution"]["provisional"] = json!(true),
+                "armed" => data["armed"] = json!(true),
+                "state" => data["state"] = json!("FAILED"),
+                _ => unreachable!(),
+            }
+            save(&f.job.path, &data).unwrap();
+        }
+        assert!(f.pause().is_err(), "{case}");
+        f.assert_pending();
+        assert_eq!(f.manifest(), data);
+        assert_eq!(f.fake.disabled.get(), 0);
     }
 }
 
@@ -531,4 +702,43 @@ pub(crate) fn pause_running_job() {
     assert_eq!(stored().unwrap()["enabled"], false);
     assert!(!fake.enabled.get());
     assert!(j.cancelled());
+}
+
+#[test]
+fn archived_removal_requires_a_matching_record_and_keeps_existing_barriers() {
+    let mut f = Fixture::new();
+    let mut p = stored().unwrap();
+    f.job.finish("FAILED", REMOVED, false).unwrap();
+    f.job.cancel().unwrap();
+    recover_removals(&mut p, Some(&f.job), None).unwrap();
+    assert_eq!(p["quarantine"], json!([]));
+    clear(&mut p);
+    let mut other = p.clone();
+    other["accountEmailSha256"] = json!(digest(b"other"));
+    recover_removals(&mut other, None, None).unwrap();
+    assert_eq!(other["quarantine"], json!([]));
+    p["nativeSha256"] = json!(digest(b"beta13"));
+    recover_removals(&mut p, None, None).unwrap();
+    let mut stronger = p.clone();
+    stronger["quarantine"][0]["reason"] = json!("INDETERMINATE");
+    let original = stronger.clone();
+    recover_removals(&mut stronger, None, None).unwrap();
+    assert_eq!(stronger, original);
+    assert_eq!(barrier(&mut stronger, &[], now()), Ok(true));
+    for (path, value) in [
+        ("/execution/phase", json!("postDispatch")),
+        ("/execution/terminalAt", json!("invalid")),
+        ("/jobId", json!(uuid::Uuid::new_v4().to_string())),
+        ("/task/name", json!("foreign")),
+        ("/schedule/expiresAtUtc", json!(utc(now()))),
+        ("/target/grantedAt", json!(-1)),
+        ("/nativeSha256", json!("bad")),
+    ] {
+        let mut broken = f.job.data.clone();
+        *broken.pointer_mut(path).unwrap() = value;
+        save(&f.job.path, &broken).unwrap();
+        p["quarantine"] = json!([]);
+        assert!(recover_removals(&mut p, None, None).is_err(), "{path}");
+        assert_eq!(p["quarantine"], json!([]));
+    }
 }

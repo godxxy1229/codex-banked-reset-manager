@@ -75,7 +75,7 @@ class FakeSystemd:
                 "Id": name,
                 "ActiveState": state,
                 "MainPID": pid,
-                "LoadState": "loaded",
+                "LoadState": "loaded" if (self.unit_dir / name).is_file() else "not-found",
                 "FragmentPath": str(self.unit_dir / name),
                 "DropInPaths": self.drop_ins.get(name, ""),
                 "NeedDaemonReload": "yes" if name in self.reload_needed else "no",
@@ -320,7 +320,8 @@ class PythonRecoveryCase(unittest.TestCase):
             },
         }
         guard_source._validate_manifest(manifest)
-        self.manifest.write_text(json.dumps(manifest), encoding="utf-8")
+        # Setup may need to verify the exact pre-trigger bytes the guard saved.
+        guard_source._atomic_write_json(self.manifest, manifest)
         guard = Path(str(self.old_policy["runtimeGuard"]))
         runtime = installer.RuntimeFiles(
             self.old_python, self.base, self.base, guard, None, guard, npm=self.npm
@@ -698,6 +699,49 @@ class ReservationTests(PythonRecoveryCase):
         self.assertEqual(self.setup(FLAG)["automaticUse"], "paused")
         self.assertEqual(len(self.guard_calls), 1)
         self.assertEqual(self.manifest.read_bytes(), before)
+
+    def interrupt_before_disarm(self) -> None:
+        self.install_with_old_python()
+        self.reserve()
+        self.remove_old_python()
+        with (mock.patch.object(installer, "_invoke_guard_cli", side_effect=KeyboardInterrupt),
+              self.assertRaises(KeyboardInterrupt)):
+            self.setup(FLAG)
+        self.assertIs(self.policy()["enabled"], False)
+        self.assertTrue((self.layout.state / "python-replacement.json").is_file())
+        self.interpreter(self.old_python.name)
+        self.assertIsNone(installer._pinned_python_problem(self.old_python))
+
+    def test_restored_python_can_only_finish_the_pending_cancellation(self) -> None:
+        for reuse in (False, True):
+            with self.subTest(reuse=reuse):
+                self.setUp()
+                self.interrupt_before_disarm()
+                selected = self.old_python if reuse else self.new_python
+                original = self.policy()["currentJob"]
+                self.assertIn(FLAG, self.refused())
+                self.assertEqual(self.setup(FLAG, python=selected)["automaticUse"], "paused")
+                self.assert_uses_python(selected)
+                self.assertEqual(self.policy()["currentJob"], original)
+                self.assertFalse((self.layout.state / "python-replacement.json").exists())
+                self.assertEqual(json.loads(self.manifest.read_bytes())["state"], "DISARMED")
+                self.assertNotIn(self.timer, self.systemd.enabled | self.systemd.active)
+                self.assertEqual(len(self.guard_calls), 1)
+
+    def test_restored_python_does_not_authorize_changed_cancellation(self) -> None:
+        self.interrupt_before_disarm()
+        data = self.manifest.read_bytes()
+        self.change_manifest("DISPATCHING", phase="postDispatch")
+        self.refused(FLAG)
+        manifest = json.loads(data)
+        manifest["target"]["grantedAt"] -= 1
+        guard_source._atomic_write_json(self.manifest, manifest)
+        self.assertIn("changed", self.refused(FLAG))
+        self.manifest.write_bytes(data)
+        self.change_policy(accountEmailSha256="b" * 64)
+        self.assertIn("account", self.refused(FLAG))
+        self.assertTrue((self.layout.state / "python-replacement.json").is_file())
+        self.assertIn(self.timer, self.systemd.active & self.systemd.enabled)
 
     def test_job_change_during_planning_preserves_both_jobs(self) -> None:
         self.install_with_old_python()

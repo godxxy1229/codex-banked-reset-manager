@@ -6,8 +6,10 @@ real Codex binary and never contact an account or consume a reset credit.
 
 from __future__ import annotations
 
+import contextlib
 import io
 import json
+import os
 import sys
 import unittest
 from pathlib import Path
@@ -47,6 +49,61 @@ class AppServerTransportTests(unittest.TestCase):
         )
         self.addCleanup(instance.close)
         return instance
+
+    def test_pinned_launch_passes_the_inspected_file_to_exec(self) -> None:
+        # Exercise descriptor selection only. Never run the fixture as a CLI.
+        transport = AppServerTransport(FAKE_SERVER, FAKE_CODEX_HOME)
+        stamp = guard._linux_binary_stamp(FAKE_SERVER)
+        transport.linux_launch_stamp = stamp
+
+        def inspect(command, *, executable, pass_fds, **kwargs):
+            fd, = pass_fds
+            self.assertEqual(command, [str(FAKE_SERVER), "app-server", "--stdio"])
+            self.assertEqual(executable, f"/proc/self/fd/{fd}")
+            self.assertTrue(os.path.samestat(os.fstat(fd), FAKE_SERVER.stat()))
+            return mock.Mock()
+
+        with (mock.patch.object(guard.subprocess, "Popen", side_effect=inspect) as launch,
+              mock.patch.object(transport, "_initialize", return_value={})):
+            transport.start()
+            transport.close()
+            launch.assert_called_once()
+            transport.linux_launch_stamp = (*stamp[:-1], stamp[-1] + 1)
+            with self.assertRaises(guard.SafetyCheckError) as raised:
+                transport.start()
+            self.assertEqual(raised.exception.check, "cli")
+            launch.assert_called_once()
+
+    def test_eof_waiting_for_writer_is_proven_before_write(self) -> None:
+        transport = self.transport()
+        process = transport.process = mock.Mock(stdout=io.StringIO(""))
+
+        @contextlib.contextmanager
+        def writer():
+            transport._stdout_loop(process)
+            yield
+
+        transport._write_lock = writer()
+        with self.assertRaises(TransportError) as raised:
+            transport.request(CONSUME_METHOD)
+        self.assertIs(raised.exception.after_write, False)
+        process.stdin.write.assert_not_called()
+        self.assertFalse(transport._pending)
+
+    def test_short_write_and_flush_failure_are_ambiguous(self) -> None:
+        for stage in ("write", "short", "flush"):
+            with self.subTest(stage=stage):
+                transport = self.transport()
+                process = transport.process = mock.Mock()
+                if stage == "short":
+                    process.stdin.write.return_value = 1
+                else:
+                    getattr(process.stdin, stage).side_effect = BrokenPipeError()
+                with self.assertRaises(TransportError) as raised:
+                    transport.request(CONSUME_METHOD)
+                self.assertIs(raised.exception.after_write, True)
+                process.stdin.write.assert_called_once()
+                self.assertFalse(transport._pending)
 
     def test_start_and_reads_demultiplex_interleaved_notifications(self) -> None:
         transport = self.transport(env={"FAKE_INTERLEAVE_NOTIFICATION": "1"})

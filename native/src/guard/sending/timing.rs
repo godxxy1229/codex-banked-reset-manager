@@ -1,9 +1,117 @@
 use super::*;
 
+#[test]
+fn clock_expiry_at_the_reply_preserves_the_last_slot_and_replay() {
+    for lost in [false, true] {
+        for fault in ["none", "current", "wait"] {
+            let f = Fixture::new(3600);
+            let mut locked = f.wait(Duration::ZERO).unwrap();
+            let first = if lost {
+                Err("LOST")
+            } else {
+                Ok(Outcome::Empty)
+            };
+            let reply = f.job.t - if lost { 19 } else { 32 };
+            let expired = fault == "current";
+            let mut io = Fake::new(&f, vec![first, Ok(Outcome::Success)])
+                .on("open", move |io| io.pass(if expired { 0 } else { 1000 }))
+                .on("list", |io| io.pass(28_000))
+                .on("allowed", |_| {})
+                .on("allowed", move |io| {
+                    io.pass(if expired { 21_000 } else { 20_000 })
+                })
+                .on("consume", move |io| {
+                    assert_eq!(io.ms, (reply - 11) * 1000);
+                    io.pass(11_000);
+                    if expired {
+                        io.outage = Some(("current", "TIME", (reply + 60) * 1000));
+                        io.hooks.push(("sample", Box::new(|io| io.outage = None)));
+                    } else if fault == "wait" {
+                        io.faults.push(("wait", "TIME"));
+                    }
+                });
+            io.ms = (reply - 60) * 1000;
+            conclude(&mut io, &mut locked.job).unwrap();
+            assert_eq!(io.ms, (reply + 2) * 1000);
+            assert_eq!(io.count("sleep"), if fault == "none" { 0 } else { 8 });
+            assert_eq!(io.times, [reply - 11, reply + 2]);
+            assert_eq!(io.keys[0], io.keys[1]);
+            recorded(&f, "SUCCEEDED", None, "postDispatch");
+            drop(locked);
+            restart_never_sends(&f);
+        }
+    }
+}
+
+#[test]
+fn replay_wait_preserves_milliseconds_and_requires_monotonic_elapsed_time() {
+    for fraction in [0, 900, 999] {
+        for fault in ["none", "current", "jump"] {
+            let f = Fixture::new(3600);
+            let mut io = Fake::new(&f, vec![Err("LOST"), Err("LOST"), Ok(Outcome::Success)]);
+            io.ms = (f.job.t - 45) * 1000 + fraction;
+            for delay in [2_000, 4_000] {
+                io = io.on("consume", move |io| {
+                    let replied = io.spent;
+                    if fault == "current" {
+                        io.faults.push(("current", "TIME"));
+                    } else if fault == "jump" {
+                        io.hooks.push(("wait", Box::new(|io| io.ms += 5_000)));
+                    }
+                    io.hooks.push((
+                        "write",
+                        Box::new(move |io| {
+                            assert_eq!(io.spent - replied, delay);
+                        }),
+                    ));
+                });
+            }
+            conclude(&mut io, &mut job()).unwrap();
+            assert!(io.hooks.is_empty());
+            assert_eq!(io.spent, 6_000);
+            assert_eq!(io.keys.len(), 3);
+            assert!(io.keys.iter().all(|key| *key == io.keys[0]));
+        }
+    }
+}
+
+#[test]
+fn neither_clock_can_extend_the_first_fractional_budget() {
+    for step in ["list", "before_write"] {
+        for (elapsed, wall) in [(99, 99), (99, 100), (100, 99), (150, -50)] {
+            let f = Fixture::new(3600);
+            let mut io = Fake::new(&f, vec![Ok(Outcome::Success)]).on(step, move |io| {
+                io.pass(elapsed);
+                io.ms += wall - elapsed;
+            });
+            io.ms = (f.job.t - 15) * 1000 - 100;
+            let result = conclude(&mut io, &mut job());
+            let open = elapsed < 100 && wall < 100;
+            assert_eq!(io.keys.len(), usize::from(open), "{step} {elapsed} {wall}");
+            if open {
+                assert_eq!(result, Ok(()));
+                recorded(&f, "SUCCEEDED", None, "postDispatch");
+            } else if wall >= 100 {
+                recorded(&f, "NO_ACTION", Some("CUTOFF"), "preDispatch");
+            } else {
+                assert_eq!(result, Err("TIME"));
+                recorded(&f, "FAILED", Some("TIME"), "preDispatch");
+            }
+            restart_never_sends(&f);
+        }
+    }
+}
+
 impl Fake {
-    // The first call belongs to the first request (or the pre-list pin
-    // check). Delay the second without changing the actual approval path.
+    // Delay the same step on the second request.
     fn delay_second(self, step: &'static str, ms: i64) -> Self {
+        if step == "check_pin" {
+            // First client after listing, then the reused client's pre-list check.
+            return self
+                .on(step, |_| {})
+                .on(step, |_| {})
+                .on(step, move |io| io.pass(ms));
+        }
         if step == "permit" {
             return self.on("policy", |_| {}).on("policy", move |io| {
                 io.hooks.push(("current", Box::new(|_| {})));
@@ -202,7 +310,13 @@ fn a_corrected_jump_during_listing_skips_the_missed_slot() {
 
 #[test]
 fn reuse_expires_during_validation_save_or_final_consent() {
-    for step in ["check_pin", "INDETERMINATE", "policy", "permit"] {
+    for step in [
+        "check_pin",
+        "INDETERMINATE",
+        "policy",
+        "before_write",
+        "permit",
+    ] {
         let f = Fixture::new(3600);
         let mut io = Fake::new(&f, vec![Ok(Outcome::Empty), Ok(Outcome::Success)])
             .delay_second(step, 5_000)
@@ -248,7 +362,7 @@ fn a_replacement_must_validate_its_own_identity_and_list() {
 
 #[test]
 fn no_replacement_work_or_send_past_the_cutoff() {
-    for step in ["list", "open", "policy", "permit"] {
+    for step in ["list", "open", "policy", "before_write", "permit"] {
         let f = Fixture::new(3600);
         let io = Fake::new(&f, vec![Ok(Outcome::Empty)]);
         let mut io = if step == "open" {

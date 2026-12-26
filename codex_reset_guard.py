@@ -37,10 +37,13 @@ from typing import Any, Callable, Iterable, Mapping, Sequence
 
 
 UTC = timezone.utc
-APP_VERSION = "3.0.0-beta.12"
+APP_VERSION = "3.0.0-beta.13"
 LEGACY_MANIFEST_SCHEMA_VERSION = 1
 MANIFEST_SCHEMA_VERSION = 2
 WINDOWS_MANIFEST_VERSION = 3
+# Standalone readers share this byte limit. Typical jobs are about 1 KiB;
+# leave room for long UTF-8 runtime paths without bounding the policy history.
+MANIFEST_MAX_BYTES = 256 * 1024
 SUPPORTED_MANIFEST_SCHEMA_VERSIONS = {
     WINDOWS_MANIFEST_VERSION,
     LEGACY_MANIFEST_SCHEMA_VERSION,
@@ -54,6 +57,7 @@ CUTOFF_LEAD_SECONDS = 15
 ARM_MINIMUM_MARGIN_SECONDS = 600
 NOTHING_RETRY_SECONDS = 15
 MAX_AMBIGUOUS_REPLAYS = 2
+UNIX_SECONDS_LIMIT = 253_402_300_800  # Start of year 10000, exclusive.
 DEFAULT_REQUEST_TIMEOUT_SECONDS = 15.0
 CONSUME_METHOD = "account/rateLimitResetCredit/consume"
 CONSUME_OUTCOMES = {
@@ -188,6 +192,14 @@ class GuardError(Exception):
     """A deterministic fail-closed guard error."""
 
 
+class NpmVerificationError(GuardError):
+    """A stage the installer can explain without forwarding npm output."""
+
+    def __init__(self, stage: str, message: str):
+        super().__init__(message)
+        self.stage = stage
+
+
 class MissingPinnedCredit(GuardError):
     """The exact ID is absent from a complete, validated inventory."""
 
@@ -271,6 +283,14 @@ class TransportError(GuardError):
     def __init__(self, message: str, *, after_write: bool) -> None:
         super().__init__(message)
         self.after_write = after_write
+
+
+class _ConsumeRefused(TransportError):
+    """The final local checks rejected the request before yielding to stdin."""
+
+    def __init__(self, reason: GuardError) -> None:
+        super().__init__("consume refused before write", after_write=False)
+        self.reason = reason
 
 
 @dataclass(frozen=True)
@@ -384,15 +404,17 @@ def _credit_records(full_response: Mapping[str, Any]) -> list[CreditRecord]:
         status = row.get("status")
         title = row.get("title")
         description = row.get("description")
-        if not isinstance(raw_id, str) or not raw_id.strip():
+        if not isinstance(raw_id, str) or not raw_id or raw_id.strip() != raw_id:
             raise GuardError("usage limit reset ID is missing or blank")
         if raw_id in ids:
             raise GuardError("usage limit reset IDs are not unique")
         ids.add(raw_id)
-        if not _is_int(granted_at) or granted_at <= 0:
-            raise GuardError("grantedAt must be a positive integer")
-        if expires_at is not None and (not _is_int(expires_at) or expires_at <= 0):
-            raise GuardError("expiresAt must be null or a positive integer")
+        if not _is_int(granted_at) or not 0 < granted_at < UNIX_SECONDS_LIMIT:
+            raise GuardError("grantedAt is invalid")
+        if expires_at is not None and (
+            not _is_int(expires_at) or not granted_at < expires_at < UNIX_SECONDS_LIMIT
+        ):
+            raise GuardError("expiresAt must be null or a valid time after grantedAt")
         if reset_type != "codexRateLimits":
             raise GuardError("unknown usage limit reset type")
         if status != "available":
@@ -440,11 +462,11 @@ def make_target_pin(credit: Mapping[str, Any]) -> dict[str, Any]:
     expires_at = credit.get("expiresAt")
     granted_at = credit.get("grantedAt")
     reset_type = credit.get("resetType")
-    if not isinstance(raw_id, str) or not raw_id.strip():
+    if not isinstance(raw_id, str) or not raw_id or raw_id.strip() != raw_id:
         raise GuardError("target usage limit reset ID is missing")
-    if not _is_int(expires_at) or expires_at <= 0:
+    if not _is_int(expires_at) or not 0 < expires_at < UNIX_SECONDS_LIMIT:
         raise GuardError("target usage limit reset must have a finite expiration")
-    if not _is_int(granted_at) or granted_at <= 0:
+    if not _is_int(granted_at) or not 0 < granted_at < expires_at:
         raise GuardError("target grantedAt is invalid")
     if reset_type != "codexRateLimits":
         raise GuardError("target reset type is unsupported")
@@ -462,9 +484,9 @@ def _validate_target_pin(pin: Mapping[str, Any]) -> None:
     digest = pin.get("creditIdSha256")
     if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
         raise GuardError("target usage limit reset hash is invalid")
-    if not _is_int(pin.get("expiresAt")) or pin["expiresAt"] <= 0:
+    if not _is_int(pin.get("expiresAt")) or not 0 < pin["expiresAt"] < UNIX_SECONDS_LIMIT:
         raise GuardError("target expiration is invalid")
-    if not _is_int(pin.get("grantedAt")) or pin["grantedAt"] <= 0:
+    if not _is_int(pin.get("grantedAt")) or not 0 < pin["grantedAt"] < pin["expiresAt"]:
         raise GuardError("target grant time is invalid")
     if pin.get("resetType") != "codexRateLimits":
         raise GuardError("target reset type is invalid")
@@ -689,13 +711,19 @@ def _atomic_write_json(path: Path, value: Mapping[str, Any]) -> None:
             temporary.unlink()
 
 
-def _load_json(path: Path) -> dict[str, Any]:
+def _load_json(path: Path, *, manifest: bool = True) -> dict[str, Any]:
     try:
-        with path.open("r", encoding="utf-8") as stream:
-            value = json.load(stream)
+        if manifest:
+            with path.open("rb") as stream:
+                data = stream.read(MANIFEST_MAX_BYTES + 1)
+            if len(data) > MANIFEST_MAX_BYTES:
+                raise GuardError("manifest exceeds the size limit")
+            value = json.loads(data.decode("utf-8"))
+        else:
+            value = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError as error:
         raise GuardError(f"manifest not found: {path}") from error
-    except (OSError, json.JSONDecodeError) as error:
+    except (OSError, ValueError, RecursionError) as error:
         raise GuardError(f"unable to read manifest: {path}") from error
     if not isinstance(value, dict):
         raise GuardError("manifest must contain an object")
@@ -854,7 +882,7 @@ def _cancellation_requested(manifest_path: Path, manifest: Mapping[str, Any]) ->
     if not path.exists():
         return False
     if _is_linux():
-        marker = _load_json(path)
+        marker = _load_json(path, manifest=False)
         if (set(marker) != {"schemaVersion", "jobId", "requestedAtUtc"}
                 or type(marker["schemaVersion"]) is not int or marker["schemaVersion"] != 1
                 or marker["jobId"] != manifest["jobId"]):
@@ -862,7 +890,7 @@ def _cancellation_requested(manifest_path: Path, manifest: Mapping[str, Any]) ->
         _parse_iso_utc(marker["requestedAtUtc"])
         return True
     try:
-        marker = _load_json(path)
+        marker = _load_json(path, manifest=False)
     except GuardError:
         return True
     return marker.get("jobId") == manifest.get("jobId")
@@ -874,8 +902,17 @@ _JOB_LOG = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.jsonl", re.
 
 
 def _log_timestamp(row: bytes, fallback: int) -> int:
+    if len(row) < len(b'{"atUtc":""}'):
+        return fallback
     try:
-        value = json.loads(row)
+        # Normal JSONL from both writers has this unambiguous UTF-8 prefix.
+        # Keep json.loads' encoding detection for BOMs and older encodings.
+        if row.startswith(b'{"'):
+            value = json.loads(row.decode("utf-8", "surrogatepass"))
+        elif b"{" in row:
+            value = json.loads(row)
+        else:
+            return fallback
         stamp = value.get("atUtc") if isinstance(value, dict) else None
         if isinstance(stamp, str) and stamp.endswith("Z"):
             return int(datetime.fromisoformat(stamp).timestamp())
@@ -893,50 +930,90 @@ def _linux_logs(directory: Path) -> Iterable[tuple[Path, os.stat_result]]:
             yield path, meta
 
 
+def _linux_log_rows(path: Path, meta: os.stat_result, limit: int) -> Iterable[tuple[int, bytes]]:
+    fallback = int(meta.st_mtime)
+    with path.open("rb") as stream:
+        while row := stream.readline(limit + 1):
+            if len(row) > limit:
+                while row and not row.endswith(b"\n"):
+                    row = stream.readline(65536)
+                continue
+            if not row.isspace():
+                yield _log_timestamp(row, fallback), row
+        if stream.tell() != meta.st_size:
+            raise OSError("log size changed during read")
+
+
+def _same_linux_log(path: Path, before: os.stat_result) -> bool:
+    current = path.lstat()
+    return (
+        os.path.samestat(before, current) and current.st_nlink == 1
+        and current.st_size == before.st_size and current.st_mtime_ns == before.st_mtime_ns
+        and current.st_ctime_ns == before.st_ctime_ns
+    )
+
+
 def _trim_linux_logs(directory: Path, now: int, limit: int = LOG_MAX_BYTES) -> int:
     """Keep complete records across both writers and return the next expiry check."""
-    files: list[tuple[Path, os.stat_result, bytearray]] = []
-    newest: list[tuple[int, int, int, bytes]] = []
-    size = seq = 0
-    cutoff = now - LOG_MAX_AGE
-    for path, meta in _linux_logs(directory):
-        with path.open("rb") as stream:
-            while row := stream.readline(limit + 1):
-                if len(row) > limit:
-                    while row and not row.endswith(b"\n"):
-                        row = stream.readline(65536)
-                    continue
-                if not row.strip():
-                    continue
-                stamp = _log_timestamp(row, int(meta.st_mtime))
-                if stamp < cutoff:
-                    continue
-                size += len(row)
-                heapq.heappush(newest, (stamp, seq, len(files), row))
-                seq += 1
-                while size > limit:
-                    # A shorter, older row from another file must not fill the
-                    # gap left by a newer record that already exceeded the cap.
-                    cutoff, _, _, removed = heapq.heappop(newest)
-                    size -= len(removed)
-        files.append((path, meta, bytearray()))
-
+    files = list(_linux_logs(directory))  # Preserve encounter order for timestamp ties.
+    total = sum(meta.st_size for _, meta in files)
     deadline = now + 86400
-    if newest:
-        deadline = min(deadline, newest[0][0] + LOG_MAX_AGE + 1)
-    newest.sort(key=lambda item: item[1])
-    for _, _, index, row in newest:
-        files[index][2].extend(row)
-    for path, before, data in files:
-        if len(data) == before.st_size:
-            continue
-        current = path.lstat()
-        if (
-            not os.path.samestat(before, current) or current.st_nlink != 1
-            or current.st_size != before.st_size or current.st_mtime_ns != before.st_mtime_ns
-        ):
-            return now  # Recheck on the next pass if an external writer intervened.
+    sizes: dict[int, int] = {}
+    stamps: list[int] = []
+    size = 0
+    cutoff = now - LOG_MAX_AGE
+    for path, meta in files:
+        for stamp, row in _linux_log_rows(path, meta, limit):
+            if stamp < cutoff:
+                continue
+            size += len(row)
+            if total <= limit:
+                # The age check alone needs no timestamp index.
+                deadline = min(deadline, stamp + LOG_MAX_AGE + 1)
+                continue
+            if stamp not in sizes:
+                heapq.heappush(stamps, stamp)
+                sizes[stamp] = 0
+            sizes[stamp] += len(row)
+            if size >= limit:
+                # Drop whole seconds only when newer records alone fill the budget.
+                while size - sizes[stamps[0]] >= limit:
+                    size -= sizes.pop(heapq.heappop(stamps))
+                cutoff = stamps[0]
+
+    if any(not _same_linux_log(path, meta) for path, meta in files):
+        return now
+    if total <= limit and size == total:
+        return deadline
+
+    # At the boundary second, evict complete rows in first-seen order. Never
+    # backfill a gap with an older row. Finish all reads before changing any file.
+    del sizes, stamps
+    excess = size - limit
+    remaining = limit
+    changes: list[tuple[Path, os.stat_result, bytearray]] = []
+    for path, meta in files:
+        data = bytearray()
+        for stamp, row in _linux_log_rows(path, meta, limit):
+            if stamp < cutoff:
+                continue
+            if stamp == cutoff and excess > 0:
+                excess -= len(row)
+                continue
+            if len(row) > remaining:
+                return now  # The source changed between scans.
+            remaining -= len(row)
+            data.extend(row)
+            deadline = min(deadline, stamp + LOG_MAX_AGE + 1)
+        if len(data) != meta.st_size:
+            changes.append((path, meta, data))
+
+    if any(not _same_linux_log(path, meta) for path, meta in files):
+        return now
+    for path, before, data in changes:
         if not data:
+            if not _same_linux_log(path, before):
+                return now
             path.unlink()
             continue
         descriptor, temporary = tempfile.mkstemp(dir=directory, suffix=".tmp")
@@ -945,6 +1022,10 @@ def _trim_linux_logs(directory: Path, now: int, limit: int = LOG_MAX_BYTES) -> i
                 stream.write(data)
                 stream.flush()
                 os.fsync(stream.fileno())
+            # A sweep must not make malformed rows look younger on the next pass.
+            os.utime(temporary, ns=(before.st_atime_ns, before.st_mtime_ns))
+            if not _same_linux_log(path, before):
+                return now
             os.replace(temporary, path)
         finally:
             Path(temporary).unlink(missing_ok=True)
@@ -1211,6 +1292,30 @@ class AppServerTransport:
         self._stderr_tail: list[str] = []
         self._readers: list[threading.Thread] = []
         self.notifications_seen = 0
+        self.linux_launch_stamp: tuple[int, ...] | None = None
+
+    @contextlib.contextmanager
+    def _launch_options(self):
+        if self.linux_launch_stamp is None:
+            yield {}
+            return
+        # Execute the inspected file, even if npm renames the path between
+        # this check and exec. Keep the approved path as argv[0].
+        try:
+            fd = os.open(self.exe, getattr(os, "O_PATH", os.O_RDONLY) | getattr(os, "O_NOFOLLOW", 0))
+        except OSError as error:
+            raise SafetyCheckError("cli", "cannot open the approved Codex CLI") from error
+        try:
+            try:
+                info = os.fstat(fd)
+                stamp = _linux_binary_stamp(self.exe)
+                if stamp != self.linux_launch_stamp or (info.st_dev, info.st_ino) != stamp[:2]:
+                    raise GuardError("pinned Codex executable changed before launch")
+            except (OSError, GuardError) as error:
+                raise SafetyCheckError("cli", "Codex CLI changed before launch") from error
+            yield {"executable": f"/proc/self/fd/{fd}", "pass_fds": (fd,)}
+        finally:
+            os.close(fd)
 
     def start(self) -> Mapping[str, Any]:
         if self.process is not None:
@@ -1218,6 +1323,11 @@ class AppServerTransport:
         env = os.environ.copy()
         env["CODEX_HOME"] = str(self.codex_home)
         env.update(self.extra_env)
+        with self._launch_options() as options:
+            self._launch(env, options)
+        return self._initialize()
+
+    def _launch(self, env: Mapping[str, str], options: Mapping[str, Any]) -> None:
         try:
             self.process = subprocess.Popen(
                 self.command,
@@ -1230,9 +1340,12 @@ class AppServerTransport:
                 bufsize=1,
                 env=env,
                 creationflags=_subprocess_creationflags(),
+                **options,
             )
         except OSError as error:
             raise TransportError("unable to start Codex app-server", after_write=False) from error
+
+    def _initialize(self) -> Mapping[str, Any]:
         self._readers = [
             threading.Thread(target=loop, args=(self.process,), name=name, daemon=True)
             for loop, name in ((self._stdout_loop, "codex-guard-stdout"),
@@ -1321,6 +1434,16 @@ class AppServerTransport:
             with contextlib.suppress(queue.Full):
                 response_queue.put_nowait(error)
 
+    def _request_process(self) -> subprocess.Popen[str]:
+        process = self.process
+        if process is None or process.stdin is None:
+            raise TransportError("app-server is not running", after_write=False)
+        if self._fatal is not None:
+            raise TransportError(
+                "app-server transport is unhealthy", after_write=False
+            ) from self._fatal
+        return process
+
     def request(
         self,
         method: str,
@@ -1329,12 +1452,7 @@ class AppServerTransport:
         timeout: float | None = None,
         write_guard: contextlib.AbstractContextManager | None = None,
     ) -> Any:
-        if self.process is None or self.process.stdin is None:
-            raise TransportError("app-server is not running", after_write=False)
-        if self._fatal is not None:
-            raise TransportError(
-                "app-server transport is unhealthy", after_write=False
-            ) from self._fatal
+        process = self._request_process()
         with self._pending_lock:
             request_id = self._next_id
             self._next_id += 1
@@ -1343,14 +1461,19 @@ class AppServerTransport:
         message: dict[str, Any] = {"id": request_id, "method": method}
         if not isinstance(params, _Omit):
             message["params"] = params
-        encoded = json.dumps(message, ensure_ascii=False, separators=(",", ":"))
         try:
-            with self._write_lock, write_guard or contextlib.nullcontext():
-                try:
-                    self.process.stdin.write(encoded + "\n")
-                    self.process.stdin.flush()
-                except OSError as error:
-                    raise TransportError("app-server request write failed", after_write=True) from error
+            encoded = json.dumps(message, ensure_ascii=False, separators=(",", ":")) + "\n"
+            with self._write_lock:
+                if self._request_process() is not process:
+                    raise TransportError("app-server process changed", after_write=False)
+                with write_guard or contextlib.nullcontext():
+                    try:
+                        written = process.stdin.write(encoded)
+                        if isinstance(written, int) and written != len(encoded):
+                            raise TransportError("short app-server request write", after_write=True)
+                        process.stdin.flush()
+                    except (OSError, ValueError) as error:
+                        raise TransportError("app-server request write failed", after_write=True) from error
             response = response_queue.get(timeout=timeout or self.request_timeout)
         except queue.Empty as error:
             with self._pending_lock:
@@ -1889,8 +2012,8 @@ def _validate_linux_provenance_subject(subject: str, version: str) -> str:
 
 def _decode_slsa_provenance(item: Mapping[str, Any], version: str) -> str:
     bundles = item.get("attestationBundles")
-    if not isinstance(bundles, list):
-        raise GuardError("Codex npm provenance bundle is missing")
+    if not isinstance(bundles, list) or not bundles:
+        raise NpmVerificationError("evidence", "Codex npm provenance bundle is missing")
     slsa = [
         bundle
         for bundle in bundles
@@ -1960,8 +2083,8 @@ def _validate_npm_audit_payload(
     if payload.get("invalid") != [] or payload.get("missing") != []:
         raise GuardError("Codex npm signature or provenance verification failed")
     verified = payload.get("verified")
-    if not isinstance(verified, list):
-        raise GuardError("npm signature audit result is malformed")
+    if not isinstance(verified, list) or not verified:
+        raise NpmVerificationError("evidence", "npm signature audit result is malformed")
     expected = {
         "node_modules/@openai/codex": version,
         f"node_modules/@openai/codex-linux-{arch}": f"{version}-linux-{arch}",
@@ -2126,33 +2249,9 @@ def validate_linux_cli_trust(codex_path: Path) -> dict[str, str]:
                 creationflags=_subprocess_creationflags(),
             )
         except (OSError, subprocess.TimeoutExpired) as error:
-            raise GuardError("isolated Codex npm installation failed") from error
+            raise NpmVerificationError("install", "isolated Codex npm installation failed") from error
         if installed.returncode != 0:
-            raise GuardError("isolated Codex npm installation failed")
-        try:
-            audited = subprocess.run(
-                [str(npm), "audit", "signatures", "--include-attestations", "--json"],
-                cwd=directory,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=300,
-                check=False,
-                env=env,
-                creationflags=_subprocess_creationflags(),
-            )
-        except (OSError, subprocess.TimeoutExpired) as error:
-            raise GuardError("npm signature and provenance audit failed") from error
-        try:
-            audit_payload = json.loads(audited.stdout)
-        except json.JSONDecodeError as error:
-            raise GuardError("npm signature audit result is malformed") from error
-        if audited.returncode != 0 or not isinstance(audit_payload, Mapping):
-            raise GuardError("npm signature and provenance audit failed")
-        signer_subject = _validate_npm_audit_payload(
-            audit_payload, version, arch
-        )
+            raise NpmVerificationError("install", "isolated Codex npm installation failed")
         vendor_target = (
             "x86_64-unknown-linux-musl"
             if arch == "x64"
@@ -2167,6 +2266,36 @@ def validate_linux_cli_trust(codex_path: Path) -> dict[str, str]:
             / vendor_target
             / "bin"
             / "codex"
+        )
+        # npm may skip an optional native package without a non-zero exit
+        # (for example, when unpacking it would exhaust the scratch volume).
+        if not isolated_binary.is_file() or isolated_binary.is_symlink():
+            raise NpmVerificationError("install", "isolated Codex Linux native package unavailable")
+        try:
+            audited = subprocess.run(
+                [str(npm), "audit", "signatures", "--include-attestations", "--json"],
+                cwd=directory,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=300,
+                check=False,
+                env=env,
+                creationflags=_subprocess_creationflags(),
+            )
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise NpmVerificationError("audit", "npm signature and provenance audit failed") from error
+        if audited.returncode != 0:
+            raise NpmVerificationError("audit", "npm signature and provenance audit failed")
+        try:
+            audit_payload = json.loads(audited.stdout)
+        except json.JSONDecodeError as error:
+            raise NpmVerificationError("evidence", "npm signature audit result is malformed") from error
+        if not isinstance(audit_payload, Mapping):
+            raise NpmVerificationError("evidence", "npm signature audit result is malformed")
+        signer_subject = _validate_npm_audit_payload(
+            audit_payload, version, arch
         )
         if not isolated_binary.is_file() or isolated_binary.is_symlink():
             raise GuardError("isolated Codex Linux native binary is missing or ambiguous")
@@ -2312,10 +2441,11 @@ def _check_rpc_contract(params: Mapping, response: Mapping, rates: Mapping) -> N
         defs = rates["definitions"]
         summary = defs["RateLimitResetCreditsSummary"]["properties"]
         row = defs["RateLimitResetCredit"]["properties"]
-        if (summary["availableCount"]["type"] != "integer"
+        if (set(summary) != {"availableCount", "credits"}
+                or summary["availableCount"]["type"] != "integer"
                 or summary["credits"]["items"]["$ref"] != "#/definitions/RateLimitResetCredit"
                 or row["id"]["type"] != "string" or row["grantedAt"]["type"] != "integer"
-                or set(row["expiresAt"]["type"]) != {"integer", "null"}
+                or row["expiresAt"]["type"] not in (["integer", "null"], ["null", "integer"])
                 or not {"status", "resetType"}.issubset(row)):
             raise GuardError("Codex reset detail contract changed")
     except (KeyError, TypeError, AttributeError) as error:
@@ -3110,6 +3240,9 @@ _RETIRED_GUARD_DIGESTS = {
     # beta.11 (920c9893)
     "5b671a91af04c1cbcf3fd72239ee8e8fb9551176a12547f54fb87d8aa74d151e",
     "172cae60fb3aae6ab94826800b9a57648d16ad918927e6f581c865c556645abe",
+    # beta.12 (da5a38b)
+    "56fbba90a5802f56db7f3cc3f791090a9200e0b79260778ed379fbf141c38e60",
+    "b2423abe5dc3f0040b250af001e782376372acfb97acc9122ccb15b2ee00734a",
 }
 
 
@@ -3169,7 +3302,7 @@ def _check_retired_python(
     try:
         _validate_safe_linux_path(state, label="manager state", directory=True)
         _validate_safe_linux_path(policy_path, label="manager policy", directory=False)
-        policy = _load_json(policy_path)
+        policy = _load_json(policy_path, manifest=False)
         current = policy.get("currentJob")
         if (not isinstance(current, dict) or current.get("jobId") != manifest["jobId"]
                 or current.get("manifestPath") != str(manifest_path)
@@ -3317,7 +3450,10 @@ def _validate_failed_reservation(task_name: str, manifest: Mapping[str, Any]) ->
     execution = manifest.get("execution", {})
     if (manifest["schemaVersion"] != 2 or manifest["armed"] or manifest["state"] != "FAILED"
             or execution["phase"] != "preDispatch"
-            or execution["failureCode"] not in {FAILURE_PRE_DISPATCH_CLI, FAILURE_PRE_DISPATCH_TASK}
+            or execution["failureCode"] not in {
+                FAILURE_PRE_DISPATCH_CLI, FAILURE_PRE_DISPATCH_TASK,
+                FAILURE_PRE_DISPATCH_INVENTORY, FAILURE_PRE_DISPATCH_ACCOUNT,
+            }
             or manifest["task"]["name"] != task_name):
         raise GuardError("invalid failed reservation")
 
@@ -3358,6 +3494,8 @@ def _read_systemd_task_state(
     task_name: str,
     manifest_path: Path,
     manifest: Mapping[str, Any],
+    *,
+    live: bool = False,
 ) -> tuple[dict[str, str], dict[str, str]]:
     """Check both unit files and the loaded units on every read."""
     timer_path, service_path, _ = _validate_systemd_task_files(task_name, manifest_path, manifest)
@@ -3365,7 +3503,9 @@ def _read_systemd_task_state(
     timer_properties = _validate_linux_unit_loaded(
         timer_name,
         timer_path,
-        require_enabled_active=True,
+        # A concurrent pause can disable the timer without stopping this PID.
+        # Still check both loaded units and the live service identity below.
+        require_enabled_active=not live,
         extra_properties={
             "SubState",
             "LastTriggerUSec",
@@ -3382,6 +3522,15 @@ def _read_systemd_task_state(
     if service_properties["UnitFileState"] != "static":
         raise GuardError("systemd consume service state changed")
     timer_sub_state = timer_properties["SubState"]
+    if live and (timer_properties["UnitFileState"], timer_properties["ActiveState"]) != (
+        "enabled", "active"
+    ):
+        if (timer_properties["UnitFileState"] == "disabled"
+                and timer_properties["ActiveState"] == "inactive" and timer_sub_state == "dead"
+                and not timer_properties["NextElapseUSecRealtime"].strip()
+                and timer_properties["NextElapseUSecMonotonic"].strip() in {"0", "infinity"}):
+            return timer_properties, service_properties
+        raise GuardError("systemd consume timer is not enabled and active")
     last_trigger = timer_properties["LastTriggerUSec"].strip()
     next_realtime = timer_properties["NextElapseUSecRealtime"].strip()
     next_monotonic = timer_properties["NextElapseUSecMonotonic"].strip()
@@ -3406,18 +3555,26 @@ def _validate_systemd_task_contract(
     *,
     require_live_identity: bool,
 ) -> None:
-    timer, service = _read_systemd_task_state(task_name, manifest_path, manifest)
+    timer, service = _read_systemd_task_state(
+        task_name, manifest_path, manifest, live=require_live_identity
+    )
     armed = manifest.get("state") == "ARMED" and manifest.get("armed") is True
     if require_live_identity:
         if not armed:
             raise GuardError("systemd live validation requires an armed manifest")
         if (
-            timer["SubState"] != "running"
-            or service["ActiveState"] not in {"activating", "active"}
+            service["ActiveState"] not in {"activating", "active"}
             or service["MainPID"] != str(os.getpid())
             or re.fullmatch(r"[0-9a-f]{32}", service["InvocationID"]) is None
         ):
             raise GuardError("systemd live consume service identity changed")
+        if timer["SubState"] == "dead":
+            # Only a paused, unblocked policy still bound to this account and
+            # job, plus its matching marker, can raise _ConsumeCancelled here.
+            _check_manager_binding(manifest_path, manifest, committed=True)
+            raise GuardError("systemd consume timer is not enabled and active")
+        if timer["SubState"] != "running":
+            raise GuardError("systemd live consume timer is not running")
         return
     if not armed and (manifest.get("state") != "UNARMED" or manifest.get("armed") is not False):
         raise GuardError("systemd consume task was validated in an invalid manifest phase")
@@ -3584,6 +3741,16 @@ def _finish_nothing(manifest_path: Path, manifest: dict[str, Any], reason: str) 
     return RunResult("NO_ACTION", outcome="nothingToReset")
 
 
+def _finish_cutoff(manifest_path: Path, manifest: dict[str, Any], reason: str) -> RunResult:
+    _update_manifest_state(
+        manifest_path, manifest, "NO_ACTION", armed=False, phase="preDispatch",
+        failure_code=FAILURE_PRE_DISPATCH_CUTOFF,
+    )
+    _log_event(manifest_path, manifest, "no-action", reason=reason)
+    _disable_task_best_effort(manifest["task"]["name"])
+    return RunResult("NO_ACTION", message="cutoff reached before dispatch")
+
+
 def _wait_until(
     epoch_seconds: int,
     *,
@@ -3598,16 +3765,18 @@ def _wait_until(
         if window is None:
             sleeper(min(remaining, 30.0))
         else:
+            if window.cancelled():
+                raise _ConsumeCancelled("consume cancelled while waiting")
             budget = window.remaining()
             if budget <= 0:
                 raise SafetyCheckError(
                     "time", "system clock moved back during the live window", transient=True
                 )
-            window.sleep(min(remaining, 30.0, budget))
+            window.sleep(min(remaining, 1.0, budget))
 
 
 class _LinuxLiveWindow:
-    """Bound and observe every wait of one Linux live run before its first request."""
+    """Keep one monotonic budget and in-memory key across the whole live run."""
 
     def __init__(
         self,
@@ -3622,20 +3791,50 @@ class _LinuxLiveWindow:
         _validate_manifest(self.manifest)
         schedule = self.manifest["schedule"]
         self.cutoff = _parse_iso_utc(schedule["cutoffAtUtc"])
-        # A later reading before the trigger can only be a clock correction.
-        self.began_after_trigger = now_func() >= _parse_iso_utc(schedule["triggerAtUtc"])
         self.started = time.monotonic()
+        now = now_func()
+        self.budget = min(LINUX_PRE_DISPATCH_WAIT_SECONDS, self.cutoff - now)
+        # A later reading before the trigger can only be a clock correction.
+        self.began_after_trigger = now >= _parse_iso_utc(schedule["triggerAtUtc"])
+        self.idempotency_key = str(uuid.uuid4())
         self.slept = 0.0
         self.bus_retries = 0
         self.other_retries = 0
         # Set before the crash-safe record that precedes the first request.
         self.request_possible = False
 
+    def elapsed(self) -> float:
+        return max(self.slept, time.monotonic() - self.started)
+
     def remaining(self) -> float:
-        elapsed = max(self.slept, time.monotonic() - self.started)
-        return min(
-            self.cutoff - self.now_func(), LINUX_PRE_DISPATCH_WAIT_SECONDS - elapsed
-        )
+        elapsed = self.elapsed()
+        # Once either clock has shortened the window, a later step back
+        # cannot reclaim that time.
+        self.budget = min(self.budget, elapsed + (self.cutoff - self.now_func()))
+        return self.budget - elapsed
+
+    def wait_for_retry(self, received: float, delay: float) -> bool:
+        """A clock correction must neither move a retry nor extend its deadline."""
+        if (self.manifest["schemaVersion"] == LEGACY_MANIFEST_SCHEMA_VERSION
+                and not self.path.name.startswith("managed-") and self.sleeper is not time.sleep):
+            # Preserve the single callback per retry for standalone v1 custom
+            # sleepers. The built-in sleeper always polls for cancellation.
+            if self.cancelled() or delay >= self.remaining():
+                return False
+            self.sleep(delay)
+            return not self.cancelled() and self.remaining() > 0
+        due = received + delay
+        while not self.cancelled():
+            remaining = self.remaining()
+            if remaining <= 0:
+                return False
+            delay = due - self.elapsed()
+            if delay <= 0:
+                return True
+            if delay >= remaining:
+                return False
+            self.sleep(min(delay, 1.0))
+        return False
 
     def sleep(self, seconds: float) -> None:
         self.slept += seconds
@@ -3643,6 +3842,28 @@ class _LinuxLiveWindow:
 
     def cancelled(self) -> bool:
         return _cancellation_requested(self.path, self.manifest)
+
+    def first_write_refused(self, manifest: dict[str, Any], error: TransportError) -> RunResult:
+        """Only called for a proven local rejection, never for a replay."""
+        failure = error.reason if isinstance(error, _ConsumeRefused) else error
+        if isinstance(failure, _ConsumeCancelled):
+            return _finish_cancelled(self.path, manifest, before_first_write=True)
+        disconnected = not isinstance(error, _ConsumeRefused) and _is_transient_pre_dispatch_failure(error)
+        if disconnected or (isinstance(failure, SafetyCheckError) and failure.check == "time"):
+            if self.remaining() <= 0:
+                return _finish_cutoff(self.path, manifest, "cutoff-before-write")
+        if disconnected:
+            # Only clear the in-memory barrier once the rollback is durable.
+            # The outer retry loop will re-read the job and repeat every check.
+            _update_manifest_state(self.path, manifest, "ARMED", armed=True, phase="preDispatch")
+            self.request_possible = False
+        else:
+            _update_manifest_state(
+                self.path, manifest, "FAILED", armed=False, phase="preDispatch",
+                failure_code=_guard_failure_code(failure, post_dispatch=False),
+            )
+            _disable_task_best_effort(manifest["task"]["name"])
+        raise failure
 
     def log(self, event: str, **fields: Any) -> None:
         _log_event(self.path, self.manifest, event, **fields)
@@ -3716,6 +3937,9 @@ class _LinuxLiveWindow:
         """Back off after a transient failure. False makes the failure final."""
         if self.request_possible or not _is_transient_pre_dispatch_failure(error):
             return False
+        if isinstance(error, SafetyCheckError) and error.check.startswith("task") and self.cancelled():
+            # An unanswered systemd query is not evidence of a disabled timer.
+            return False
         # Separate backoffs share the original deadline, even across mixed failures.
         if isinstance(error, SafetyCheckError) and error.check == "task-bus":
             attempt = self.bus_retries
@@ -3737,7 +3961,9 @@ class _LinuxLiveWindow:
             delaySeconds=round(delay, 3),
         )
         while delay > 0 and not self.cancelled():
-            step = min(delay, 1.0)
+            step = min(delay, 1.0, self.remaining())
+            if step <= 0:
+                return False
             self.sleep(step)
             delay -= step
         return self.remaining() > 0
@@ -3843,7 +4069,7 @@ def _check_manager_binding(
     if not path.name.startswith("managed-") and manifest["schemaVersion"] != 3:
         return
     state = path.parent.parent / "state"
-    policy = _load_json(state / "policy.json")
+    policy = _load_json(state / "policy.json", manifest=False)
     if rates is not None:
         entries = policy.get("quarantine", [])
         if not isinstance(entries, list):
@@ -3880,7 +4106,7 @@ def _check_manager_binding(
         ):
             raise GuardError("manager blocked this job")
         return
-    expected = _load_json(state / "enrollment.json")
+    expected = _load_json(state / "enrollment.json", manifest=False)
     approved = policy.get("approvedCli")
     if (policy.get("blocked") is not None or policy.get("currentJob") is not None
             or expected != {"jobId": job_id, "accountEmailSha256": policy["accountEmailSha256"],
@@ -3910,24 +4136,34 @@ def _run_guard_impl(
         # v1 persisted a UUIDv4 in the manifest. New v2 jobs keep it only in
         # this live process: all retries reuse it, while a process/PC loss is
         # already crash-safely terminal and must never be resumed.
-        idempotency_key = (
-            str(manifest["idempotencyKey"])
-            if manifest["schemaVersion"] == LEGACY_MANIFEST_SCHEMA_VERSION
-            else str(uuid.uuid4())
-        )
-        try:
-            observed = binary_observer(manifest)
-            validate_binary_pin(_manifest_runtime_pin(manifest), observed)
-        except GuardError as error:
-            if live:
-                raise SafetyCheckError("cli", str(error)) from error
-            raise
+        if manifest["schemaVersion"] == LEGACY_MANIFEST_SCHEMA_VERSION:
+            idempotency_key = str(manifest["idempotencyKey"])
+        else:
+            idempotency_key = window.idempotency_key if window is not None else str(uuid.uuid4())
         codex_home = Path(manifest["runtime"]["codexHome"])
         exe = Path(manifest["runtime"]["codexExe"])
+
+        def verify_launch() -> tuple[int, ...] | None:
+            try:
+                stamp = (_linux_binary_stamp(exe)
+                         if window is not None and transport_factory is _new_transport else None)
+                validate_binary_pin(_manifest_runtime_pin(manifest), binary_observer(manifest))
+                return stamp
+            except (GuardError, OSError) as error:
+                if live:
+                    raise SafetyCheckError("cli", str(error)) from error
+                raise
+
+        if window is None:
+            verify_launch()
 
         clock = None
         if live:
             if not manifest["armed"] or manifest["state"] != "ARMED":
+                if (window is not None and manifest["state"] == "INDETERMINATE"
+                        and not manifest["armed"] and manifest.get("execution", {}).get("phase") == "postDispatch"):
+                    # A restart has no new information about the previous write.
+                    return RunResult("INDETERMINATE", message="prior dispatch did not finish")
                 if manifest["state"] in {"DISPATCHING", "INDETERMINATE"}:
                     _update_manifest_state(
                         manifest_path,
@@ -3944,6 +4180,8 @@ def _run_guard_impl(
             try:
                 _check_manager_binding(manifest_path, manifest, committed=True)
                 task_verifier(manifest["task"]["name"], manifest_path, manifest)
+                if window is not None and window.cancelled():
+                    return _finish_cancelled(manifest_path, manifest)
             except _ConsumeCancelled:
                 return _finish_cancelled(manifest_path, manifest)
             except GuardError as error:
@@ -3956,6 +4194,12 @@ def _run_guard_impl(
             monotonic_baseline = time.monotonic()
 
             def verify_live_clock() -> None:
+                nonlocal wall_baseline, monotonic_baseline
+                # After a response, allow a correction only across a fresh,
+                # stable synchronization check. Never reset the run budget.
+                if window is not None and window.request_possible:
+                    wall_baseline = local_now()
+                    monotonic_baseline = time.monotonic()
                 try:
                     if clock:
                         clock.verify(force=True)
@@ -3999,17 +4243,8 @@ def _run_guard_impl(
                         "time", "system clock moved back before the trigger", transient=True
                     )
                 raise GuardError("live execution started before the allowed trigger")
-            if now >= cutoff:
-                _update_manifest_state(
-                    manifest_path,
-                    manifest,
-                    "NO_ACTION",
-                    armed=False,
-                    failure_code=FAILURE_PRE_DISPATCH_CUTOFF,
-                )
-                _log_event(manifest_path, manifest, "no-action", reason="cutoff-reached")
-                _disable_task_best_effort(manifest["task"]["name"])
-                return RunResult("NO_ACTION", message="cutoff reached")
+            if now >= cutoff or (window is not None and window.remaining() <= 0):
+                return _finish_cutoff(manifest_path, manifest, "cutoff-reached")
         else:
             process_at = _parse_iso_utc(manifest["schedule"]["processAtUtc"])
             cutoff = _parse_iso_utc(manifest["schedule"]["cutoffAtUtc"])
@@ -4037,22 +4272,48 @@ def _run_guard_impl(
             except GuardError as error:
                 raise SafetyCheckError("task", str(error)) from error
 
+        write_started = False
+
         @contextlib.contextmanager
         def consume_write(rates: Mapping[str, Any]):
+            nonlocal write_started
+            assert window is not None
             # Called after the transport's local writer lock. The slow clock,
             # account, CLI and systemd probes have already run outside this lock.
-            with _ConsumeWriteLock(manifest_path):
-                _check_manager_binding(manifest_path, manifest, committed=True, rates=rates)
-                if _cancellation_requested(manifest_path, manifest):
-                    raise _ConsumeCancelled("consume cancelled before write")
-                check_clock_step()
-                if not process_at <= now_func() < cutoff:
-                    raise SafetyCheckError("time", "dispatch window closed")
-                yield
+            try:
+                with _ConsumeWriteLock(manifest_path):
+                    _check_manager_binding(manifest_path, manifest, committed=True, rates=rates)
+                    if _cancellation_requested(manifest_path, manifest):
+                        raise _ConsumeCancelled("consume cancelled before write")
+                    check_clock_step()
+                    if not process_at <= now_func() < cutoff or window.remaining() <= 0:
+                        raise SafetyCheckError("time", "dispatch window closed")
+                    write_started = True
+                    yield
+            except GuardError as error:
+                if write_started:
+                    raise
+                raise _ConsumeRefused(error) from error
+            except OSError as error:
+                if write_started:
+                    raise
+                raise _ConsumeRefused(GuardError("cannot verify consume lock or policy")) from error
 
+        launch_stamp = None
+        if window is not None:
+            # Run the expensive pin check once, after the systemd and time probes.
+            launch_stamp = verify_launch()
+            if window.cancelled():
+                return _finish_cancelled(manifest_path, manifest)
+            if window.remaining() <= 0:
+                return _finish_cutoff(manifest_path, manifest, "cutoff-before-launch")
         retrying_nothing = False
         transport = transport_factory(exe, codex_home)
         try:
+            if launch_stamp is not None:
+                transport.linux_launch_stamp = launch_stamp
+            if window is not None and window.cancelled():
+                return _finish_cancelled(manifest_path, manifest)
             transport.start()
             account = _read_account(transport)
             rate_limits = _read_rate_limits(transport)
@@ -4074,43 +4335,36 @@ def _run_guard_impl(
             while True:
                 if _cancellation_requested(manifest_path, manifest):
                     raise _ConsumeCancelled("consume cancelled")
-                if now_func() >= cutoff:
+                if now_func() >= cutoff or (window is not None and window.remaining() <= 0):
                     if window is not None and retrying_nothing:
                         return _finish_nothing(manifest_path, manifest, "retry-cutoff")
-                    _update_manifest_state(
-                        manifest_path,
-                        manifest,
-                        "NO_ACTION",
-                        armed=False,
-                        failure_code=FAILURE_PRE_DISPATCH_CUTOFF,
-                    )
-                    _log_event(manifest_path, manifest, "no-action", reason="nothing-to-reset-before-cutoff")
-                    _disable_task_best_effort(manifest["task"]["name"])
-                    return RunResult("NO_ACTION", outcome="nothingToReset")
+                    return _finish_cutoff(manifest_path, manifest, "nothing-to-reset-before-cutoff")
 
-                account = _read_account(transport)
-                rate_limits = _read_rate_limits(transport)
-                _check_manager_binding(manifest_path, manifest, committed=True, rates=rate_limits)
-                raw_credit_id = _validate_live_context(manifest, account, rate_limits)
-                verify_live_clock()
+                try:
+                    account = _read_account(transport)
+                    rate_limits = _read_rate_limits(transport)
+                    _check_manager_binding(manifest_path, manifest, committed=True, rates=rate_limits)
+                    raw_credit_id = _validate_live_context(manifest, account, rate_limits)
+                    verify_live_clock()
+                except GuardError as error:
+                    if window is None or not retrying_nothing:
+                        raise
+                    # Even an unanswered read here is not a second consume.
+                    # Only the live process knows all prior writes were answered.
+                    _log_event(manifest_path, manifest, "retry-check-stopped",
+                               failureCode=_guard_failure_code(error, post_dispatch=True))
+                    return _finish_nothing(manifest_path, manifest, "retry-check-stopped")
                 if now_func() < process_at:
+                    if window is not None and retrying_nothing:
+                        return _finish_nothing(manifest_path, manifest, "retry-before-window")
                     _wait_until(process_at, sleeper=sleeper, now_func=now_func, window=window)
                     continue
                 if _cancellation_requested(manifest_path, manifest):
                     raise _ConsumeCancelled("consume cancelled")
-                if now_func() >= cutoff:
+                if now_func() >= cutoff or (window is not None and window.remaining() <= 0):
                     if window is not None and retrying_nothing:
                         return _finish_nothing(manifest_path, manifest, "retry-cutoff")
-                    _update_manifest_state(
-                        manifest_path,
-                        manifest,
-                        "NO_ACTION",
-                        armed=False,
-                        failure_code=FAILURE_PRE_DISPATCH_CUTOFF,
-                    )
-                    _log_event(manifest_path, manifest, "no-action", reason="cutoff-after-validation")
-                    _disable_task_best_effort(manifest["task"]["name"])
-                    return RunResult("NO_ACTION", message="cutoff reached before dispatch")
+                    return _finish_cutoff(manifest_path, manifest, "cutoff-after-validation")
                 # Persist the crash-safe terminal interpretation before the
                 # raw ID leaves this process. A successful response may
                 # replace it, but a process/PC loss leaves INDETERMINATE.
@@ -4127,6 +4381,7 @@ def _run_guard_impl(
                 consume_result: Mapping[str, Any] | None = None
                 indeterminate_reason = "unconfirmed-dispatch"
                 indeterminate_failure_code = FAILURE_POST_DISPATCH_UNCONFIRMED
+                write_started = False
                 try:
                     if window is None and (not process_at <= now_func() < cutoff
                                            or _cancellation_requested(manifest_path, manifest)):
@@ -4136,6 +4391,12 @@ def _run_guard_impl(
                         write_guard=consume_write(rate_limits) if window is not None else None,
                     )
                 except TransportError as error:
+                    if window is not None and error.after_write is False and not write_started:
+                        # Only this process knows that the provisional record
+                        # did not reach stdin. Never re-arm a previous write.
+                        if retrying_nothing:
+                            return _finish_nothing(manifest_path, manifest, "retry-refused")
+                        return window.first_write_refused(manifest, error)
                     classification = "ambiguous" if error.after_write else "indeterminate"
                     had_ambiguous = error.after_write
                     indeterminate_reason = "transport-error"
@@ -4162,6 +4423,9 @@ def _run_guard_impl(
                 if classification == "ambiguous":
                     resolved = False
                     for replay_index in range(MAX_AMBIGUOUS_REPLAYS):
+                        delay = 2.0 if replay_index == 0 else 4.0
+                        if window is not None:
+                            received = window.elapsed()
                         action = transport_failure_action(
                             replay_index,
                             have_in_memory_credit_id=bool(raw_credit_id),
@@ -4172,19 +4436,22 @@ def _run_guard_impl(
                         )
                         if action != "replay":
                             break
-                        sleeper(2.0 if replay_index == 0 else 4.0)
+                        if window is None:
+                            sleeper(delay)
+                        elif not window.wait_for_retry(received, delay):
+                            break
                         if _is_linux():
                             # Draining the old process may block. Recheck immediately
                             # before launching again, keeping the original loss on failure.
                             try:
                                 transport.close()
-                                validate_binary_pin(
-                                    _manifest_runtime_pin(manifest), binary_observer(manifest)
-                                )
+                                launch_stamp = verify_launch()
+                                if launch_stamp is not None:
+                                    transport.linux_launch_stamp = launch_stamp
                             except (GuardError, OSError, subprocess.TimeoutExpired):
                                 break
                         try:
-                            if window is not None and window.cancelled():
+                            if window is not None and (window.cancelled() or window.remaining() <= 0):
                                 break
                             transport.restart()
                             replay_account = _read_account(transport)
@@ -4208,8 +4475,10 @@ def _run_guard_impl(
                             if (
                                 _cancellation_requested(manifest_path, manifest)
                                 or not process_at <= now_func() < cutoff
+                                or (window is not None and window.remaining() <= 0)
                             ):
                                 break
+                            write_started = False
                             replay_result = _consume_exact(
                                 transport, raw_credit_id, idempotency_key,
                                 write_guard=consume_write(replay_rates) if window is not None else None,
@@ -4312,6 +4581,16 @@ def _run_guard_impl(
                     )
                 if classification == "retry":
                     retrying_nothing = True
+                    write_started = False
+                    # Anchor the absolute slot to the response, before the
+                    # durable update or any clock revalidation can take time.
+                    if window is not None:
+                        received = window.elapsed()
+                    wall = now_func()
+                    retry_at = next_retry_at(
+                        datetime.fromtimestamp(wall, UTC),
+                        datetime.fromtimestamp(manifest["target"]["expiresAt"], UTC),
+                    )
                     # The raw credit ID exists only in this process.  Keep a
                     # crash-safe terminal interpretation while sleeping so a
                     # process/PC loss can never leave a resumable-looking job
@@ -4324,25 +4603,23 @@ def _run_guard_impl(
                         phase="postDispatch",
                         failure_code=FAILURE_POST_DISPATCH_NOTHING,
                     )
-                    retry_at = next_retry_at(
-                        datetime.fromtimestamp(now_func(), UTC),
-                        datetime.fromtimestamp(manifest["target"]["expiresAt"], UTC),
-                    )
                     if retry_at is None:
                         return _finish_nothing(manifest_path, manifest, "retry-cutoff")
-                    _wait_until(
-                        int(retry_at.timestamp()), sleeper=sleeper, now_func=now_func
-                    )
+                    if window is not None:
+                        if not window.wait_for_retry(received, retry_at.timestamp() - wall):
+                            return _finish_nothing(manifest_path, manifest, "retry-stopped")
+                    else:
+                        _wait_until(int(retry_at.timestamp()), sleeper=sleeper, now_func=now_func)
                     had_ambiguous = False
                     continue
                 raise GuardError("internal consume state is invalid")
         except _ConsumeCancelled:
             if not live:
                 raise
-            if window is not None and retrying_nothing:
+            if window is not None and retrying_nothing and not write_started:
                 return _finish_nothing(manifest_path, manifest, "retry-cancelled")
-            # The provisional crash record can precede the very first write.
-            # Only this live process knows that no request went out yet.
+            if window is not None and window.request_possible:
+                raise
             return _finish_cancelled(manifest_path, manifest, before_first_write=window is not None)
         except GuardError:
             if live and manifest.get("state") == "DISPATCHING":

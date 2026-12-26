@@ -1,6 +1,6 @@
 use crate::{
     common::*,
-    controller::{barrier, inspect},
+    controller::{barrier, inspect, recover_removals},
     model::*,
     server::earliest,
     tasks::{SYNC, Task, Tasks, xml},
@@ -72,17 +72,26 @@ fn find<'a>(list: &'a [Task], name: &str) -> Option<&'a Task> {
     list.iter().find(|t| t.name == name)
 }
 
-/// Enumeration alone may omit an inaccessible task. Confirm each apparent
-/// absence by name before offering to repair or asking the user to pause.
+/// A stale or incomplete enumeration must not authorize replacing a task.
+/// The named lookup must confirm both presence and absence.
 fn checked_list(tasks: &impl Scheduler, job: Option<&Job>) -> R<Vec<Task>> {
     let list = tasks.list()?;
     for name in std::iter::once(SYNC).chain(job.map(|j| j.name.as_str())) {
-        if find(&list, name).is_none() {
-            match tasks.get(name) {
-                Err("MISSING_TASK") => (),
-                Err(code) => return Err(code),
-                Ok(_) => return Err("TASK"),
-            }
+        let mut matches = list.iter().filter(|t| t.name.eq_ignore_ascii_case(name));
+        let listed = matches.next();
+        check(matches.next().is_none(), "TASK")?;
+        match (listed, tasks.get(name)) {
+            (None, Err("MISSING_TASK")) => (),
+            (Some(t), Ok(named)) => check(
+                t.name == name
+                    && named.name == name
+                    && named.enabled == t.enabled
+                    && named.running == t.running
+                    && named.xml == t.xml,
+                "TASK",
+            )?,
+            (_, Err("MISSING_TASK")) | (None, Ok(_)) => return Err("TASK"),
+            (_, Err(code)) => return Err(code),
         }
     }
     Ok(list)
@@ -123,16 +132,36 @@ fn backup(list: &[Task], j: Option<&Job>) -> R<Value> {
     write_snapshot(list, j, None)
 }
 
-fn write_snapshot(list: &[Task], j: Option<&Job>, update: Option<(&Value, &str)>) -> R<Value> {
+fn unbound_legacy(p: &Value) -> bool {
+    p["schemaVersion"] == 1
+        && p["enabled"] == false
+        && p.get("currentJob") == Some(&Value::Null)
+        && p.get("accountEmailSha256") == Some(&Value::Null)
+        && p["jobBinding"].is_null()
+        && p["uninstalled"] != true
+}
+
+// store() supplies the write time. Bind every other field of the first
+// native policy, including the account and CLI verified by this installer.
+fn first_binding_digest(p: &Value) -> String {
+    let mut data = p.clone();
+    data["updatedAtUtc"] = Value::Null;
+    digest(data.to_string().as_bytes())
+}
+
+fn write_snapshot(list: &[Task], j: Option<&Job>, update: Option<(&Value, &Value)>) -> R<Value> {
     let dir = root()?.join("backups").join(Uuid::new_v4().to_string());
     fs::create_dir_all(&dir).map_err(|_| "BACKUP")?;
     let mut data = json!({"format":2,"dir":dir,"tasks":[],"files":[]});
     // Bind both ends before changing any task. A runner filename, live
     // manifest or checksum alongside a backup cannot authorize a new target.
-    if let Some((p, sha)) = update {
+    if let Some((p, next)) = update {
         data["format"] = json!(3);
         data["previousNativeSha256"] = json!(runner::previous_sha(p));
-        data["targetNativeSha256"] = json!(sha);
+        data["targetNativeSha256"] = next["nativeSha256"].clone();
+        if j.is_none() && unbound_legacy(p) {
+            data["firstBindingSha256"] = json!(first_binding_digest(next));
+        }
     }
     let mut paths = vec![policy()?, shortcut()?];
     let mut names = vec![SYNC];
@@ -167,10 +196,6 @@ fn write_snapshot(list: &[Task], j: Option<&Job>, update: Option<(&Value, &str)>
 }
 fn finish() -> R<()> {
     fs::remove_file(marker()?).map_err(|_| "MIGRATION")
-}
-fn restore(tasks: &impl Scheduler, data: &Value) -> R<()> {
-    restore_snapshot(tasks, data)?;
-    finish()
 }
 fn saved_file(data: &Value, i: usize) -> R<Option<Vec<u8>>> {
     let e = &data["files"][i];
@@ -326,7 +351,8 @@ fn resolved(blocked: &Value, sync: TaskState) -> bool {
 /// reservation. The caller has verified the account, CLI and clock. Automatic
 /// use stays on or off as it was.
 fn admit(list: &[Task], p: &mut Value, job: Option<&Job>, in_time: bool) -> R<TaskState> {
-    inventory_of(list, job)?;
+    check_active(list, job)?;
+    recover_removals(p, job, None)?;
     let (sync, bin) = installed_tasks(list, p)?;
     let clear = resolved(&p["blocked"], sync);
     if let Some(j) = job {
@@ -375,12 +401,12 @@ fn migrate_job(data: &mut Value, p: &Value) {
     data["runtime"] = p["approvedCli"].clone();
 }
 
-/// Moves an admitted installation to bin. A failure restores the listed tasks
-/// and all files, including a sync task that was missing or disabled.
+/// Move the admitted installation to bin. Roll back a failed change only
+/// while the live files and tasks still belong to this transaction.
 fn switch(
     tasks: &impl Scheduler,
     list: &[Task],
-    mut p: Value,
+    previous: Value,
     mut job: Option<Job>,
     bin: &Path,
     found: Found,
@@ -389,16 +415,17 @@ fn switch(
     check(runtime(&sha)? == bin, "BINARY")?;
     // Every published migration marker must have its recovery copies, even
     // if the target disappears before the first task change.
-    runner::preserve_previous(&p, &sha)?;
+    runner::preserve_previous(&previous, &sha)?;
     runner::preserve_current(&sha)?;
-    let snap = write_snapshot(list, job.as_ref(), Some((&p, &sha)))?;
+    let mut p = previous.clone();
+    p["nativeSha256"] = json!(sha);
+    p["schemaVersion"] = json!(2);
+    p["approvedCli"] = found.pin;
+    p["accountEmailSha256"] = json!(found.account);
+    p["time"] = json!(found.time);
+    p["uninstalled"] = json!(false);
+    let snap = write_snapshot(list, job.as_ref(), Some((&previous, &p)))?;
     let change = (|| {
-        p["nativeSha256"] = json!(sha);
-        p["schemaVersion"] = json!(2);
-        p["approvedCli"] = found.pin;
-        p["accountEmailSha256"] = json!(found.account);
-        p["time"] = json!(found.time);
-        p["uninstalled"] = json!(false);
         if let Some(ref mut j) = job {
             tasks.disable(&j.name)?;
             migrate_job(&mut j.data, &p);
@@ -418,15 +445,23 @@ fn switch(
             stored == p && binding(&stored)? == bin && shortcut()?.is_file(),
             "INSTALL",
         )?;
-        let list = tasks.list()?;
-        find(&list, SYNC)
-            .ok_or("MISSING_TASK")?
-            .verify(bin, None, None)?;
-        inventory_of(&list, Job::from(&stored)?.as_ref())?;
+        let live = Job::from(&stored)?;
+        let list = checked_list(tasks, job.as_ref())?;
+        inventory_of(&list, live.as_ref())?;
+        let sync = find(&list, SYNC).ok_or("MISSING_TASK")?;
+        check(!sync.running, "BUSY")?;
+        sync.verify(bin, None, None)?;
+        if let Some(j) = &job {
+            check(live.is_some_and(|v| v.data == j.data) && j.armed(), "JOB")?;
+            let task = find(&list, &j.name).ok_or("MISSING_TASK")?;
+            check(!task.running, "BUSY")?;
+            // Only pre-update validation accepts a beta.7 single start.
+            task.verify(bin, Some((&j.path, j.t)), None)?;
+        }
         finish()
     })();
     if let Err(code) = change {
-        restore(tasks, &snap)?;
+        recovery::rollback(tasks, &snap)?;
         return Err(code);
     }
     Ok(())
@@ -511,6 +546,10 @@ fn install(apply: bool, preview: Option<bool>) -> R<Value> {
         None => true,
     };
     let sync = admit(&list, &mut p, job.as_ref(), in_time)?;
+    // A detached removal recovered by admit can also veto a live migration.
+    if job.is_some() {
+        check(!barrier(&mut p, &rows, c.current()?)?, "QUARANTINE")?;
+    }
     if existing && p["uninstalled"] != true {
         result["repair"] = match sync {
             TaskState::Ready => Value::Null,
@@ -557,24 +596,35 @@ pub fn uninstall() -> R<()> {
     // Opening may create the folder again if it was deleted with the task.
     remove(&Tasks::open(true)?, p)
 }
+
+fn confirm_removed(tasks: &impl Scheduler) -> R<()> {
+    let remaining = checked_list(tasks, None)?;
+    check(find(&remaining, SYNC).is_none(), "TASK")?;
+    inventory_of(&remaining, None)
+}
+
 fn remove(tasks: &impl Scheduler, mut p: Value) -> R<()> {
-    let list = tasks.list()?;
+    check(p["enabled"] == false && p["currentJob"].is_null(), "BUSY")?;
+    let list = checked_list(tasks, None)?;
     let sync = verify_existing(&list, &p, None)?;
     let snap = backup(&list, None)?;
     let change = (|| {
         if sync != TaskState::Missing {
             tasks.delete(SYNC)?;
+            // Keep the shortcut and paused settings until deletion is proven.
+            confirm_removed(tasks)?;
         }
         let link = shortcut()?;
-        if link.exists() {
+        if link.try_exists().map_err(|_| "SHORTCUT")? {
             fs::remove_file(link).map_err(|_| "SHORTCUT")?
         }
         p["uninstalled"] = json!(true);
         store(&mut p)?;
+        confirm_removed(tasks)?;
         finish()
     })();
     if let Err(code) = change {
-        restore(tasks, &snap)?;
+        recovery::rollback(tasks, &snap)?;
         return Err(code);
     }
     Ok(())
@@ -614,7 +664,8 @@ fn scheduler_rollback() {
         save(&file, &Value::Null).unwrap();
         save(&policy().unwrap(), &Value::Null).unwrap();
         assert_eq!(load(), Err("MIGRATION"));
-        restore(tasks, &snap).unwrap();
+        restore_snapshot(tasks, &snap).unwrap();
+        finish().unwrap();
         assert!(!marker().unwrap().exists());
         assert_eq!(read(&file).unwrap(), j.data);
         assert_eq!(read(&policy().unwrap()).unwrap()["enabled"], false);

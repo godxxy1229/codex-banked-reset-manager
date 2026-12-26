@@ -4,9 +4,9 @@ Automatically use your [Codex banked reset](https://help.openai.com/en/articles/
 
 If you have several under **Usage limit resets**, the manager schedules the one that expires first. It never buys a reset.
 
-[Windows x64 · v3.0.0-beta.12][release] · [Linux source][source] · [Korean](README.ko.md)
+[Windows x64 · v3.0.0-beta.13][release] · [Linux source][source] · [Korean](README.ko.md)
 
-**Beta 12** helps you tell whether a reservation can run. Windows flags a missing or disabled reset task. Linux stops new requests when a pause completes and keeps the reservation details if an update loses contact with systemd.
+**Beta 13** checks for a pause and the cutoff immediately before sending a request. If a previous reset reappears, automatic use goes on hold. Once a sync confirms it is gone, a valid next reservation keeps its original time.
 
 ![Windows manager showing a sample reset scheduled for 09:55, five minutes before expiry](docs/images/manager-native.png)
 
@@ -49,6 +49,10 @@ If you select **Pause automatic use** in the tray and automatic use stays on, th
 <details>
 <summary>Windows · A reservation needs attention or sync is late</summary>
 
+When **No reservation** appears with **Automatic on**, the manager checks every 30 minutes. Choose **Refresh schedule** to check now.
+
+![Automatic use is on with no reservation and a 30-minute check interval](docs/images/manager-native-empty.png)
+
 **Check reservation** means the Windows task for this reset is missing or disabled. Choose **Pause automatic use**, then check setup before restarting. Restoring the app file alone leaves the task unchanged.
 
 ![Missing reset task with Pause automatic use highlighted](docs/images/manager-native-check.png)
@@ -81,6 +85,10 @@ If you select **Pause automatic use** in the tray and automatic use stays on, th
 **Check your reset history** means a request may already have succeeded. Check Codex before taking further action. A restarted task cannot resend a request once dispatch may have begun. If the previous reset expired and disappeared from the list, the manager can show **Too late to schedule** for a different reset while keeping the earlier result in **Details**.
 
 ![Unconfirmed result with a reminder to check reset history](docs/images/manager-native-uncertain.png)
+
+If you paused after sending a request and the result is unconfirmed, check usage history in Codex before restarting automatic use.
+
+![Paused manager with an unconfirmed result and a reminder to check usage history](docs/images/manager-native-paused-uncertain.png)
 
 When the CLI changes, the manager checks the replacement signature, account, reset and scheduled task again. If verification succeeds before the first request, an existing reservation can keep its time even when it is too late to create a new one. Failed verification blocks use.
 
@@ -119,6 +127,8 @@ Choose **Exit UI** in the tray, open the [new EXE][exe] and select **Update**. L
 
 If a sync failed, try **Refresh schedule** before exiting. If the native installation's `ManagerSync` task is missing or disabled, setup explains what **Update** will restore. It verifies the installed runner, account, CLI and reservation and preserves your automatic-use setting. A changed command or a missing reservation task blocks the update.
 
+![Missing sync task warning in the manager even when there is no reservation](docs/images/manager-native-sync-missing.png)
+
 ![Setup offering to restore a missing sync task during an update](docs/images/manager-native-repair.png)
 
 - If the reservation task is missing too, choose **Pause automatic use** in the installed app and retry cleanup with F5 if needed. Cleanup requires confirmed absence and proof that no request was sent. Turn automatic use back on after updating.
@@ -138,9 +148,16 @@ If a time check fails, the manager shows whether it kept the reservation. Expand
 
 ![Existing reservation and last successful sync after a time check failed](docs/images/manager-native-time.png)
 
-For Codex CLI errors, follow the instruction shown for the missing package, installation path or unsupported version.
+**Checking the CLI and installation**
+
+- Even without a reservation, the window can flag a missing or disabled sync task. Open setup and review **Update**. If the task could not be read, check again first. Checking status keeps automatic use paused.
+- If the CLI signature cannot be verified, check the official npm package and installation path. For a path length warning, use the default npm location and shorten long parent paths. A failed signature check blocks use.
+- On very short screens, the top of Details scrolls too. Use Tab or Shift+Tab to reach every button. Press F1 for help with the current state.
+- In PowerShell, run `.\CodexResetManager-x64.exe storage | ConvertFrom-Json` to see how many runner files are installed and how much space they use. `reclaimableBytes` estimates the size of recognized older builds with no known references. It is `null` if the manager cannot verify the estimate. This command never deletes files.
 
 ![CLI path troubleshooting while a reservation remains scheduled](docs/images/manager-native-cli.png)
+
+![CLI signature warning with instructions to check the path and digital signature](docs/images/manager-native-signature.png)
 
 </details>
 
@@ -151,15 +168,23 @@ For Codex CLI errors, follow the instruction shown for the missing package, inst
 
 Use a logged-in systemd session with a synchronized clock, CPython 3.11+ outside a virtual environment, and a signed-in global npm installation of Codex CLI 0.144.1+. WSL and user lingering aren't supported.
 
+Use **npm 11.12.0 or later** with attestation support. Check with `npm --version`. If setup cannot install its temporary verification copy, check npm registry access and free space in the temporary directory.
+
+If setup stops after a change to `XDG_DATA_HOME`, compare the requested and existing paths in the message. Use the suggested `--install-root` only when the service and wrapper agree on the existing installation. Check any reservation associated with a different installation before proceeding.
+
 If a systemd query times out, the manager keeps the reservation. While it can still run, `status --json` shows `verifying` in `reservationStatus`. When a timer fires during a check, the manager reads the timer and service again. If verification fails or the cutoff passes, it sends no request.
 
 The manager retries a temporary refusal from the user bus twice. Permission errors or changed task definitions block use.
 
-**If verification failed before sending**, the manager can schedule another reset after the original expires and disappears, once the account, CLI and inactive units pass verification. For a failed task check (`PRE_DISPATCH_TASK_CONTRACT`), correct the cause and run `~/.local/bin/codex-reset-manager enable` yourself. A reset with an uncertain result stays protected from resubmission.
+`reservationStatus` shows `cancelling` while a paused job finishes, and the scheduled use time disappears. If the manager cannot verify a reservation in an older installation, pause it from that installation first. A service that has already started can keep running after its timer stops.
+
+While the guard waits for a result, status can show `pending` and `lastResultProvisional: true`. You can see a final result before the next sync. If a previously handled reset reappears, automatic use is blocked. When a sync confirms its absence, a valid successor keeps its original ID and time.
+
+**If verification failed before sending**, the manager can schedule another reset after the original expires and disappears, once the account, CLI and inactive units pass verification. If the task, account or inventory check failed, fix the cause with the original account and run `~/.local/bin/codex-reset-manager enable` yourself. A reset with an uncertain result stays protected from resubmission.
 
 If you pause or the reservation changes during setup, the installer stops and preserves the new state. If setup and rollback both lose contact with systemd, the manager keeps the reservation details and pauses automatic use. Restore the user session and rerun `sh setup-linux.sh` from the same source folder. Check `status` before using `enable` to resume.
 
-Download and extract the [beta 12 source archive][source]. For a new installation, run these commands from the project folder without `sudo`.
+Download and extract the [beta 13 source archive][source]. For a new installation, run these commands from the project folder without `sudo`.
 
 ```sh
 sh setup-linux.sh
@@ -173,7 +198,7 @@ If a sync holds the dispatch lock, the job waits within the remaining time and r
 
 **Log retention** — The manager and individual jobs keep up to 90 days of JSONL logs, with a combined limit of 2 MB (2,000,000 bytes). Writes and scheduled syncs remove the oldest records first. This excludes reservations and the systemd journal. Copy any older logs you need outside the log folder before updating.
 
-To update, run `sh setup-linux.sh` from the new source folder. If an active reservation blocks installation, wait for it to finish and retry. To cancel the current reservation, run `~/.local/bin/codex-reset-manager pause`. Once it returns successfully, no new request or retry can be sent while paused. Check `status` for the outcome of any request already sent.
+To update, run `sh setup-linux.sh` from the new source folder. If the update would replace code pinned to an active reservation, setup stops and preserves the reservation. Wait for it to finish and retry. To cancel the current reservation, run `~/.local/bin/codex-reset-manager pause`. Once it returns successfully, no new request or retry can be sent while paused. Check `status` for the outcome of any request already sent.
 
 **Python recovery** — If the old Python still works, use the suggested `--python-path` to keep the reservation. If that interpreter is missing or incompatible and setup offers recovery, `sh setup-linux.sh --pause-and-replace-python` **cancels the reservation and leaves automatic use paused**. If the request may have been sent, wait for expiry. A failed installation after the pause cannot restore the cancelled reservation. After setup, run `~/.local/bin/codex-reset-manager enable` to resume.
 
@@ -183,7 +208,7 @@ To update, run `sh setup-linux.sh` from the new source folder. If an active rese
 
 If a scheduled reset leaves the list before dispatch, the manager checks for another eligible reset at the next sync or when you choose **Refresh schedule**. Check your Codex history to see whether the previous reset was used.
 
-[release]: https://github.com/godxxy1229/codex-banked-reset-manager/releases/tag/v3.0.0-beta.12
-[source]: https://github.com/godxxy1229/codex-banked-reset-manager/archive/refs/tags/v3.0.0-beta.12.tar.gz
-[exe]: https://github.com/godxxy1229/codex-banked-reset-manager/releases/download/v3.0.0-beta.12/CodexResetManager-x64.exe
-[checksums]: https://github.com/godxxy1229/codex-banked-reset-manager/releases/download/v3.0.0-beta.12/SHA256SUMS.txt
+[release]: https://github.com/godxxy1229/codex-banked-reset-manager/releases/tag/v3.0.0-beta.13
+[source]: https://github.com/godxxy1229/codex-banked-reset-manager/archive/refs/tags/v3.0.0-beta.13.tar.gz
+[exe]: https://github.com/godxxy1229/codex-banked-reset-manager/releases/download/v3.0.0-beta.13/CodexResetManager-x64.exe
+[checksums]: https://github.com/godxxy1229/codex-banked-reset-manager/releases/download/v3.0.0-beta.13/SHA256SUMS.txt

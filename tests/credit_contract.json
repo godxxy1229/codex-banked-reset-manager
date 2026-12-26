@@ -1,0 +1,43 @@
+{
+  "runtime": [
+    [true, {"availableCount": 0, "credits": []}],
+    [false, {"availableCount": 0, "credits": [], "isComplete": false}],
+    [false, {"availableCount": 0, "credits": [], "future": null}],
+    [false, {"availableCount": 1, "credits": []}],
+    [false, {"availableCount": false, "credits": []}],
+    [false, {"credits": []}],
+    [false, {"availableCount": 0}],
+    [true, {"availableCount": 1, "credits": [{"id": "A", "expiresAt": 1800, "grantedAt": 1700, "status": "available", "resetType": "codexRateLimits"}]}],
+    [true, {"availableCount": 1, "credits": [{"id": "A", "expiresAt": null, "grantedAt": 1700, "status": "available", "resetType": "codexRateLimits", "title": null, "description": "ok"}]}],
+    [true, {"availableCount": 1, "credits": [{"id": "A", "expiresAt": 253402300799, "grantedAt": 1700, "status": "available", "resetType": "codexRateLimits"}]}],
+    [false, {"availableCount": 1, "credits": [{"id": "A", "expiresAt": 1700, "grantedAt": 1700, "status": "available", "resetType": "codexRateLimits"}]}],
+    [false, {"availableCount": 1, "credits": [{"id": "A", "expiresAt": 1699, "grantedAt": 1700, "status": "available", "resetType": "codexRateLimits"}]}],
+    [false, {"availableCount": 1, "credits": [{"id": "A", "expiresAt": 253402300800, "grantedAt": 1700, "status": "available", "resetType": "codexRateLimits"}]}],
+    [false, {"availableCount": 1, "credits": [{"id": "A", "expiresAt": null, "grantedAt": 253402300800, "status": "available", "resetType": "codexRateLimits"}]}],
+    [false, {"availableCount": 1, "credits": [{"id": "A", "expiresAt": 1800, "grantedAt": true, "status": "available", "resetType": "codexRateLimits"}]}],
+    [false, {"availableCount": 1, "credits": [{"id": "A", "expiresAt": 1800.0, "grantedAt": 1700, "status": "available", "resetType": "codexRateLimits"}]}],
+    [false, {"availableCount": 1, "credits": [{"id": " A", "expiresAt": 1800, "grantedAt": 1700, "status": "available", "resetType": "codexRateLimits"}]}],
+    [false, {"availableCount": 1, "credits": [{"id": "", "expiresAt": 1800, "grantedAt": 1700, "status": "available", "resetType": "codexRateLimits"}]}],
+    [false, {"availableCount": 1, "credits": [{"id": 42, "expiresAt": 1800, "grantedAt": 1700, "status": "available", "resetType": "codexRateLimits"}]}],
+    [false, {"availableCount": 1, "credits": [{"id": "A", "expiresAt": 1800, "grantedAt": 1700, "status": "expired", "resetType": "codexRateLimits"}]}],
+    [false, {"availableCount": 1, "credits": [{"id": "A", "expiresAt": 1800, "grantedAt": 1700, "status": "available", "resetType": "codexRateLimits", "description": false}]}],
+    [false, {"availableCount": 1, "credits": [{"id": "A", "expiresAt": 1800, "grantedAt": 1700, "status": "available", "resetType": "codexRateLimits", "future": null}]}],
+    [false, {"availableCount": 1, "credits": [{"id": "A", "grantedAt": 1700, "status": "available", "resetType": "codexRateLimits"}]}],
+    [true, {"availableCount": 2, "credits": [{"id": "A", "expiresAt": 1800, "grantedAt": 1700, "status": "available", "resetType": "codexRateLimits"}, {"id": "B", "expiresAt": null, "grantedAt": 1700, "status": "available", "resetType": "codexRateLimits"}]}],
+    [false, {"availableCount": 2, "credits": [{"id": "A", "expiresAt": 1800, "grantedAt": 1700, "status": "available", "resetType": "codexRateLimits"}, {"id": "A", "expiresAt": null, "grantedAt": 1700, "status": "available", "resetType": "codexRateLimits"}]}]
+  ],
+  "schema": [
+    [true, "string", ["integer", "null"], false],
+    [true, ["string", "null"], ["integer", "null"], false],
+    [true, ["null", "string"], ["null", "integer"], false],
+    [false, ["string", "string"], ["integer", "null"], false],
+    [false, ["string", "null", "null"], ["integer", "null"], false],
+    [false, ["null"], ["integer", "null"], false],
+    [false, "string", ["integer"], false],
+    [false, "string", ["integer", "null", "null"], false],
+    [false, "string", ["integer", "string"], false],
+    [false, "string", ["number", "integer", "null"], false],
+    [false, "string", {"integer": {}, "null": {}}, false],
+    [false, "string", ["integer", "null"], true]
+  ]
+}

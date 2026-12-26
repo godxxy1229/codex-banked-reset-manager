@@ -35,7 +35,22 @@ impl View {
         } else {
             ""
         };
-        self.data = data;
+        self.replace_snapshot(data);
+        // checked_pause intentionally leaves a non-transient first-start
+        // block in place after account validation. Only Enable may clear it.
+        if matches!(op, "check" | "doctor")
+            && error == Some("BLOCKED")
+            && self.data["enabled"] == false
+            && !self.cleanup_pending()
+            && self.data["schedule"].is_null()
+            && self.data["state"].is_null()
+            && self.data["lastResult"].is_null()
+            && matches!(self.data["blocked"].as_str(), Some("ACCOUNT" | "LOGIN"))
+        {
+            self.msg = "accountReady";
+            self.failure = None;
+            return;
+        }
         // A pause is confirmed only by reading back a disabled policy.
         let error = error.or_else(|| {
             (matches!(op, "pause" | "finishPause") && self.data["enabled"] != false)
@@ -62,7 +77,7 @@ impl View {
                 self.failure = None;
             }
         }
-        self.data = data;
+        self.replace_snapshot(data);
         self.msg = "";
     }
 
@@ -72,6 +87,12 @@ impl View {
         }
         if self.cleanup_pending() {
             return Some(self.t("PAUSE_PENDING").into());
+        }
+        if self.msg == "accountReady" {
+            return Some(self.t("accountStart").into());
+        }
+        if let Some(issue) = self.sync_issue() {
+            return Some(self.t(issue).into());
         }
         if let Some(summary) = self.hold_summary(self.effective()) {
             return Some(summary);
@@ -116,18 +137,23 @@ impl View {
         let code = match event {
             TrayEvent::Update => self.notice(old)?,
             TrayEvent::Command => {
-                if let Some(result) = self.result_notice(old)
-                    && !self.failure.is_some_and(CommandFailure::pausing)
-                {
+                if let Some(result) = self.result_notice(old) {
                     result
                 } else {
                     return Some((self.failure?.code, self.command_notice(hidden)?));
                 }
             }
         };
-        let text = self
-            .hold_summary(code)
-            .unwrap_or_else(|| self.t(code).into());
+        let pause_failed = self.failure.is_some_and(CommandFailure::pausing) && self.on();
+        let mut text = if code == "INDETERMINATE" && (!self.on() || pause_failed) {
+            self.t("historyFirst").to_owned()
+        } else {
+            self.hold_summary(code)
+                .unwrap_or_else(|| self.t(code).into())
+        };
+        if pause_failed && matches!(event, TrayEvent::Command) {
+            text = format!("{} {text}", self.t("pauseFailedNotice"));
+        }
         Some((code, text))
     }
 

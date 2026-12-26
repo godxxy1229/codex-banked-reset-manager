@@ -111,7 +111,7 @@ pub struct Job {
 }
 impl Job {
     pub fn from(p: &Value) -> R<Option<Job>> {
-        Self::from_source(p, read)
+        Self::from_source(p, read_manifest)
     }
     pub fn from_source(p: &Value, load: impl FnOnce(&Path) -> R<Value>) -> R<Option<Job>> {
         let r = &p["currentJob"];
@@ -122,22 +122,8 @@ impl Job {
         let path = manifest(id)?;
         check(Path::new(text(r, "manifestPath")?) == path, "JOB")?;
         let j = load(&path)?;
-        let target = &j["target"];
-        let t = target["expiresAt"]
-            .as_i64()
-            .filter(|&x| x > 525 && x < 253402300800)
-            .ok_or("TARGET")?;
-        let name = name(target, id)?;
-        check(
-            j["jobId"] == r["jobId"]
-                && j["task"]["name"] == format!("{PREFIX}{name}")
-                && j["account"]["emailSha256"] == p["accountEmailSha256"]
-                && valid_hash(text(p, "accountEmailSha256")?)
-                && j["schedule"] == schedule(t)
-                && target["resetType"] == "codexRateLimits"
-                && target["grantedAt"].as_i64().is_some_and(|v| v > 0 && v < t),
-            "JOB",
-        )?;
+        check(j["jobId"] == r["jobId"], "JOB")?;
+        let (name, t) = Self::identity(p, &j, id)?;
         if p["schemaVersion"] == 1 {
             check(j["schemaVersion"] == 3, "LEGACY")?
         } else {
@@ -155,6 +141,37 @@ impl Job {
             data: j,
             t,
         }))
+    }
+    fn identity(p: &Value, j: &Value, id: Uuid) -> R<(String, i64)> {
+        let target = &j["target"];
+        let t = target["expiresAt"]
+            .as_i64()
+            .filter(|&x| x > 525 && x < 253402300800)
+            .ok_or("TARGET")?;
+        let name = name(target, id)?;
+        check(
+            j["task"]["name"] == format!("{PREFIX}{name}")
+                && j["account"]["emailSha256"] == p["accountEmailSha256"]
+                && valid_hash(text(p, "accountEmailSha256")?)
+                && j["schedule"] == schedule(t)
+                && target["resetType"] == "codexRateLimits"
+                && target["grantedAt"].as_i64().is_some_and(|v| v > 0 && v < t),
+            "JOB",
+        )?;
+        Ok((name, t))
+    }
+    // Never follow a stored path or use an old runner for an archived job.
+    // Its version and pin can legitimately differ from those of a live job.
+    pub(crate) fn check_archived(p: &Value, path: &Path, j: &Value) -> R<()> {
+        let id = Uuid::parse_str(text(j, "jobId")?).map_err(|_| "JOB")?;
+        check(
+            path.file_name().and_then(|name| name.to_str())
+                == Some(&format!("managed-{}.json", id.simple()))
+                && (j["schemaVersion"] == 3
+                    || (j["schemaVersion"] == 4 && valid_hash(text(j, "nativeSha256")?))),
+            "JOB",
+        )?;
+        Self::identity(p, j, id).map(|_| ())
     }
     pub fn new(p: &Value, target: &Value) -> R<Self> {
         let id = Uuid::new_v4();
@@ -235,7 +252,7 @@ fn pin(j: &Value) -> String {
 pub fn inventory(tasks: &Tasks, current: Option<&Job>) -> R<()> {
     let dir = root()?.join("manifests");
     tasks.check_inventory(current.map(|j| j.name.as_str()), || {
-        inspect_history(&dir, current, |_| {})
+        inspect_history(&dir, current, |_, _| Ok(()))
     })
 }
 pub fn check_active(tasks: &[crate::tasks::Task], current: Option<&Job>) -> R<()> {
@@ -250,23 +267,30 @@ pub fn inventory_of(tasks: &[crate::tasks::Task], current: Option<&Job>) -> R<()
     check_active(tasks, current)?;
     inspect_other_jobs(current, |_| {})
 }
-pub(crate) fn inspect_other_jobs(current: Option<&Job>, visit: impl FnMut(&Value)) -> R<()> {
+pub(crate) fn inspect_other_jobs(current: Option<&Job>, mut visit: impl FnMut(&Value)) -> R<()> {
     let dir = root()?.join("manifests");
-    inspect_history(&dir, current, visit)
+    inspect_history(&dir, current, |_, data| {
+        visit(data);
+        Ok(())
+    })
 }
-fn inspect_history(dir: &Path, current: Option<&Job>, mut visit: impl FnMut(&Value)) -> R<()> {
+pub(crate) fn inspect_history(
+    dir: &Path,
+    current: Option<&Job>,
+    mut visit: impl FnMut(&Path, &Value) -> R<()>,
+) -> R<()> {
     if dir.try_exists().map_err(|_| "READ")? {
         for f in fs::read_dir(dir).map_err(|_| "READ")? {
             let path = f.map_err(|_| "READ")?.path();
             if path.extension().is_some_and(|x| x == "json")
                 && !current.is_some_and(|j| j.path == path)
             {
-                let data = read(&path)?;
+                let data = read_manifest(&path)?;
                 check(
                     data["armed"] == false && data["state"] != "ARMED",
                     "EXTRA_JOB",
                 )?;
-                visit(&data);
+                visit(&path, &data)?;
             }
         }
     }
@@ -290,6 +314,69 @@ fn binding_changes() {
     j["target"]["expiresAt"] = json!(4);
     assert_ne!(pin(&j), h)
 }
+
+#[cfg(test)]
+mod manifest_tests {
+    use super::*;
+
+    #[test]
+    fn current_and_legacy_jobs_accept_the_exact_limit_only() {
+        let base = tempfile::tempdir().unwrap();
+        let old = TEST_ROOT.with_borrow_mut(|root| root.replace(base.path().to_owned()));
+        fs::create_dir(base.path().join("manifests")).unwrap();
+        let target = json!({"expiresAt":1_800_000_000, "grantedAt":1_700_000_000,
+            "resetType":"codexRateLimits", "creditIdSha256":"a".repeat(64)});
+        for schema in [3, 4] {
+            let mut policy = json!({"schemaVersion":schema - 2, "accountEmailSha256":"b".repeat(64),
+                "nativeSha256":"c".repeat(64), "approvedCli":{"codexExe":"mock.exe"}});
+            let mut job = Job::new(&policy, &target).unwrap();
+            job.data["schemaVersion"] = json!(schema);
+            job.bind(&mut policy);
+            let mut bytes = serde_json::to_vec_pretty(&job.data).unwrap();
+            assert!(bytes.len() < MAX_MANIFEST_BYTES);
+            bytes.resize(MAX_MANIFEST_BYTES, b' ');
+            fs::write(&job.path, &bytes).unwrap();
+            assert_eq!(Job::from(&policy).unwrap().unwrap().data, job.data);
+            bytes.push(b' ');
+            fs::write(&job.path, &bytes).unwrap();
+            assert_eq!(Job::from(&policy).err(), Some("MANIFEST_TOO_LARGE"));
+        }
+        TEST_ROOT.with_borrow_mut(|root| *root = old);
+    }
+
+    #[test]
+    fn history_rejects_oversize_and_corrupt_jobs_before_visiting() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("old.json");
+        let mut bytes = br#"{"armed":false,"state":"DISARMED"}"#.to_vec();
+        bytes.resize(MAX_MANIFEST_BYTES, b' ');
+        fs::write(&file, &bytes).unwrap();
+        let mut visited = 0;
+        inspect_history(dir.path(), None, |_, _| {
+            visited += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(visited, 1);
+        bytes.push(b' ');
+        for (data, code) in [
+            (bytes.as_slice(), "MANIFEST_TOO_LARGE"),
+            (b"{".as_slice(), "JSON"),
+            (br#"{"armed":true}"#.as_slice(), "EXTRA_JOB"),
+        ] {
+            fs::write(&file, data).unwrap();
+            assert_eq!(
+                inspect_history(dir.path(), None, |_, _| {
+                    visited += 1;
+                    Ok(())
+                }),
+                Err(code)
+            );
+            assert_eq!(visited, 1);
+        }
+    }
+}
+
 #[cfg(test)]
 mod finish_tests {
     use super::*;

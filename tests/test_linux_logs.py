@@ -34,6 +34,14 @@ class LinuxLogTests(unittest.TestCase):
         self.manager = self.controller.log_path
         self.job = self.logs / f"{JOB}.jsonl"
 
+    def test_timestamp_fast_path_preserves_other_encodings_and_bad_data_fallback(self) -> None:
+        text = row(11).decode()
+        for encoding in ("utf-8", "utf-8-sig", "utf-16", "utf-32"):
+            self.assertEqual(guard._log_timestamp(text.encode(encoding), NOW), NOW - 11)
+        self.assertEqual(guard._log_timestamp(b" " + text.encode(), NOW), NOW - 11)
+        for bad in (b'x', b'{"atUtc":"bad"}', b'{"event":"\xff"}'):
+            self.assertEqual(guard._log_timestamp(bad, NOW), NOW)
+
     def test_age_boundary_and_owned_files_only(self) -> None:
         first = row(90 * 86400)
         old = row(90 * 86400 + 1)
@@ -81,6 +89,107 @@ class LinuxLogTests(unittest.TestCase):
         self.manager.write_bytes(row(2, "x" * 80) + newest + oldest)
         guard._trim_linux_logs(self.logs, NOW, len(newest + oldest))
         self.assertEqual(self.manager.read_bytes(), newest)
+
+    def test_equal_seconds_evict_whole_rows_in_original_scan_order(self) -> None:
+        age = guard.LOG_MAX_AGE - 10
+        first, second, third = row(age, "first"), row(age, "두 번째"), row(age, "third")
+        newest = row(1)
+        self.manager.write_bytes(first + newest)
+        self.job.write_bytes(second + row(age + 1) + third)
+        # Deliberately visit the manager first and expose the directory only once.
+        files = [(path, path.lstat()) for path in (self.manager, self.job)]
+        with mock.patch.object(guard, "_linux_logs", return_value=iter(files)) as scan:
+            deadline = guard._trim_linux_logs(self.logs, NOW, len(newest + second + third) - 1)
+            scan.assert_called_once()
+        self.assertEqual(deadline, NOW + 11)
+        self.assertEqual(self.manager.read_bytes(), newest)
+        self.assertEqual(self.job.read_bytes(), third)
+
+    def test_evicted_boundary_does_not_set_the_next_expiry(self) -> None:
+        oldest = row(guard.LOG_MAX_AGE)
+        newest = row(guard.LOG_MAX_AGE - 50)
+        self.manager.write_bytes(oldest + newest)
+        deadline = guard._trim_linux_logs(self.logs, NOW, len(oldest + newest) - 1)
+        self.assertEqual(self.manager.read_bytes(), newest)
+        self.assertEqual(deadline, NOW + 51)
+
+    def test_malformed_rows_keep_each_files_mtime_across_cleanup(self) -> None:
+        boundary = NOW - guard.LOG_MAX_AGE
+        broken = b'x\n\xff\n{"atUtc":"badZ"}\r\n{"atUtc":"2000-01-01T00:00:00Z"\n'
+        self.manager.write_bytes(broken + row(guard.LOG_MAX_AGE + 1))
+        self.job.write_bytes(broken + row(1))
+        os.utime(self.manager, (boundary, boundary))
+        os.utime(self.job, (boundary - 1, boundary - 1))
+        self.assertEqual(guard._trim_linux_logs(self.logs, NOW), NOW + 1)
+        self.assertEqual(self.manager.read_bytes(), broken)
+        self.assertEqual(self.job.read_bytes(), row(1))
+        guard._trim_linux_logs(self.logs, NOW + 1)
+        self.assertFalse(self.manager.exists())
+
+    def test_short_damaged_rows_share_a_single_timestamp_entry(self) -> None:
+        self.manager.write_bytes(b"x\n" * 50_000)
+        os.utime(self.manager, (NOW, NOW))
+        with mock.patch.object(guard.heapq, "heappush", wraps=guard.heapq.heappush) as push:
+            guard._trim_linux_logs(self.logs, NOW, 99_999)
+            self.assertLessEqual(push.call_count, 1)
+        self.assertEqual(self.manager.read_bytes(), b"x\n" * 49_999)
+
+    def test_mid_read_failure_or_short_read_never_publishes_partial_cleanup(self) -> None:
+        original = row(guard.LOG_MAX_AGE + 1) + row(1)
+        self.manager.write_bytes(original)
+        self.job.write_bytes(original)
+        files = [(path, path.lstat()) for path in (self.manager, self.job)]
+        for read_number in (1, 2):
+            for failure in (OSError("read failed"), b""):
+                with self.subTest(read_number=read_number, failure=failure):
+                    streams = [io.BytesIO(original) for _ in range(2 * read_number)]
+                    streams[-1].readline = mock.Mock(side_effect=[row(guard.LOG_MAX_AGE + 1), failure])
+                    with (
+                        mock.patch.object(guard, "_linux_logs", return_value=iter(files)),
+                        mock.patch.object(Path, "open", side_effect=streams),
+                        self.assertRaises(OSError),
+                    ):
+                        guard._trim_linux_logs(self.logs, NOW)
+                    self.assertTrue(all(stream.closed for stream in streams))
+                    self.assertEqual(self.manager.read_bytes(), original)
+                    self.assertEqual(self.job.read_bytes(), original)
+                    self.assertEqual(set(self.logs.iterdir()), {self.job, self.manager})
+
+    def test_same_size_replacement_during_reread_aborts_all_changes(self) -> None:
+        original = row(guard.LOG_MAX_AGE + 1) + row(1, "a")
+        replacement = row(guard.LOG_MAX_AGE + 1) + row(1, "b")
+        self.manager.write_bytes(original)
+        self.job.write_bytes(original)
+        other = self.root / "replacement"
+        other.write_bytes(replacement)
+        before = self.job.stat()
+        os.utime(other, ns=(before.st_atime_ns, before.st_mtime_ns))
+        files = [(path, path.lstat()) for path in (self.manager, self.job)]
+        read_rows = guard._linux_log_rows
+        reads = 0
+
+        def read_and_replace(path, meta, limit):
+            nonlocal reads
+            yield from read_rows(path, meta, limit)
+            reads += 1
+            if reads == 4:
+                other.replace(self.job)
+
+        with (
+            mock.patch.object(guard, "_linux_logs", return_value=iter(files)),
+            mock.patch.object(guard, "_linux_log_rows", side_effect=read_and_replace),
+        ):
+            self.assertEqual(guard._trim_linux_logs(self.logs, NOW), NOW)
+        self.assertEqual(self.manager.read_bytes(), original)
+        self.assertEqual(self.job.read_bytes(), replacement)
+
+    def test_external_change_while_syncing_temporary_file_is_preserved(self) -> None:
+        self.job.write_bytes(row(guard.LOG_MAX_AGE + 1) + row(1))
+        replacement = row(0, "external")
+        with mock.patch.object(guard.os, "fsync", side_effect=lambda _: self.job.write_bytes(replacement)):
+            self.assertEqual(guard._trim_linux_logs(self.logs, NOW), NOW)
+        self.assertEqual(self.job.read_bytes(), replacement)
+        self.assertEqual(set(self.logs.iterdir()), {self.job})
 
     def test_quiet_sync_sweeps_once_per_day_without_rewriting_unchanged_files(self) -> None:
         self.manager.write_bytes(row(90 * 86400 + 1))

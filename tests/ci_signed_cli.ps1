@@ -114,6 +114,26 @@ function Test-SignedCli([string]$CliVersion, [string]$Root, [string]$Architectur
     }
     "Verified $platformVersion npm integrity, PE machine and publisher"
     if ($InspectOnly) { return }
+    Test-CliProfile $Root $CliVersion $publisher $platformVersion
+    if ($CliVersion -eq '0.178.0' -and $cli.Length -lt 260) {
+        # Run the same already verified package past MAX_PATH. No signing
+        # exceptions or changes to the system's long-path policy.
+        $longRoot = Join-Path $Root ('p' * (269 - $cli.Length))
+        $longPackage = Join-Path $longRoot 'roaming\npm\node_modules\@openai\codex'
+        $longVendor = Join-Path $longPackage "node_modules\@openai\codex-win32-$Architecture"
+        $longCli = Join-Path $longVendor $bin
+        if ($longCli.Length -ne 270) { throw 'Long-path fixture length changed' }
+        $null = New-Item -ItemType Directory -Path (Split-Path $longCli -Parent) -Force
+        Copy-Item -LiteralPath (Join-Path $package 'package.json') -Destination $longPackage
+        Copy-Item -LiteralPath (Join-Path $vendor 'package.json') -Destination $longVendor
+        Copy-Item -LiteralPath $cli -Destination $longCli
+        Test-CliProfile $longRoot $CliVersion $publisher "$platformVersion (270 UTF-16 units)"
+        Remove-TestCliImage $longCli
+    }
+    Remove-TestCliImage $cli
+}
+
+function Test-CliProfile([string]$Root, [string]$CliVersion, [string]$Publisher, [string]$PlatformVersion) {
     $start = [Diagnostics.ProcessStartInfo]::new($exe,'check-cli')
     $start.UseShellExecute = $false
     $start.CreateNoWindow = $true
@@ -138,7 +158,6 @@ function Test-SignedCli([string]$CliVersion, [string]$Root, [string]$Architectur
             throw "Signed CLI check failed for $platformVersion ($($result.error))"
         }
     } finally { $process.Dispose() }
-    Remove-TestCliImage $cli
     if (Test-Path -LiteralPath "$Root\local\CodexResetCredit") { throw 'Unexpected installation' }
     "Verified manager CLI discovery, version and reset schema for $platformVersion on $hostArch"
 }

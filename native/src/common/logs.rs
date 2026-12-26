@@ -140,26 +140,30 @@ impl<'a> Source<'a> {
             ),
             Err(_) => return Err("LOG"),
         };
-        let meta = file.metadata().map_err(|_| "LOG")?;
         let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        // Use the protected handle itself. A second path open for every clean
+        // legacy file is costly, and can describe a different directory entry.
         check(
-            meta.is_file()
-                && regular(&meta)
-                && unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } != 0
+            unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } != 0
+                && info.dwFileAttributes
+                    & (FILE_ATTRIBUTE_DIRECTORY
+                        | FILE_ATTRIBUTE_DEVICE
+                        | FILE_ATTRIBUTE_READONLY
+                        | FILE_ATTRIBUTE_REPARSE_POINT)
+                    == 0
                 && info.nNumberOfLinks == 1,
             "LOG",
         )?;
-        let before = stamp(&path)?.ok_or("LOG")?;
-        let modified = meta.modified().map_err(|_| "LOG")?;
+        let modified = info.ftLastWriteTime;
+        let ticks = (modified.dwHighDateTime as u64) << 32 | modified.dwLowDateTime as u64;
         Ok(Self {
             path,
             handle: file,
-            before,
+            before: file_stamp(&info),
             replaceable,
-            size: meta.len(),
-            fallback: modified
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(-1, |d| d.as_secs() as i64),
+            size: (info.nFileSizeHigh as u64) << 32 | info.nFileSizeLow as u64,
+            // FILETIME is in 100 ns ticks since 1601, not Unix seconds.
+            fallback: ((ticks / 10_000_000) as i64 - 11_644_473_600).max(-1),
             pending,
             oldest: i64::MAX,
             dirty: false,
@@ -169,7 +173,9 @@ impl<'a> Source<'a> {
     // Stream bounded lines. A failed read invalidates this entire source.
     fn scan(&mut self, at: i64, limit: usize, mut visit: impl FnMut(i64, &[u8]) -> R<()>) -> R<()> {
         let cutoff = at.saturating_sub(KEEP_SECONDS);
-        let mut reader = BufReader::new(&self.handle);
+        // The handle excludes writers. Read exactly its known length so a
+        // lock past EOF cannot turn a failed append into a failed inspection.
+        let mut reader = BufReader::new((&self.handle).take(self.size));
         let mut line = Vec::new();
         let mut previous = Vec::new();
         let mut time = self.fallback;
@@ -215,9 +221,12 @@ impl<'a> Source<'a> {
                 self.dirty = true;
             }
         }
+        check(reader.into_inner().limit() == 0, "LOG")?;
         if !self.pending.is_empty() {
             self.oldest = self.oldest.min(at);
-            visit(at, self.pending)?;
+            // Reserve the new event even when a legacy clock was ahead.
+            // No parsed RFC3339 timestamp or FILETIME can reach this key.
+            visit(i64::MAX, self.pending)?;
         }
         Ok(())
     }
@@ -251,6 +260,11 @@ impl<'a> Source<'a> {
         Ok(())
     }
 
+    fn apply(mut self, at: i64, limit: usize, boundary: i64, skip: &mut u64) -> R<()> {
+        let update = self.stage(at, limit, boundary, skip)?;
+        self.commit(update)
+    }
+
     // Keep the source protected until a complete replacement is synced. No
     // output file is needed for a deletion or an ordinary append.
     fn stage(&mut self, at: i64, limit: usize, boundary: i64, skip: &mut u64) -> R<Update> {
@@ -281,8 +295,7 @@ impl<'a> Source<'a> {
         })?;
         if let Some(writer) = output {
             let tmp = writer.into_inner().map_err(|_| "WRITE")?;
-            tmp.as_file().sync_all().map_err(|_| "WRITE")?;
-            Ok(Update::Replace(tmp))
+            synced(tmp)
         } else {
             Ok(Update::Delete)
         }
@@ -293,8 +306,9 @@ impl<'a> Source<'a> {
             Update::Keep => return self.handle.write_all(self.pending).map_err(|_| "WRITE"),
             Update::Replace(tmp) => {
                 drop(self.handle);
-                check(stamp(&self.path)? == Some(self.before), "BUSY")?;
-                return replace(tmp, &self.path, std::thread::sleep);
+                let before = stamp(&self.path)?;
+                check(before == Some(self.before), "BUSY")?;
+                return replace_from(tmp, &self.path, Ok(before), std::thread::sleep);
             }
             Update::Delete => check(stamp(&self.path)? == Some(self.before), "BUSY")?,
         }
@@ -315,69 +329,191 @@ impl<'a> Source<'a> {
     }
 }
 
-fn maintain(dir: &Path, at: i64, limit: usize, pending: &[u8]) -> R<()> {
-    check(pending.len() <= limit, "LOG")?;
-    let mut files = Vec::new();
+fn synced(tmp: tempfile::NamedTempFile) -> R<Update> {
+    tmp.as_file().sync_all().map_err(|_| "WRITE")?;
+    Ok(Update::Replace(tmp))
+}
+
+// Only an over-budget sweep needs a gap between reading and rewriting a
+// legacy file. Retain the identity and scan result, never a file or a temp.
+struct Scanned {
+    path: PathBuf,
+    before: [u32; 7],
+    changed: i64,
+    oldest: i64,
+    dirty: bool,
+}
+
+fn change_time(file: &File) -> R<i64> {
+    // ChangeTime also changes for an in-place edit with restored LastWriteTime.
+    let mut info: FILE_BASIC_INFO = unsafe { std::mem::zeroed() };
+    check(
+        unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle(),
+                FileBasicInfo,
+                (&mut info as *mut FILE_BASIC_INFO).cast(),
+                std::mem::size_of_val(&info) as u32,
+            )
+        } != 0,
+        "LOG",
+    )?;
+    Ok(info.ChangeTime)
+}
+
+impl Scanned {
+    fn inspect(path: PathBuf, at: i64, limit: usize, budget: &mut Budget) -> R<Self> {
+        let mut file = Source::open(path, &[])?;
+        let changed = change_time(&file.handle)?;
+        file.inspect(at, limit, true, budget)?;
+        Ok(Self {
+            path: file.path,
+            before: file.before,
+            changed,
+            oldest: file.oldest,
+            dirty: file.dirty,
+        })
+    }
+
+    fn apply(self, at: i64, limit: usize, boundary: i64, skip: &mut u64) -> R<()> {
+        if !self.dirty && (self.oldest > boundary || (self.oldest == boundary && *skip == 0)) {
+            return Ok(());
+        }
+        let mut file = Source::open(self.path, &[])?;
+        check(
+            file.before == self.before && change_time(&file.handle)? == self.changed,
+            "BUSY",
+        )?;
+        file.oldest = self.oldest;
+        file.dirty = self.dirty;
+        file.apply(at, limit, boundary, skip)
+    }
+}
+
+fn expire(files: &[(PathBuf, u64)], at: i64, limit: usize) -> R<()> {
     let mut result = Ok(());
-    let mut native = false;
-    let mut open = |path, row| match Source::open(path, row) {
-        Ok(file) => files.push(file),
-        Err(err) => result = Err(err),
-    };
-    for entry in fs::read_dir(dir).map_err(|_| "LOG")?.flatten() {
-        let path = entry.path();
-        if !managed(&path) {
-            continue;
-        }
-        if path.file_name().is_some_and(|n| n == NATIVE) {
-            native = true;
-            open(path, pending);
-        } else {
-            open(path, &[]);
-        }
-    }
-    if !native && !pending.is_empty() {
-        open(dir.join(NATIVE), pending);
-    }
-
-    // Allow one byte for a missing final newline. If even the raw files fit,
-    // the age check needs no timestamp index.
-    let bytes = files
-        .iter()
-        .fold(pending.len() as u64 + 1, |n, f| n.saturating_add(f.size));
-    let mut budget = Budget::default();
-    files.retain_mut(
-        |file| match file.inspect(at, limit, bytes > limit as u64, &mut budget) {
-            Ok(()) => true,
-            Err(err) => {
-                result = Err(err);
-                false
+    // All files together fit the byte limit. Reuse one buffer per worker to
+    // avoid reading and parsing mixed legacy rows again after inspection.
+    let mut kept = Vec::new();
+    for (path, listed) in files {
+        let saved = Source::open(path.clone(), &[]).and_then(|mut file| {
+            check(file.size == *listed, "BUSY")?;
+            kept.clear();
+            file.scan(at, limit, |_, line| {
+                kept.extend_from_slice(line);
+                Ok(())
+            })?;
+            if !file.dirty {
+                return Ok(());
             }
-        },
-    );
-
-    let boundary = budget.times.first_key_value().map_or(i64::MIN, |(&t, _)| t);
-    let mut skip = budget.bytes.saturating_sub(limit as u64);
-    drop(budget);
-    // Never evict legacy data on behalf of an event we failed to save.
-    // Prepare in scan order for ties, then commit the native write first.
-    let mut legacy = Vec::new();
-    for mut file in files {
-        let staged = file.stage(at, limit, boundary, &mut skip);
-        if !file.pending.is_empty() {
-            file.commit(staged?)?;
-        } else {
-            match staged {
-                Err(err) => result = Err(err),
-                Ok(Update::Keep) => {}
-                Ok(update) => legacy.push((file, update)),
+            if kept.is_empty() {
+                return file.commit(Update::Delete);
             }
-        }
-    }
-    for (file, update) in legacy {
-        if let Err(err) = file.commit(update) {
+            let dir = path.parent().ok_or("PATH")?;
+            let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(|_| "WRITE")?;
+            tmp.write_all(&kept).map_err(|_| "WRITE")?;
+            file.commit(synced(tmp)?)
+        });
+        if let Err(err) = saved {
             result = Err(err);
         }
+    }
+    result
+}
+
+// Independent age-only replacements can overlap the disk waits for sync_all.
+// Keep small directories on the caller, and cap larger sweeps at four files.
+fn expire_legacy(files: &[(PathBuf, u64)], at: i64, limit: usize) -> R<()> {
+    if files.len() < 128 {
+        return expire(files, at, limit);
+    }
+    std::thread::scope(|scope| {
+        let (local, rest) = files.split_at(files.len().div_ceil(4));
+        let mut workers = Vec::new();
+        let mut result = Ok(());
+        for batch in rest.chunks(local.len()) {
+            let run = move || expire(batch, at, limit);
+            match std::thread::Builder::new().spawn_scoped(scope, run) {
+                Ok(worker) => workers.push(worker),
+                Err(_) => result = result.and(run()),
+            }
+        }
+        result = result.and(expire(local, at, limit));
+        for worker in workers {
+            result = result.and(worker.join().unwrap_or(Err("LOG")));
+        }
+        result
+    })
+}
+
+fn maintain(dir: &Path, at: i64, limit: usize, pending: &[u8]) -> R<()> {
+    check(pending.len() <= limit, "LOG")?;
+    let mut result = Ok(());
+    let mut has_native = !pending.is_empty();
+    let mut legacy = Vec::new();
+    // Windows directory entries already contain sizes. Include a possible
+    // missing newline and use the actual open handle for the native length.
+    let mut bytes = pending.len() as u64 + 1;
+    for entry in fs::read_dir(dir).map_err(|_| "LOG")? {
+        let entry = entry.map_err(|_| "LOG")?;
+        let path = entry.path();
+        if path.file_name().is_some_and(|n| n == NATIVE) {
+            has_native = true;
+        } else if managed(&path) {
+            let size = entry.metadata().map_or(u64::MAX, |m| m.len());
+            bytes = bytes.saturating_add(size);
+            legacy.push((path, size));
+        }
+    }
+    let mut budget = Budget::default();
+    let mut native = None;
+    if has_native {
+        let opened = Source::open(dir.join(NATIVE), pending).and_then(|mut file| {
+            bytes = bytes.saturating_add(file.size);
+            file.inspect(at, limit, bytes > limit as u64, &mut budget)?;
+            Ok(file)
+        });
+        match opened {
+            Ok(file) => native = Some(file),
+            Err(err) => result = Err(err),
+        }
+    }
+
+    if bytes <= limit as u64 {
+        // Only age matters. Finish the native write first, then handle each
+        // legacy source under one uninterrupted lock with no timestamp index.
+        if let Some(file) = native {
+            file.apply(at, limit, i64::MIN, &mut 0)?;
+        }
+        return result.and(expire_legacy(&legacy, at, limit));
+    }
+
+    // Break second-level ties in a stable order: legacy filenames, then
+    // native, preserving row order within each. Commit native first even if
+    // the excess at the boundary spans both groups.
+    legacy.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    let mut prior = Budget::default();
+    let mut scanned = Vec::new();
+    for (path, _) in legacy {
+        match Scanned::inspect(path, at, limit, &mut prior) {
+            Ok(file) => scanned.push(file),
+            Err(err) => result = Err(err),
+        }
+    }
+    for (&time, &size) in &prior.times {
+        budget.add(time, size, limit as u64);
+    }
+    let boundary = budget.times.first_key_value().map_or(i64::MIN, |(&t, _)| t);
+    let mut skip = budget.bytes.saturating_sub(limit as u64);
+    let mut native_skip = skip.saturating_sub(prior.times.get(&boundary).copied().unwrap_or(0));
+    drop((budget, prior));
+    if let Some(file) = native {
+        file.apply(at, limit, boundary, &mut native_skip)?;
+    }
+    for file in scanned {
+        // A changed or unreadable source invalidates the remaining tie
+        // allocation. Never transfer its eviction to the next file.
+        file.apply(at, limit, boundary, &mut skip)?;
     }
     result
 }

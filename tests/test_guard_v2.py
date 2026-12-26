@@ -136,6 +136,32 @@ class ConsumeSchemaTests(unittest.TestCase):
     def check(self, **changes) -> None:
         guard._check_rpc_contract(self.params, {**self.response, **changes}, self.rates)
 
+    def test_shared_credit_contract(self) -> None:
+        cases = json.loads(Path(__file__).with_name("credit_contract.json").read_text(encoding="utf-8"))
+        for ok, summary in cases["runtime"]:
+            with self.subTest(summary=summary):
+                try:
+                    rows = guard._credit_records({"rateLimitResetCredits": summary})
+                except guard.GuardError:
+                    self.assertFalse(ok)
+                else:
+                    self.assertTrue(ok)
+                    self.assertEqual(len(rows), len(summary["credits"]))
+        defs = self.rates["definitions"]
+        fields = defs["RateLimitResetCreditsSummary"]["properties"]
+        for ok, identifier, expiry, extended in cases["schema"]:
+            with self.subTest(identifier=identifier, expiry=expiry, extended=extended):
+                self.params["properties"]["creditId"]["type"] = identifier
+                defs["RateLimitResetCredit"]["properties"]["expiresAt"]["type"] = expiry
+                fields.pop("isComplete", None)
+                if extended:
+                    fields["isComplete"] = {"type": "boolean"}
+                if ok:
+                    self.check()
+                else:
+                    with self.assertRaises(guard.GuardError):
+                        self.check()
+
     def test_rpc_contract_rejects_description_only_and_extra_outcomes(self):
         self.check()
         for outcome in ("newOutcome", "reset"):

@@ -2,7 +2,7 @@ use crate::common::*;
 use std::{
     path::Path,
     sync::Mutex,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 #[cfg(test)]
 mod tests;
@@ -148,43 +148,68 @@ impl Clock {
             tick,
             base,
         };
-        c.steady()?;
+        if !c.stable(wall(), c.tick.elapsed()) {
+            return Err(refuse("WALL_JUMP"));
+        }
         Ok(c)
     }
-    fn stable(&self) -> bool {
-        (wall() - self.base - self.tick.elapsed().as_secs_f64()).abs() <= 1.0
-    }
-    fn steady(&self) -> R<()> {
-        if self.stable() {
-            Ok(())
-        } else {
-            Err(refuse("WALL_JUMP"))
-        }
+    fn stable(&self, now: f64, age: Duration) -> bool {
+        (now - self.base - age.as_secs_f64()).abs() <= 1.0
     }
     pub fn current(&self) -> R<i64> {
-        self.steady()?;
-        // An old sample is routine and only needs a new one, so it is not logged.
-        check(self.tick.elapsed().as_secs() < 60, "TIME")?;
-        Ok((wall() + self.offset).floor() as i64)
+        Ok(self.precise()?.as_secs() as i64)
     }
-    pub fn wait(&mut self, until: i64, cancel: impl Fn() -> bool) -> R<()> {
+    /// Keep the fraction of the verified wall reading for dispatch budgets.
+    pub(crate) fn precise(&self) -> R<Duration> {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| "TIME")?;
+        self.corrected(now, self.tick.elapsed())
+    }
+    fn corrected(&self, now: Duration, age: Duration) -> R<Duration> {
+        if !self.stable(now.as_secs_f64(), age) {
+            return Err(refuse("WALL_JUMP"));
+        }
+        // An old sample is routine and only needs a new one, so it is not logged.
+        check(age.as_secs() < 60, "TIME")?;
+        let correction = Duration::try_from_secs_f64(self.offset.abs()).map_err(|_| "TIME")?;
+        if self.offset < 0.0 {
+            now.checked_sub(correction)
+        } else {
+            now.checked_add(correction)
+        }
+        .ok_or("TIME")
+    }
+    pub fn wait(
+        &mut self,
+        until: Duration,
+        not_before: Instant,
+        cancel: impl Fn() -> bool,
+    ) -> R<()> {
+        let mut resumed = false;
         loop {
             if cancel() {
                 return Err("CANCELLED");
             }
-            if self.tick.elapsed().as_secs() >= 55 || !self.stable() {
+            if resumed
+                || self.tick.elapsed().as_secs() >= 55
+                || !self.stable(wall(), self.tick.elapsed())
+            {
                 *self = Self::sample()?;
+                if cancel() {
+                    return Err("CANCELLED");
+                }
             }
-            let left = until as f64 - wall() - self.offset;
-            if left <= 0.0 {
+            let left = until
+                .saturating_sub(self.precise()?)
+                .max(not_before.saturating_duration_since(Instant::now()));
+            if left.is_zero() {
                 return Ok(());
             }
-            let sleep = Duration::from_secs_f64(left.min(3.0));
+            let sleep = left.min(Duration::from_millis(250));
             let before = Instant::now();
             std::thread::sleep(sleep);
-            if before.elapsed() > sleep + Duration::from_secs(2) {
-                *self = Self::sample()?;
-            }
+            resumed = before.elapsed() > sleep + Duration::from_secs(2);
         }
     }
 }

@@ -1,6 +1,5 @@
 <#
-Checks x64 builds on Windows 11 on Arm. To check this script on an x64 PC, pass
--HostArchitecture X64.
+Checks x64 builds on Windows 11 on Arm. For Windows 10/11 x64, pass -HostArchitecture X64.
 -Executable: preview and CLI detection with the packaged executable.
 -MeasureDetails: optionally compare GDI and USER objects after 20 and 220 toggles.
 -ComTests: the isolated COM tests in the Rust test executable that
@@ -44,9 +43,20 @@ public sealed class PreviewCheck
 
     public static int Host()
     {
-        ushort wow, host;
-        Require(IsWow64Process2((IntPtr)(-1), out wow, out host), "IsWow64Process2"); // This process.
-        return host;
+        try
+        {
+            ushort wow, host;
+            Require(IsWow64Process2((IntPtr)(-1), out wow, out host), "IsWow64Process2");
+            return host;
+        }
+        catch (EntryPointNotFoundException)
+        {
+            // IsWow64Process2 was introduced after Windows 10 version 1703.
+            SYSTEM_INFO info;
+            GetNativeSystemInfo(out info);
+            if (info.Architecture != 9) throw; // PROCESSOR_ARCHITECTURE_AMD64 only
+            return 0x8664;
+        }
     }
 
     public static PreviewCheck Run(string exe, bool measure = false)
@@ -107,12 +117,22 @@ public sealed class PreviewCheck
             false, 0, IntPtr.Zero, null, ref start, out child), "CreateProcess");
         try
         {
-            ushort wow, host;
-            Require(IsWow64Process2(child.hProcess, out wow, out host), "IsWow64Process2");
-            HostMachine = host;
-            PROCESS_MACHINE_INFORMATION machine;
-            Require(GetProcessInformation(child.hProcess, 9, out machine, 8), "GetProcessInformation");
-            ProcessMachine = machine.ProcessMachine;
+            HostMachine = Host();
+            if (HostMachine == 0x8664)
+            {
+                // ProcessMachineTypeInfo requires Windows 11. On an x64 host
+                // the PE check plus a non-WOW64 child proves native x64.
+                bool wow;
+                Require(IsWow64Process(child.hProcess, out wow), "IsWow64Process");
+                ProcessMachine = wow ? 0x014c : 0x8664;
+            }
+            else
+            {
+                // Keep the process-level check for x64 emulation on ARM64.
+                PROCESS_MACHINE_INFORMATION machine;
+                Require(GetProcessInformation(child.hProcess, 9, out machine, 8), "GetProcessInformation");
+                ProcessMachine = machine.ProcessMachine;
+            }
 
             IntPtr window = IntPtr.Zero;
             for (int i = 0; i < 300 && !IsWindowVisible(window); i++)
@@ -182,6 +202,11 @@ public sealed class PreviewCheck
     struct PROCESS_INFORMATION { public IntPtr hProcess, hThread; public int processId, threadId; }
     [StructLayout(LayoutKind.Sequential)]
     struct PROCESS_MACHINE_INFORMATION { public ushort ProcessMachine, Reserved; public uint Attributes; }
+    // SYSTEM_INFO is 48 bytes on 64-bit systems. Only its first WORD is needed.
+    [StructLayout(LayoutKind.Explicit, Size = 48)]
+    struct SYSTEM_INFO { [FieldOffset(0)] public ushort Architecture; }
+    [DllImport("kernel32")] static extern void GetNativeSystemInfo(out SYSTEM_INFO info);
+    [DllImport("kernel32", SetLastError = true)] static extern bool IsWow64Process(IntPtr process, out bool wow);
 
     [DllImport("user32", CharSet = CharSet.Unicode, SetLastError = true)]
     static extern IntPtr CreateDesktopW(string name, string device, IntPtr mode, int flags, uint access, IntPtr security);
@@ -272,6 +297,15 @@ function Test-IsolatedCom {
 }
 
 function Test-Package {
+    $version = & $exe --version | ConvertFrom-Json
+    Assert-Equal 'Version command' $LASTEXITCODE 0
+    Assert-Equal 'Package version format' ($version.version -cmatch '^\d+\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?$') $true
+    $storage = & $exe storage | ConvertFrom-Json
+    Assert-Equal 'Storage command' $LASTEXITCODE 0
+    Assert-Equal 'Files in a clean profile' $storage.runnerFiles 0
+    Assert-Equal 'Runner bytes in a clean profile' $storage.runnerBytes 0
+    Assert-Equal 'Reclaimable bytes in a clean profile' $storage.reclaimableBytes 0
+    Assert-Equal 'Storage estimate available' ($null -eq $storage.unavailableReason) $true
     $preview = [PreviewCheck]::Run($exe, $MeasureDetails.IsPresent)
     if ($MeasureDetails) { "GDI/USER by toggle count: $($preview.Handles)" }
     Assert-Equal 'Windows architecture' (Format-Machine $preview.HostMachine) $HostArchitecture

@@ -41,6 +41,9 @@ IS_LINUX = sys.platform.startswith("linux") and os.name == "posix"
 TEST_DEADLINE_SECONDS = 240
 COMMAND_TIMEOUT = 30
 WAIT_TIMEOUT = 20.0
+# Leave time for daemon-reload, enable and the first real query on a busy VM.
+# The test must observe 'waiting' before the timer actually fires.
+TRIGGER_LEAD = 15
 PRODUCTION_PREFIXES = ("codex-reset-consume-", "codex-reset-manager-sync")
 # setUp blocks this renderer. Only the contract check may call it, with a stub.
 RENDER_CONSUME_SERVICE = installer._consume_service
@@ -210,8 +213,10 @@ class SystemdUserSessionTests(unittest.TestCase):
         installer._atomic_write(path, data, 0o644)
         return path
 
-    def _wait_for(self, predicate, message: str) -> None:
-        deadline = time.monotonic() + WAIT_TIMEOUT
+    def _wait_for(self, predicate, message: str, *, trigger: int | None = None) -> None:
+        # A scheduled wait starts its response budget at the trigger.
+        until_trigger = max(0.0, trigger - time.time()) if trigger is not None else 0.0
+        deadline = time.monotonic() + until_trigger + WAIT_TIMEOUT
         while not predicate():
             if time.monotonic() >= deadline:
                 self.fail(message)
@@ -505,7 +510,7 @@ class SystemdUserSessionTests(unittest.TestCase):
         manifest_path = self.root / "probe.json"
         self._install_contract_service(manifest_path, probe=True)
         created = int(time.time())
-        trigger = created + 8
+        trigger = created + TRIGGER_LEAD
         manifest = self._armed_manifest(created, trigger)
         manifest_path.write_text(json.dumps({
             "timer": self.job_timer, "directory": str(self.unit_dir),
@@ -527,7 +532,7 @@ class SystemdUserSessionTests(unittest.TestCase):
             states.append(row["SubState" if unit == self.job_timer else "ActiveState"])
             if len(states) == 1:
                 self.assertEqual(states, ["waiting"])
-                self._wait_for(self.job_marker.exists, "service did not report its identity")
+                self._wait_for(self.job_marker.exists, "service did not report its identity", trigger=trigger)
             return row
 
         with (mock.patch.object(guard, "_systemd_show", overlap),
@@ -548,7 +553,7 @@ class SystemdUserSessionTests(unittest.TestCase):
             self._stub_service("T18 fired stub", script, refuse_manual=True),
         )
         created = int(time.time())
-        trigger = created + 10
+        trigger = created + TRIGGER_LEAD
         manifest = self._armed_manifest(created, trigger)
         self._install_unit(
             self.job_timer,
@@ -559,7 +564,7 @@ class SystemdUserSessionTests(unittest.TestCase):
         installer._systemctl("daemon-reload")
         installer._systemctl("enable", "--now", self.job_timer)
         self.assertLess(time.time(), trigger, "the timer was started too late to fire")
-        self._wait_for(self.job_marker.exists, "the marker stub never ran")
+        self._wait_for(self.job_marker.exists, "the marker stub never ran", trigger=trigger)
         self._wait_for(
             lambda: self._job_timer_state()["SubState"] == "elapsed",
             "the fired timer never became elapsed",

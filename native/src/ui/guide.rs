@@ -68,32 +68,131 @@ const GUIDES: [Pages; 5] = [
     },
 ];
 
-unsafe fn select(h: HWND, page: i32, l: usize) {
-    CheckRadioButton(h, FIRST, LAST, page);
-    SetDlgItemTextW(
-        h,
-        BODY,
-        wide(GUIDES[l].text[(page - FIRST) as usize]).as_ptr(),
-    );
+pub(super) struct Guide {
+    pub(super) initial: usize,
+    pub(super) tabs: [&'static str; 4],
+    pub(super) text: [String; 4],
 }
 
-pub(super) unsafe extern "system" fn dialog(h: HWND, msg: u32, w: WPARAM, lp: LPARAM) -> isize {
+// Keep the four examples, replacing only the relevant one with the user's
+// current next step. All content comes from the same snapshot as the window.
+pub(super) fn pages(s: &View) -> Guide {
+    let base = &GUIDES[s.l];
+    let mut guide = Guide {
+        initial: 0,
+        tabs: base.tabs,
+        text: base.text.map(String::from),
+    };
+    let key = s.effective();
+    let runner_note = s.runner_note();
+    if runner_note.is_some()
+        || s.provisional()
+        || s.elapsed()
+        || s.held()
+        || s.warning()
+        || s.cleanup_pending()
+        || matches!(key, "MISSED" | "delayed")
+        || s.data["lastResult"] == "INDETERMINATE" && !s.late()
+    {
+        // Even switching tabs must not suggest redeeming an uncertain reset.
+        guide.text[2] = base.text[2].lines().next().unwrap_or_default().into();
+    }
+    if let Some(note) = runner_note {
+        guide.tabs[0] = s.t("recover");
+        guide.text[0] = format!("{}\r\n\r\n{note}", s.setup_hint());
+        return guide;
+    }
+    let (index, tab, body) = match key {
+        "ACCOUNT" | "LOGIN" | "accountReady" => {
+            let (title, hint) = if s.setup {
+                (s.t(key), s.setup_hint().to_owned())
+            } else {
+                s.message()
+            };
+            let tab = if s.held() {
+                s.t("onHold")
+            } else {
+                s.t("accountTab")
+            };
+            (usize::from(s.on()), tab, format!("{title}\r\n\r\n{hint}"))
+        }
+        "syncMissing" | "syncDisabled" | "syncUnknown" | "delayed" => {
+            let hint = next_step(s.l, key).unwrap_or_else(|| s.t("syncRetry"));
+            let mut body = format!("{}\r\n\r\n{hint}", s.t(key));
+            if s.previous_problem() && s.data["lastResult"] == "INDETERMINATE" {
+                body.push_str(&format!("\r\n\r\n{}", s.t("historyFirst")));
+            }
+            (1, s.t("checksTab"), body)
+        }
+        "SIGNATURE" | "LONG_PATH" | "SCHEMA" | "CLI_PATH" | "NO_CLI" | "CLI_VERSION" => {
+            let (title, hint) = s.message();
+            (
+                usize::from(s.on()),
+                "Codex CLI",
+                format!("{title}\r\n\r\n{hint}"),
+            )
+        }
+        _ if s.setup => return guide,
+        controller::WAITING_FOR_PREVIOUS => (
+            2,
+            s.t("waitTab"),
+            format!("{}\r\n\r\n{}", s.late_hint(), s.t("previousHelp")),
+        ),
+        controller::TOO_LATE => {
+            guide.initial = 2;
+            return guide;
+        }
+        _ if s.provisional()
+            || s.elapsed()
+            || key == "MISSED"
+            || !s.scheduled() && s.data["lastResult"] == "INDETERMINATE" =>
+        {
+            guide.initial = 3;
+            return guide;
+        }
+        _ if (s.warning() && !s.scheduled()) || s.cleanup_pending() => {
+            let (title, hint) = s.message();
+            (1, s.t("attention"), format!("{title}\r\n\r\n{hint}"))
+        }
+        _ if s.scheduled() => {
+            guide.initial = 1;
+            return guide;
+        }
+        _ if s.on() => (1, s.t("checksTab"), s.t("emptyHelp").into()),
+        _ => return guide,
+    };
+    guide.initial = index;
+    guide.tabs[index] = tab;
+    guide.text[index] = body;
+    guide
+}
+
+unsafe fn select(h: HWND, requested: Option<i32>) -> i32 {
+    let guide = pages(&view());
+    let page = requested.unwrap_or(FIRST + guide.initial as i32);
+    for (i, text) in guide.tabs.iter().enumerate() {
+        SetDlgItemTextW(h, FIRST + i as i32, wide(text).as_ptr());
+    }
+    CheckRadioButton(h, FIRST, LAST, page);
+    SetDlgItemTextW(h, BODY, wide(&guide.text[(page - FIRST) as usize]).as_ptr());
+    page
+}
+
+pub(super) unsafe extern "system" fn dialog(h: HWND, msg: u32, w: WPARAM, _: LPARAM) -> isize {
     match msg {
         WM_INITDIALOG => {
             let l = view().l;
             SetWindowTextW(h, wide(&format!("Codex · {}", tr(l, "guide"))).as_ptr());
-            for (i, text) in GUIDES[l].tabs.iter().enumerate() {
-                SetDlgItemTextW(h, FIRST + i as i32, wide(text).as_ptr());
-            }
             SetDlgItemTextW(h, CLI_HELP, wide(tr(l, "help")).as_ptr());
             SetDlgItemTextW(h, IDOK, wide(GUIDES[l].close).as_ptr());
-            let page = lp.clamp(0, 3) as i32 + FIRST;
-            select(h, page, l);
+            let page = select(h, None);
             SetFocus(GetDlgItem(h, page));
             return 0;
         }
         WM_COMMAND if w >> 16 == 0 => match w as i32 {
-            FIRST..=LAST => select(h, w as i32, view().l),
+            FIRST..=LAST => {
+                select(h, Some(w as i32));
+            }
             CLI_HELP => link(h, "https://developers.openai.com/codex/cli/"),
             IDOK | IDCANCEL => {
                 EndDialog(h, 0);
@@ -109,19 +208,5 @@ pub(super) unsafe extern "system" fn dialog(h: HWND, msg: u32, w: WPARAM, lp: LP
 }
 
 pub(super) unsafe fn open(h: HWND) {
-    let s = view();
-    let page = if s.setup {
-        0
-    } else if s.late() {
-        2
-    } else if s.provisional() || s.elapsed() {
-        3
-    } else if s.scheduled() {
-        1
-    } else if s.data["lastResult"] == "INDETERMINATE" {
-        3
-    } else {
-        0
-    };
-    DialogBoxParamW(GetModuleHandleW(null()), RESOURCE, h, Some(dialog), page);
+    DialogBoxParamW(GetModuleHandleW(null()), RESOURCE, h, Some(dialog), 0);
 }

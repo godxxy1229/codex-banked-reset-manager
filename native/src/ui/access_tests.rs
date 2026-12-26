@@ -68,12 +68,12 @@ fn only_an_unreachable_caption_moves_to_the_nearest_work_area() {
 fn room_is_the_largest_height_that_fits() {
     for scale in SCALES {
         let s = open(scale, 0);
-        for pixels in s.px(MIN_ROOM)..s.px(EXPANDED + 40) {
+        for pixels in s.px(1)..s.px(EXPANDED + 40) {
             let room = logical_room(pixels, scale);
             assert!(s.px(room) <= pixels, "{scale} {pixels}");
             assert!(s.px(room + 1) > pixels, "{scale} {pixels}");
         }
-        assert_eq!(logical_room(-50, scale), MIN_ROOM);
+        assert_eq!(logical_room(-50, scale), 1);
     }
 }
 #[test]
@@ -95,25 +95,24 @@ fn opening_details_fits_the_outer_frame_above_the_current_taskbar() {
                 );
                 r.bottom - r.top
             };
-            let y = bottom - frame(COMPACT) - 3;
+            let compact = COMPACT.min(s.room);
+            let y = bottom - frame(compact) - 3;
             let height = frame(s.target());
-            if height > bottom - top {
-                assert_eq!(s.target(), MIN_ROOM);
-                assert_eq!(fit_top(y, height, work), top);
-                continue;
-            }
+            assert!(height <= bottom - top);
             if scale == 96 && bottom == 1032 {
                 assert_eq!(y + height, 1263);
             }
             let fitted = fit_top(y, height, work);
-            assert_eq!(fitted + height, bottom);
+            if compact < s.target() {
+                assert_eq!(fitted + height, bottom);
+            }
             assert!(fitted >= top);
             assert_eq!(fit_top(fitted, height, work), fitted);
             assert_eq!(fit_top(top, height, work), top);
             assert_eq!(fit_top(top - 1, height, work), top);
             // Each animation frame and an immediate open reach the same position.
             let mut animated = y;
-            for current in COMPACT..=s.target() {
+            for current in compact..=s.target() {
                 let outer = frame(current);
                 animated = fit_top(animated, outer, work);
                 assert!(animated >= top && animated + outer <= bottom);
@@ -148,7 +147,7 @@ fn details_fit_the_reviewed_screens_without_smaller_text() {
     }
 }
 #[test]
-fn compact_and_setup_ignore_the_work_area() {
+fn compact_and_setup_keep_their_size_when_they_fit() {
     let mut s = open(192, MIN_ROOM);
     s.details = false;
     assert_eq!((s.target(), s.overflow()), (COMPACT, 0));
@@ -158,6 +157,11 @@ fn compact_and_setup_ignore_the_work_area() {
 // Match MoveWindow, which scales the origin and the size independently.
 fn button(s: &View, id: i32) -> RECT {
     let (x, y, w, h) = match id {
+        1 => (18, s.main_y(), 203, 43),
+        2 => (231, s.main_y(), 203, 43),
+        3 if s.setup => (18, 83, 145, 31),
+        8 if s.setup => (163, 83, 126, 31),
+        6 if s.setup => (289, 83, 145, 31),
         3 => (321, 142, 112, 34),
         4 => (18, 390, 203, 39),
         5 => (231, 390, 203, 39),
@@ -166,12 +170,203 @@ fn button(s: &View, id: i32) -> RECT {
         7 => (288, 432, 146, 39),
         _ => unreachable!(),
     };
-    let top = s.px(if id == 3 { y } else { y - s.detail_offset() });
+    let offset = if s.setup || id < 4 {
+        s.header_offset()
+    } else {
+        s.detail_offset()
+    };
+    let top = s.px(y - offset);
     RECT {
         left: s.px(x),
         top,
         right: s.px(x) + s.px(w),
         bottom: top + s.px(h),
+    }
+}
+
+#[test]
+fn short_work_area_keeps_the_last_row_visible_by_tab_and_at_scroll_end() {
+    for scale in [120, 144, 168, 192] {
+        for pixels in [470, 549, 550, 553] {
+            let mut s = open(scale, logical_room(pixels, scale));
+            let mut client = s.rect(0, 0, W, s.target());
+            client.bottom = client.bottom.min(pixels);
+            let tab = reveal_target(&s, 7, button(&s, 7), client).unwrap_or(0);
+            for y in [tab, s.overflow()] {
+                s.scroll = y;
+                s.clamp_scroll();
+                for id in [8, 6, 7] {
+                    let r = button(&s, id);
+                    assert!(
+                        in_view(&s, id, r, client),
+                        "{scale} dpi, {pixels} px, id {id}: {}..{}",
+                        r.top,
+                        r.bottom
+                    );
+                }
+            }
+            assert!(s.px(s.target()) <= pixels);
+        }
+    }
+}
+
+#[test]
+fn whole_page_reveals_buttons_in_both_directions_even_one_row_at_a_time() {
+    for scale in (96..=192).chain([209, 216, 240, 288]) {
+        let mut s = open(scale, 0);
+        for room in DETAIL_H..MIN_ROOM {
+            s.room = room;
+            s.scroll = 0;
+            let client = s.rect(0, 0, W, s.target());
+            assert_eq!((s.target(), s.scroll_top()), (room, 0));
+            let order = BUTTON_ORDER.into_iter();
+            for id in order.clone().chain(order.rev()) {
+                let r = button(&s, id);
+                if r.bottom - r.top > client.bottom {
+                    assert!(!in_view(&s, id, r, client));
+                    assert_eq!(reveal_target(&s, id, r, client), None);
+                    continue;
+                }
+                if let Some(y) = reveal_target(&s, id, r, client) {
+                    s.scroll = y;
+                    s.clamp_scroll();
+                }
+                let r = button(&s, id);
+                assert!(in_view(&s, id, r, client), "{scale} {room} {id}");
+                assert_eq!(reveal_target(&s, id, r, client), None);
+            }
+            s.scroll = s.overflow();
+            assert_eq!(s.header_offset(), s.detail_offset());
+            assert!(in_view(&s, 7, button(&s, 7), client), "{scale} {room}");
+        }
+    }
+}
+
+#[test]
+fn switching_modes_clamps_the_page_and_keeps_the_header_in_sync() {
+    for scale in SCALES {
+        let mut s = open(scale, 110);
+        s.scroll = s.overflow();
+        assert_eq!(strip(&s).top, s.px(178 - s.scroll));
+        s.details = false;
+        for setup in [false, true] {
+            s.setup = setup;
+            s.clamp_scroll();
+            let client = s.rect(0, 0, W, s.target());
+            assert_eq!(s.scroll, s.overflow());
+            assert!(in_view(&s, 1, button(&s, 1), client));
+            assert!(in_view(&s, 2, button(&s, 2), client));
+            assert_eq!(page_target(&s, false), s.scroll - (s.room - ROW));
+            s.scroll = reveal_target(&s, 3, button(&s, 3), client).unwrap();
+            s.clamp_scroll();
+            assert!(in_view(&s, 3, button(&s, 3), client));
+            s.scroll = s.overflow();
+        }
+        s.setup = false;
+        s.room = MIN_ROOM;
+        s.clamp_scroll();
+        assert_eq!((s.scroll, s.header_offset()), (0, 0));
+        s.details = true;
+        s.scroll = s.overflow();
+        assert_eq!(s.scroll_top(), MIN_TOP);
+        assert_eq!(s.header_offset(), 0);
+        assert_eq!(strip(&s).top, s.px(178));
+    }
+}
+
+#[test]
+fn work_area_edges_limit_both_focus_and_activation() {
+    for scale in SCALES {
+        let mut s = open(scale, 235);
+        let client = s.rect(0, 0, W, s.target());
+        let work = RECT {
+            left: -s.px(80),
+            top: -s.px(32),
+            right: client.right + 300,
+            bottom: client.bottom + 100,
+        };
+        for id in [1, 3, 7] {
+            s.scroll = if id == 7 { s.overflow() } else { 0 };
+            let r = button(&s, id);
+            assert!(in_view(&s, id, r, visible_client(client, work)));
+            for partial in [
+                RECT {
+                    left: r.left + 1,
+                    ..work
+                },
+                RECT {
+                    right: r.right - 1,
+                    ..work
+                },
+                RECT {
+                    top: r.top + 1,
+                    ..work
+                },
+                RECT {
+                    bottom: r.bottom - 1,
+                    ..work
+                },
+            ] {
+                assert!(!in_view(&s, id, r, visible_client(client, partial)));
+            }
+        }
+        // The desktop can clip an extra physical pixel between logical units.
+        let visible = visible_client(
+            client,
+            RECT {
+                top: 1,
+                bottom: client.bottom - 1,
+                ..work
+            },
+        );
+        for id in [3, 7, 1] {
+            s.scroll = reveal_target(&s, id, button(&s, id), visible).unwrap();
+            s.clamp_scroll();
+            assert!(in_view(&s, id, button(&s, id), visible));
+        }
+    }
+}
+
+#[test]
+fn remote_resize_reveals_the_focused_row_across_the_pinning_threshold() {
+    let mut s = open(96, EXPANDED);
+    for (scale, pixels) in [
+        (192, 553),
+        (192, 549),
+        (120, 470),
+        (168, 470),
+        (192, 78),
+        (96, 488),
+    ] {
+        s.scale = scale;
+        s.room = logical_room(pixels, scale);
+        s.clamp_scroll();
+        let client = s.rect(0, 0, W, s.target());
+        if let Some(y) = reveal_target(&s, 7, button(&s, 7), client) {
+            s.scroll = y;
+        }
+        assert!((0..=s.overflow()).contains(&s.scroll));
+        assert!(in_view(&s, 7, button(&s, 7), client));
+    }
+    assert_eq!(s.scroll, 0);
+}
+
+#[test]
+fn tab_skips_a_row_that_cannot_be_fully_revealed() {
+    let s = open(192, DETAIL_H);
+    let client = s.rect(0, 0, W, s.target());
+    let reachable = |id| reveal_target(&s, id, button(&s, id), client).is_some();
+    assert_eq!(BUTTON_ORDER.into_iter().find(|id| reachable(*id)), Some(3));
+    assert!(reachable(7));
+    let r = button(&s, 7);
+    for clipped in [
+        RECT { top: 1, ..client },
+        RECT {
+            right: r.right - 1,
+            ..client
+        },
+    ] {
+        assert_eq!(reveal_target(&s, 7, r, clipped), None);
     }
 }
 

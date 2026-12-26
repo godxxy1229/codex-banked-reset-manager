@@ -17,7 +17,9 @@ import json
 import os
 import queue
 import re
+import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import sysconfig
@@ -29,19 +31,22 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from types import ModuleType
-from typing import Any, Callable, Mapping, Protocol, Sequence
+from typing import Any, Callable, Iterator, Mapping, NoReturn, Protocol, Sequence
 
 
 UTC = timezone.utc
-APP_VERSION = "3.0.0-beta.12"
+APP_VERSION = "3.0.0-beta.13"
 REMOVED_BEFORE_DISPATCH = "REMOVED_BEFORE_DISPATCH"
 POLICY_SCHEMA_VERSION = 1
+MANIFEST_MAX_BYTES = 256 * 1024
 MINIMUM_SCHEDULE_MARGIN_SECONDS = 600
 TASK_START_LEAD_SECONDS = 345
 WINDOWS_START_LEAD = 525
 INSUFFICIENT_LEAD_TIME = "INSUFFICIENT_LEAD_TIME"
 WAITING_FOR_PREVIOUS = "WAITING_FOR_PREVIOUS"
 SKIPPED_BEFORE_ENROLLMENT = "SKIPPED_BEFORE_ENROLLMENT"
+# These outcomes keep the ID quarantined but need no expiry wait once absent.
+RELEASE_ON_ABSENCE = {"SUCCEEDED", REMOVED_BEFORE_DISPATCH, SKIPPED_BEFORE_ENROLLMENT}
 # Only these reasons originate from a candidate rejected before enrollment.
 NEW_CREDIT_TOO_LATE = {INSUFFICIENT_LEAD_TIME, "EARLIER_CREDIT_TOO_LATE"}
 LEAD_TIME_QUARANTINE_REASONS = NEW_CREDIT_TOO_LATE | {"CLI_CHANGED_TOO_LATE"}
@@ -100,6 +105,9 @@ def _ui_tone_for_text(value: object) -> str:
 NONTERMINAL_STATES = {"UNARMED", "ARMED", "WAITING", "DISPATCHING"}
 FAILED_CLI_CHECK = "PRE_DISPATCH_CLI_VALIDATION"
 FAILED_TASK_CHECK = "PRE_DISPATCH_TASK_CONTRACT"
+FAILED_ACCOUNT_CHECK = "PRE_DISPATCH_ACCOUNT_MISMATCH"
+FAILED_INVENTORY_CHECK = "PRE_DISPATCH_INVENTORY_INVALID"
+FAILURES_REQUIRING_ENABLE = {FAILED_TASK_CHECK, FAILED_ACCOUNT_CHECK, FAILED_INVENTORY_CHECK}
 TRANSIENT_PRE_DISPATCH_FAILURES = {
     "PRE_DISPATCH_TIME_SYNC",
     "PRE_DISPATCH_TASK_QUERY_TIMEOUT",
@@ -187,7 +195,15 @@ class ManagerError(Exception):
 
 
 class PreserveActiveJobError(ManagerError):
-    """A failed probe that proves no change and must not cancel the pinned job."""
+    """Keep a verified pinned job in place while the manager reports a block."""
+
+
+class _ReappearedCredit(ManagerError):
+    """All rows were validated, but one belongs to a previously absent reset."""
+
+    def __init__(self, credits: list[Credit]) -> None:
+        super().__init__("QUARANTINED_CREDIT_REAPPEARED")
+        self.credits = credits
 
 
 # An unanswered query proves neither a valid nor a changed job.
@@ -247,10 +263,17 @@ def _atomic_json(path: Path, value: Mapping[str, Any]) -> None:
             temporary.unlink()
 
 
-def _read_object(path: Path, code: str) -> dict[str, Any]:
+def _read_object(path: Path, code: str, *, manifest: bool = False) -> dict[str, Any]:
     try:
-        value = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as error:
+        if manifest:
+            with path.open("rb") as stream:
+                data = stream.read(MANIFEST_MAX_BYTES + 1)
+            if len(data) > MANIFEST_MAX_BYTES:
+                raise ManagerError(code)
+            value = json.loads(data.decode("utf-8"))
+        else:
+            value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError) as error:
         raise ManagerError(code) from error
     if not isinstance(value, dict):
         raise ManagerError(code)
@@ -467,9 +490,10 @@ class Job:
 
     @property
     def failed_before_dispatch(self) -> bool:
-        """Only the two final Linux check failures eligible for retirement."""
+        """Only final Linux check failures eligible for verified retirement."""
         return (self.schema_version == 2 and self.state == "FAILED" and not self.armed
-                and self.pre_dispatch and self.failure_code in {FAILED_CLI_CHECK, FAILED_TASK_CHECK})
+                and self.pre_dispatch
+                and (self.failure_code == FAILED_CLI_CHECK or self.failure_code in FAILURES_REQUIRING_ENABLE))
 
     def matches_linux_timer(self) -> bool:
         suffix = f"{self.credit_sha256[:12]}-{uuid.UUID(self.job_id).hex[:8]}"
@@ -492,7 +516,7 @@ class ScheduledTask:
 
 
 def _read_job(path: Path) -> Job:
-    raw = _read_object(path, "MANIFEST_INVALID")
+    raw = _read_object(path, "MANIFEST_INVALID", manifest=True)
     try:
         schema = raw["schemaVersion"]
         if type(schema) is not int or schema not in {1, 2, 3}:
@@ -1221,6 +1245,68 @@ class LinuxServices(RealServices):
         # Keep inventory reads independent of its internal API.
         return self._read_systemd(self._consume_tasks_once, "TASK_ENUMERATION_FAILED")
 
+    def check_other_reservations(self, root: Path, tasks: Sequence[ScheduledTask]) -> None:
+        """Do not mistake a disabled foreign timer for revoked consent.
+
+        Use the fixed systemd user directory shared with setup. Only a foreign
+        service needs an extra query. Never load its manager or its guard.
+        """
+        units = Path.home() / ".config" / "systemd" / "user"
+        disabled = {task.name for task in tasks if not task.enabled}
+        mismatch = "TASK_INVENTORY_MISMATCH"
+        try:
+            try:
+                units.stat()
+            except FileNotFoundError:
+                return
+            for service in units.iterdir():
+                if service.suffix != ".service":
+                    continue
+                timer = service.with_suffix(".timer").name
+                if not re.fullmatch(self._TASK_PATTERN, timer):
+                    continue
+                if service.is_symlink() or not service.is_file():
+                    raise ManagerError(mismatch)
+                with service.open("rb") as stream:
+                    data = stream.read(MANIFEST_MAX_BYTES + 1)
+                if len(data) > MANIFEST_MAX_BYTES:
+                    raise ManagerError(mismatch)
+                line, = (s for s in data.decode("utf-8").splitlines() if s.startswith("ExecStart="))
+                command = shlex.split(line.removeprefix("ExecStart="))
+                if len(command) != 7 or command[3:5] != ["run", "--manifest"] or command[6] != "--live":
+                    raise ManagerError("TASK_CONTRACT_INVALID")
+                path = Path(command[5].replace("%%", "%"))
+                if path.parent == root / "manifests":
+                    continue
+                if (timer not in disabled or not path.is_absolute() or path.parent.name != "manifests"
+                        or not re.fullmatch(r"managed-[0-9a-f]{32}\.json", path.name)
+                        or path.resolve() != path):
+                    raise ManagerError(mismatch)
+                guard = self._guard_module()
+                state = self._read_systemd(
+                    lambda: guard._systemd_show(service.name, {"Id", "ActiveState", "MainPID"}),
+                    mismatch, guard,
+                )
+                if (state.get("Id") != service.name or state.get("MainPID") != "0"
+                        or state.get("ActiveState") not in {"inactive", "failed"}):
+                    raise ManagerError(mismatch)
+                try:
+                    info = path.lstat()
+                except FileNotFoundError:
+                    continue
+                else:
+                    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                            or (os.name == "posix" and info.st_uid != os.geteuid())):
+                        raise ManagerError(mismatch)
+                    previous = _read_job(path)
+                    if (previous.task_name != timer or previous.armed or not previous.terminal
+                            or not previous.matches_linux_timer()):
+                        raise ManagerError(mismatch)
+        except ManagerError:
+            raise
+        except (OSError, ValueError, RuntimeError) as error:
+            raise ManagerError(mismatch) from error
+
     def _consume_tasks_once(self) -> list[ScheduledTask]:
         systemctl = shutil.which("systemctl")
         if not systemctl:
@@ -1317,7 +1403,12 @@ class LinuxServices(RealServices):
         def verify() -> str | None:
             if job.failed_before_dispatch:
                 validator = getattr(guard, "_validate_retired_systemd_task_contract", None)
-                if not callable(validator):
+                # A beta.12 service can be verified by the new guard, but the
+                # beta.12 validator itself only understands CLI and task failures.
+                if not callable(validator) or (
+                    getattr(guard, "APP_VERSION", None) == "3.0.0-beta.12"
+                    and job.failure_code in {FAILED_ACCOUNT_CHECK, FAILED_INVENTORY_CHECK}
+                ):
                     raise ManagerError("GUARD_RUNTIME_OUTDATED")
                 manifest = guard._load_json(job.path)
                 if installing:
@@ -1976,8 +2067,9 @@ class Controller:
                          or not referenced.failed_before_dispatch)):
                 raise ManagerError("TASK_CONTRACT_INVALID")
             if (isinstance(self.services, LinuxServices) and referenced is not None
-                    and referenced.failed_before_dispatch):
-                # A legacy active manifest must not replace the failed reference.
+                    and (referenced.failed_before_dispatch or referenced.state == "SUCCEEDED"
+                         or referenced.failure_code == REMOVED_BEFORE_DISPATCH)):
+                # A legacy active manifest must not replace an unreconciled result.
                 if active:
                     raise ManagerError("MULTIPLE_ACTIVE_JOBS")
                 if referenced.account_sha256 != policy["accountEmailSha256"]:
@@ -2011,11 +2103,13 @@ class Controller:
     ) -> None:
         """Require a one-to-one match between enabled consume tasks and live jobs.
 
-        Disabled tasks are immutable audit records and are intentionally
-        ignored.  If any enabled task is orphaned or mismatched, every enabled
-        consume task is disabled before the controller blocks.
+        Do not revoke a different installation's tasks. After checking for
+        foreign services, repair may disable orphaned local timers. Disabled
+        local tasks are retained as audit records.
         """
         tasks = list(self.services.consume_tasks())
+        if isinstance(self.services, LinuxServices):
+            self.services.check_other_reservations(self.root, tasks)
         enabled = [task for task in tasks if task.enabled]
         enabled_names = [_platform_identity(task.name) for task in enabled]
         expected_jobs = [job for job in jobs if not job.terminal and job.task_name]
@@ -2035,7 +2129,10 @@ class Controller:
         raise ManagerError("TASK_INVENTORY_MISMATCH")
 
     @staticmethod
-    def _credits(snapshot: Mapping[str, Any], protected: set[str] | None = None) -> list[Credit]:
+    def _credits(
+        snapshot: Mapping[str, Any], protected: set[str] | None = None, *,
+        released: set[str] | None = None,
+    ) -> list[Credit]:
         rows = snapshot.get("credits")
         available_count = snapshot.get("availableCount")
         if not isinstance(rows, list) or type(available_count) is not int or available_count != len(rows):
@@ -2063,17 +2160,23 @@ class Controller:
                 raise ManagerError("INVENTORY_INCOMPLETE")
             hashes.add(digest)
             if expires is None:
-                if protected and digest in protected:
+                if protected and digest in protected and not (released and digest in released):
                     raise ManagerError("TARGET_METADATA_CHANGED")
                 continue
             credits.append(Credit(digest, expires, granted, reset_type, status))
+        # Reappearance takes precedence over a tie or null expiry on the
+        # returned ID. Never select a candidate from a conflicted inventory.
+        if released and not released.isdisjoint(hashes):
+            raise _ReappearedCredit(credits)
         if credits:
             earliest = min(item.expires_at for item in credits)
             if sum(item.expires_at == earliest for item in credits) != 1:
                 raise ManagerError("EARLIEST_EXPIRY_TIED")
         return sorted(credits, key=lambda item: item.expires_at)
 
-    def _validate_runtime(self, policy: dict[str, Any]) -> tuple[Mapping[str, Any], list[Credit]]:
+    def _validate_runtime(
+        self, policy: dict[str, Any], *, current: Job | None = None,
+    ) -> tuple[Mapping[str, Any], list[Credit]]:
         if getattr(self.services, "supports_approved_cli_cache", False):
             snapshot = self.services.validate_cli(
                 policy["accountEmailSha256"], policy.get("approvedCli")
@@ -2125,7 +2228,18 @@ class Controller:
         protected = {entry["creditIdSha256"] for entry in policy["quarantine"]}
         if policy["currentJob"]:
             protected.add(_read_job(Path(policy["currentJob"]["manifestPath"])).credit_sha256)
-        credits = self._credits(snapshot, protected)
+        released = None
+        if (isinstance(self.services, LinuxServices) and current and current.armed
+                and current.pre_dispatch and current.state == "ARMED"):
+            released = {
+                entry["creditIdSha256"] for entry in policy["quarantine"]
+                if (entry["absentObservedAtUtc"] is not None or entry["reason"] == "SUCCEEDED")
+                and entry["creditIdSha256"] != current.credit_sha256
+            }
+        try:
+            credits = self._credits(snapshot, protected, released=released)
+        except _ReappearedCredit as error:
+            self._reject_reappearance(policy, current, error.credits, approved)
         # Commit the newly observed identity/pin only after the entire
         # read-only response has passed strict inventory validation.
         if policy["accountEmailSha256"] is None:
@@ -2209,7 +2323,7 @@ class Controller:
                 "reason": reason,
                 "firstSeenAtUtc": _utc_text(self.now()),
                 "absentObservedAtUtc": (
-                    _utc_text(self.now()) if reason == REMOVED_BEFORE_DISPATCH else None
+                    _utc_text(self.now()) if reason in {REMOVED_BEFORE_DISPATCH, "SUCCEEDED"} else None
                 ),
             }
         )
@@ -2247,13 +2361,16 @@ class Controller:
             return
         at = self._verified_now()
         present = {credit.credit_sha256 for credit in credits}
-        enrolled = set()
+        enrolled, succeeded = set(), set()
         for job in jobs:
             if not job.terminal or (job.expires_at > at and job.state != "SUCCEEDED"
                                    and (job.state == "INDETERMINATE" or job.schema_version < 2
                                         or not job.pre_dispatch)):
                 return
-            enrolled.add(job.credit_sha256)
+            if job.state == "SUCCEEDED" and job.account_sha256 == policy["accountEmailSha256"]:
+                succeeded.add(job.credit_sha256)
+            else:
+                enrolled.add(job.credit_sha256)
         # No proof from an ambiguous result, even if its manifest was lost.
         if self._unconfirmed_request(policy, at):
             return
@@ -2264,9 +2381,59 @@ class Controller:
                     and at < entry["expiresAt"]):
                 # Keep the hash and evidence of absence so every later check
                 # still rejects a reappearance, including the final write.
-                entry["reason"] = SKIPPED_BEFORE_ENROLLMENT
+                # beta.12 could mistake a returning success for a late new candidate.
+                entry["reason"] = "SUCCEEDED" if digest in succeeded else SKIPPED_BEFORE_ENROLLMENT
                 if entry["absentObservedAtUtc"] is None:
                     entry["absentObservedAtUtc"] = _utc_text(at)
+
+    def _reject_reappearance(
+        self, policy: dict[str, Any], current: Job | None, credits: Sequence[Credit],
+        approved: Mapping[str, Any],
+    ) -> NoReturn:
+        # Keep a verified successor. Dispatch stays blocked until a complete
+        # inventory confirms absence, even inside the new enrollment margin.
+        code = "QUARANTINED_CREDIT_REAPPEARED"
+        if (current is not None and current.state == "ARMED" and current.armed
+                and current.pre_dispatch and current.account_sha256 == policy["accountEmailSha256"]
+                and self._verified_now() < current.expires_at - 15
+                and any(self._credit_matches_job(item, current) for item in credits)
+                and all(entry["creditIdSha256"] != current.credit_sha256 for entry in policy["quarantine"])
+                and not os.path.lexists(current.path.with_suffix(".json.cancel"))
+                and self._pin_available(current, approved)):
+            raise PreserveActiveJobError(code)
+        raise ManagerError(code)
+
+    def _quarantine_successes(
+        self, policy: dict[str, Any], jobs: Sequence[Job], current: Job | None,
+        snapshot: Mapping[str, Any], credits: Sequence[Credit],
+    ) -> None:
+        """Include successes already released by older managers, using the same verified inventory."""
+        known = {entry["creditIdSha256"] for entry in policy["quarantine"]}
+        # Null-expiry rows are not candidates, but still disprove absence.
+        present = {row["creditIdSha256"] for row in snapshot["credits"]}
+        conflict = False
+        for job in jobs:
+            if job.state != "SUCCEEDED":
+                continue
+            if job.account_sha256 != policy["accountEmailSha256"]:
+                if job is current:
+                    raise ManagerError("ACCOUNT_CHANGED")
+                continue
+            if job.armed or job.pre_dispatch or job.failure_code is not None:
+                raise ManagerError("MANIFEST_INVALID")
+            if job.credit_sha256 in known:
+                continue  # Never replace a stronger barrier with a success.
+            if job.credit_sha256 in present and job is current:
+                continue  # The current success still awaits its first absence.
+            self._quarantine_credit(policy, job, "SUCCEEDED")
+            if job.credit_sha256 in present:
+                # An older manager detached this success without saving
+                # evidence of absence. Keep its hash without inventing a date.
+                policy["quarantine"][-1]["absentObservedAtUtc"] = None
+                conflict = True
+            known.add(job.credit_sha256)
+        if conflict:
+            self._reject_reappearance(policy, current, credits, policy["approvedCli"])
 
     def _quarantine_barrier(self, policy: dict[str, Any], credits: Sequence[Credit]) -> bool:
         by_hash = {credit.credit_sha256: credit for credit in credits}
@@ -2290,7 +2457,7 @@ class Controller:
             else:
                 if entry["absentObservedAtUtc"] is None:
                     entry["absentObservedAtUtc"] = _utc_text(self.now())
-                if (entry["reason"] not in {REMOVED_BEFORE_DISPATCH, SKIPPED_BEFORE_ENROLLMENT}
+                if (entry["reason"] not in RELEASE_ON_ABSENCE
                         and self._verified_now() < entry["expiresAt"]):
                     unresolved = True
         return unresolved
@@ -2302,6 +2469,23 @@ class Controller:
             "expiresAtUtc": _utc_text(job.expires_at),
             "failureCode": job.failure_code,
         }
+
+    @staticmethod
+    def _removal_marker(job: Job) -> dict[str, Any] | None:
+        marker = job.path.with_suffix(".json.cancel")
+        if marker.is_symlink():
+            raise ManagerError("TASK_CONTRACT_INVALID")
+        if not marker.exists():
+            return None
+        if not marker.is_file():
+            raise ManagerError("TASK_CONTRACT_INVALID")
+        value = _read_object(marker, "TASK_CONTRACT_INVALID", manifest=True)
+        if (set(value) != {"schemaVersion", "jobId", "requestedAtUtc"}
+                or type(value["schemaVersion"]) is not int or value["schemaVersion"] != 1
+                or value["jobId"] != job.job_id):
+            raise ManagerError("TASK_CONTRACT_INVALID")
+        _utc_epoch(value["requestedAtUtc"])
+        return value
 
     def _terminal_reconciled(
         self,
@@ -2327,7 +2511,7 @@ class Controller:
             job.failure_code == "POST_DISPATCH_NO_CREDIT"
         ):
             reason = job.failure_code or job.state
-            self._quarantine_credit(policy, job, job.state if reason == REMOVED_BEFORE_DISPATCH else reason)
+            self._quarantine_credit(policy, job, job.state if reason in RELEASE_ON_ABSENCE else reason)
             level = "warning" if job.state == "NO_ACTION" else "error"
             self._notify_once(
                 f"terminal:{job.job_id}:{job.state}:{job.failure_code}",
@@ -2341,7 +2525,7 @@ class Controller:
                 # A fresh CLI, clock, account and complete inventory were checked
                 # by this sync. Never retry this credit, even with a new job ID.
                 if (current is not None or self._verified_now() < job.expires_at
-                        or (job.failure_code == FAILED_TASK_CHECK and not explicit_enable)):
+                        or (job.failure_code in FAILURES_REQUIRING_ENABLE and not explicit_enable)):
                     raise ManagerError(job.failure_code)
                 marker = job.path.with_suffix(".json.cancel")
                 if (not job.matches_linux_timer() or job.path.parent != self.manifest_dir
@@ -2356,11 +2540,20 @@ class Controller:
                 return True
             if (job.pre_dispatch and job.schema_version >= 2 and not job.armed
                     and job.failure_code == REMOVED_BEFORE_DISPATCH
-                    and job.account_sha256 == policy["accountEmailSha256"]
-                    and not job.path.with_suffix(".json.cancel").exists()):
-                self._quarantine_credit(policy, job, REMOVED_BEFORE_DISPATCH)
+                    and job.account_sha256 == policy["accountEmailSha256"]):
                 if isinstance(self.services, LinuxServices):
+                    # Pause may publish the marker while the guard closes its
+                    # read-only session, just before it records the removal.
+                    marker = self._removal_marker(job)
+                    if marker is not None and (not job.matches_linux_timer()
+                                               or job.path.parent != self.manifest_dir):
+                        raise ManagerError("TASK_CONTRACT_INVALID")
                     self.services.verify_retired(job)
+                    if _read_job(job.path) != job or self._removal_marker(job) != marker:
+                        raise ManagerError("TASK_CONTRACT_INVALID")
+                elif job.path.with_suffix(".json.cancel").exists():
+                    raise ManagerError(job.failure_code)
+                self._quarantine_credit(policy, job, REMOVED_BEFORE_DISPATCH)
                 return True  # The caller checks for reappearance before succession.
             if job.pre_dispatch and job.failure_code in TRANSIENT_PRE_DISPATCH_FAILURES:
                 if current is None or not self._has_margin(job):
@@ -2386,7 +2579,17 @@ class Controller:
                     # Older guards could record USER_CANCELLED between two writes.
                     self._quarantine_credit(policy, job, "USER_CANCELLED")
                 return True
-            if (isinstance(self.services, LinuxServices) and any(
+            if (isinstance(self.services, LinuxServices) and job.state == "DISARMED"
+                    and job.path.name.startswith("managed-") and job.task_name):
+                # A reappearance can disarm the successor while its service is
+                # still exiting. Do not replace it until retirement is verified.
+                if (job.armed or not job.matches_linux_timer()
+                        or job.account_sha256 != policy["accountEmailSha256"]):
+                    raise ManagerError("DISARM_FAILED")
+                self.services.verify_retired(job)
+                if not job.pre_dispatch:
+                    self._quarantine_credit(policy, job, "POST_DISPATCH_PROCESS_LOST")
+            elif (isinstance(self.services, LinuxServices) and any(
                 entry["creditIdSha256"] == job.credit_sha256
                 and entry["reason"] == REMOVED_BEFORE_DISPATCH
                 for entry in policy["quarantine"]
@@ -2578,16 +2781,22 @@ class Controller:
             time_state = self.services.time_status()
             if time_state != "corrected":
                 time_state = "synchronized"
-            snapshot, credits = self._validate_runtime(policy)
+            snapshot, credits = self._validate_runtime(policy, current=current)
         except ManagerError as error:
             if (current and not current.terminal and current.pre_dispatch and error.code in {
                 "TIME_NOT_SYNCHRONIZED", "CLI_VALIDATION_FAILED", "CLI_PACKAGE_MISMATCH"
             } and self.services.binary_pin_available(current)):
                 raise PreserveActiveJobError(error.code) from error
             raise
-        del snapshot
         policy["lastSyncAtUtc"] = _utc_text(self.now())
         self._clear_block(policy)
+        linux = isinstance(self.services, LinuxServices)
+        # Reconcile a lost dispatch first. A reappearance would otherwise
+        # disarm it via the error handler before its uncertainty was recorded.
+        lost_dispatch = linux and current is not None and not current.terminal and not current.pre_dispatch
+        if linux and not lost_dispatch:
+            self._quarantine_successes(policy, jobs, current, snapshot, credits)
+        del snapshot
         if (current and not current.terminal and current.pre_dispatch
                 and self._verified_now() >= current.expires_at - 15):
             self.services.disarm(current)
@@ -2601,7 +2810,8 @@ class Controller:
             current = None
         if current is None:
             self._release_unenrolled(policy, jobs, credits)
-        if self._quarantine_barrier(policy, credits):
+        waiting = not lost_dispatch and self._quarantine_barrier(policy, credits)
+        if waiting:
             self._save_policy(policy)
             return self._status_from(policy, current, time_state=time_state, reservation="waiting")
 
@@ -2613,6 +2823,9 @@ class Controller:
             if self._quarantine_barrier(policy, credits):
                 self._save_policy(policy)
                 return self._status_from(policy, current, time_state=time_state, reservation="waiting")
+            if linux and (current.state == "SUCCEEDED" or current.failure_code == REMOVED_BEFORE_DISPATCH):
+                # Persist the result and verified absence before dropping its reference.
+                self._save_policy(policy)
             policy["currentJob"] = None
             current = None
 
@@ -2623,7 +2836,6 @@ class Controller:
                 # A live guard owns dispatch.lock. Seeing a post-dispatch
                 # nonterminal manifest after acquiring that lock means the
                 # process died between retries. Never issue a new key for it.
-                self.services.disarm(current)
                 self._quarantine_credit(
                     policy, current, "POST_DISPATCH_PROCESS_LOST"
                 )
@@ -2633,6 +2845,9 @@ class Controller:
                     "expiresAtUtc": _utc_text(current.expires_at),
                     "failureCode": "POST_DISPATCH_UNCONFIRMED",
                 }
+                if linux:
+                    self._save_policy(policy)
+                self.services.disarm(current)
                 policy["currentJob"] = None
                 self._save_policy(policy)
                 return self._status_from(
@@ -2777,6 +2992,12 @@ class Controller:
                             and previous != TASK_QUERY_BUS_UNAVAILABLE)):
                     self._block(policy, error.code)
                 self._save_policy(policy)
+                if not active and isinstance(self.services, LinuxServices):
+                    with contextlib.suppress(ManagerError):
+                        referenced = self._ref_job(policy, jobs)
+                        if (referenced and referenced.terminal
+                                and referenced.account_sha256 == policy["accountEmailSha256"]):
+                            preserved = referenced
                 return self._status_from(policy, preserved, time_state=(
                     "attention" if error.code == "TIME_NOT_SYNCHRONIZED" else "unknown"
                 ))
@@ -2857,8 +3078,28 @@ class Controller:
             finally:
                 self._save_policy(policy)
 
+    @contextlib.contextmanager
+    def _pause_controller_lock(self) -> Iterator[None]:
+        # ManagerSync may still own controller.lock at login. Only wait for
+        # initial lock contention. Never replay a partially completed pause.
+        with contextlib.ExitStack() as stack:
+            stop = time.monotonic() + 5.0
+            while True:
+                try:
+                    stack.enter_context(self._controller_lock())
+                    break
+                except ManagerError as error:
+                    remaining = stop - time.monotonic()
+                    if (not isinstance(self.services, LinuxServices)
+                            or error.code != "CONTROLLER_BUSY"
+                            or not isinstance(error.__cause__, BlockingIOError)
+                            or remaining <= 0):
+                        raise
+                    time.sleep(min(0.2, remaining))
+            yield
+
     def pause(self) -> dict[str, Any]:
-        with self._controller_lock():
+        with self._pause_controller_lock():
             policy = self._load_policy()
             if self._installation_hold(policy):
                 return self._status_from(policy, self._adopt(policy, self._jobs()), time_state="unknown")
@@ -2901,6 +3142,16 @@ class Controller:
                     "expiresAtUtc": _utc_text(current.expires_at),
                     "failureCode": None,
                 }
+            if linux:
+                # A previous install could have moved the wrapper while an
+                # enabled timer still belongs to another root. Do not disable
+                # an unverified job, or claim that all reservations stopped.
+                try:
+                    self._validate_task_inventory((), repair=False)
+                except ManagerError as error:
+                    self._block(policy, error.code)
+                    self._save_policy(policy)
+                    return self._status_from(policy, current, time_state="unknown")
             self._save_policy(policy)
             self._notify_once(
                 "paused",
@@ -2984,9 +3235,7 @@ class Controller:
             if type(expires) is not int:
                 return None
             absent = entry["absentObservedAtUtc"] is not None
-            if absent and (now >= expires or entry["reason"] in {
-                REMOVED_BEFORE_DISPATCH, SKIPPED_BEFORE_ENROLLMENT
-            }):
+            if absent and (now >= expires or entry["reason"] in RELEASE_ON_ABSENCE):
                 continue
             if entry["reason"] not in LEAD_TIME_QUARANTINE_REASONS:
                 return None
@@ -3010,6 +3259,26 @@ class Controller:
             if job.credit_sha256 in late or (job.state != "SUCCEEDED" and now < job.expires_at):
                 return None
         return INSUFFICIENT_LEAD_TIME
+
+    @staticmethod
+    def _result_pending(job: Job) -> bool:
+        # A running guard may still replace its durable crash sentinel.
+        # Probe the existing lock read-only and never delay a status request.
+        if job.state != "INDETERMINATE" or os.name != "posix":
+            return False
+        import fcntl
+
+        lock = job.path.with_suffix(".json.lock")
+        try:
+            if lock.is_symlink():
+                return True
+            with lock.open("rb") as stream:
+                fcntl.flock(stream, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return True
+        return False
 
     def _status_from(
         self,
@@ -3054,17 +3323,27 @@ class Controller:
             extra["reservationReasonExpiresAtUtc"] = _utc_text(until)
             reservation = "waiting"
         last_result = policy.get("lastResult")
-        if (not policy["enabled"] and isinstance(self.services, LinuxServices)
-                and current is not None and current.terminal):
-            # The reply may have arrived after pause returned. Read the guard's
-            # final result without running reconciliation or changing consent.
-            last_result = self._terminal_result(current)
+        show_times = current is not None and not current.terminal
+        if isinstance(self.services, LinuxServices) and current is not None:
+            pending = self._result_pending(current)
+            if current.terminal:
+                # A reply can arrive after Pause, or before the next sync.
+                # Never present a previous success as this job's outcome.
+                last_result = self._terminal_result(current)
+                if pending:
+                    extra["lastResultProvisional"] = True
+            if not policy["enabled"]:
+                show_times = False
+                if not blocked_code and (not current.terminal or pending):
+                    reservation = "cancelling"
+            elif pending and not blocked_code:
+                reservation = "pending"
         return {
             **extra,
             "automation": automation,
             "enabled": bool(policy["enabled"]),
-            "nextExpiresAtUtc": _utc_text(current.expires_at) if current and not current.terminal else None,
-            "nextProcessAtUtc": _utc_text(current.process_at) if current and not current.terminal else None,
+            "nextExpiresAtUtc": _utc_text(current.expires_at) if show_times else None,
+            "nextProcessAtUtc": _utc_text(current.process_at) if show_times else None,
             "cliStatus": cli_status,
             "timeStatus": time_state,
             "lastResult": last_result,
@@ -3122,9 +3401,25 @@ ERROR_MESSAGES = {
         "The previous job failed a safety check. After it expires, check the units and run "
         "'codex-reset-manager enable' to verify them again."
     ),
+    FAILED_ACCOUNT_CHECK: (
+        "The account did not match when the previous job ran. Sign in to the original account "
+        "and run 'codex-reset-manager enable' after that reset expires."
+    ),
+    FAILED_INVENTORY_CHECK: (
+        "The previous job could not verify the reset list. After that reset expires, "
+        "run 'codex-reset-manager enable' to check the list again."
+    ),
     "INSUFFICIENT_LEAD_TIME": "There is not enough time left to schedule this reset safely.",
     "LIVE_DISPATCH_ACTIVE": "A usage limit reset is being used now. Try again shortly.",
     "CONTROLLER_BUSY": "Another manager check is already running.",
+    "QUARANTINED_CREDIT_REAPPEARED": (
+        "A previous reset reappeared. Check your usage history. "
+        "Automatic use is on hold until the list is verified again."
+    ),
+    "TASK_INVENTORY_MISMATCH": (
+        "Scheduled timers do not match this installation. Check the previous "
+        "installation path and pause any remaining reservation there."
+    ),
     "SYSTEMD_UNAVAILABLE": "The systemd user manager is unavailable.",
     "GUARD_RUNTIME_OUTDATED": "Update the Linux installation to verify the previous failed job.",
     "RETIRED_PYTHON_UNVERIFIED": (
@@ -3145,6 +3440,8 @@ def _human_status(status: Mapping[str, Any]) -> str:
     if linux:
         reservation = {
             "scheduled": "Scheduled",
+            "cancelling": "Cancellation requested, waiting for the current job to finish",
+            "pending": "Waiting for the current result",
             "preparing": "Preparing",
             "waiting": "Waiting for the next eligible reset",
             "none": "No reservation",
@@ -3169,7 +3466,9 @@ def _human_status(status: Mapping[str, Any]) -> str:
         scheduled = not linux or status.get("reservationStatus") == "scheduled"
         label = "Automatic use scheduled" if scheduled else "Planned use"
         lines.append(f"{label}: {_local_time(_utc_epoch(process))}")
-    if linux and isinstance(status.get("lastResult"), Mapping):
+    if linux and status.get("lastResultProvisional"):
+        lines.append("The current result is pending. Check again shortly.")
+    elif linux and isinstance(status.get("lastResult"), Mapping):
         last = {
             "SUCCEEDED": "Used successfully",
             "NO_ACTION": "No action taken",
@@ -3676,6 +3975,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0 if result.get("automation") != "attention" else 1
     except ManagerError as error:
         detail = ERROR_MESSAGES[error.code] if error.code == "RETIRED_PYTHON_UNVERIFIED" else ""
+        if sys.platform.startswith("linux") and args.command == "pause" and error.code == "CONTROLLER_BUSY":
+            detail = "Pause was not applied. Retry when the current check finishes."
         _console_print(f"error: {error.code} {detail}".rstrip(), error=True)
         return 1
 

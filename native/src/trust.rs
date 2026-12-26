@@ -10,6 +10,24 @@ use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, FILE_SHARE_READ, GetFileInformationByHandle,
 };
 
+fn path_error(error: std::io::Error, fallback: &'static str) -> &'static str {
+    if error.raw_os_error() == Some(206) {
+        "LONG_PATH"
+    } else {
+        fallback
+    }
+}
+
+fn signature_error(status: i32, path_units: usize) -> &'static str {
+    // The file is open with rename/delete denied. Report an explicit path error
+    // separately, without reclassifying an unsigned or untrusted publisher.
+    match status as u32 {
+        206 | 0x8007_00ce => "LONG_PATH",
+        2 | 3 | 0x8007_0002 | 0x8007_0003 if path_units >= 260 => "LONG_PATH",
+        _ => "SIGNATURE",
+    }
+}
+
 fn publisher(path: &Path) -> R<String> {
     let file = wide(string(path)?);
     // WinVerifyTrust owns the chain until CLOSE. Use the verified signer, not
@@ -68,7 +86,7 @@ fn publisher(path: &Path) -> R<String> {
             &mut id,
             (&mut data as *mut WINTRUST_DATA).cast(),
         );
-        result.ok_or("SIGNATURE")
+        result.ok_or_else(|| signature_error(rc, file.len() - 1))
     }
 }
 fn stable(s: &str) -> bool {
@@ -80,7 +98,7 @@ fn stable(s: &str) -> bool {
 }
 fn cli() -> R<(PathBuf, String)> {
     let pkg = env("APPDATA")?.join(r"npm\node_modules\@openai\codex");
-    if !pkg.exists() {
+    if !pkg.try_exists().map_err(|e| path_error(e, "CLI_PATH"))? {
         return Err("NO_CLI");
     }
     let package = read(&pkg.join("package.json"))?;
@@ -93,7 +111,8 @@ fn cli() -> R<(PathBuf, String)> {
     for (arch, triple) in [("x64", "x86_64"), ("arm64", "aarch64")] {
         let platform = pkg.join(format!(r"node_modules\@openai\codex-win32-{arch}"));
         let file = platform.join(format!(r"vendor\{triple}-pc-windows-msvc\bin\codex.exe"));
-        if file.is_file() {
+        if file.try_exists().map_err(|e| path_error(e, "CLI_PATH"))? {
+            check(file.is_file(), "CLI_PATH")?;
             let meta = read(&platform.join("package.json"))?;
             check(
                 meta["name"] == "@openai/codex" && meta["version"] == format!("{ver}-win32-{arch}"),
@@ -117,26 +136,36 @@ fn schema(exe: &Path) -> R<()> {
     let p = load("ConsumeAccountRateLimitResetCreditParams")?;
     let r = load("ConsumeAccountRateLimitResetCreditResponse")?;
     let l = load("GetAccountRateLimitsResponse")?;
+    rpc_schema(&p, &r, &l)
+}
+
+fn nullable(t: &Value, ty: &str) -> bool {
+    matches!(t.as_array().map(Vec::as_slice), Some([a, b])
+        if (a == ty && b == "null") || (b == ty && a == "null"))
+}
+
+fn rpc_schema(p: &Value, r: &Value, l: &Value) -> R<()> {
     let props = &p["properties"];
     let id = &props["creditId"]["type"];
     let req = p["required"].as_array().ok_or("SCHEMA")?;
     check(
-        (id == &json!(["string", "null"]) || id == "string")
+        (nullable(id, "string") || id == "string")
             && props["idempotencyKey"]["type"] == "string"
             && req.iter().any(|k| k == "idempotencyKey")
             && req.iter().all(|k| k == "creditId" || k == "idempotencyKey"),
         "SCHEMA",
     )?;
-    consume_schema(&r)?;
+    consume_schema(r)?;
     let d = &l["definitions"];
     let s = &d["RateLimitResetCreditsSummary"]["properties"];
     let c = &d["RateLimitResetCredit"]["properties"];
     check(
-        s["availableCount"]["type"] == "integer"
+        s.as_object().is_some_and(|fields| fields.len() == 2)
+            && s["availableCount"]["type"] == "integer"
             && s["credits"]["items"]["$ref"] == "#/definitions/RateLimitResetCredit"
             && c["id"]["type"] == "string"
             && c["grantedAt"]["type"] == "integer"
-            && c["expiresAt"]["type"] == json!(["integer", "null"])
+            && nullable(&c["expiresAt"]["type"], "integer")
             && !c["status"].is_null()
             && !c["resetType"].is_null(),
         "SCHEMA",
@@ -206,7 +235,7 @@ fn hold(path: &Path) -> R<File> {
         .read(true)
         .share_mode(FILE_SHARE_READ)
         .open(path)
-        .map_err(|_| "CLI_CHANGED")
+        .map_err(|e| path_error(e, "CLI_CHANGED"))
 }
 fn identity(f: &File) -> R<(u32, u32, u32)> {
     let mut i: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
@@ -325,6 +354,67 @@ fn versions() {
 #[cfg(test)]
 mod consume_tests {
     use super::*;
+
+    #[test]
+    fn long_paths_do_not_override_signature_errors() {
+        assert_eq!(signature_error(0x8007_00ceu32 as i32, 255), "LONG_PATH");
+        assert_eq!(signature_error(0x8007_0002u32 as i32, 259), "SIGNATURE");
+        assert_eq!(signature_error(0x8007_0002u32 as i32, 260), "LONG_PATH");
+        for status in [0, 0x800b_0100u32 as i32, 0x8009_6010u32 as i32] {
+            assert_eq!(signature_error(status, 305), "SIGNATURE");
+        }
+        assert_eq!(
+            path_error(std::io::Error::from_raw_os_error(206), "CLI_CHANGED"),
+            "LONG_PATH"
+        );
+        assert_eq!(
+            path_error(std::io::Error::from_raw_os_error(5), "CLI_CHANGED"),
+            "CLI_CHANGED"
+        );
+    }
+
+    #[test]
+    fn shared_credit_contract() {
+        let cases: Value =
+            serde_json::from_str(include_str!("../../tests/credit_contract.json")).unwrap();
+        for case in cases["runtime"].as_array().unwrap() {
+            let rows = crate::server::parse(&case[1]);
+            if case[0] == true {
+                assert_eq!(
+                    rows.unwrap().len(),
+                    case[1]["credits"].as_array().unwrap().len(),
+                    "{case}"
+                );
+            } else {
+                assert!(matches!(rows, Err("LIST")), "{case}");
+            }
+        }
+        for case in cases["schema"].as_array().unwrap() {
+            let p = json!({"required":["idempotencyKey"], "properties":{
+                "creditId":{"type":case[1]}, "idempotencyKey":{"type":"string"}
+            }});
+            let mut rates = json!({"definitions":{
+                "RateLimitResetCreditsSummary":{"properties":{
+                    "availableCount":{"type":"integer"},
+                    "credits":{"items":{"$ref":"#/definitions/RateLimitResetCredit"}}
+                }},
+                "RateLimitResetCredit":{"properties":{
+                    "id":{"type":"string"}, "grantedAt":{"type":"integer"},
+                    "expiresAt":{"type":case[2]}, "status":{}, "resetType":{}
+                }}
+            }});
+            if case[3] == true {
+                rates["definitions"]["RateLimitResetCreditsSummary"]["properties"]["isComplete"] =
+                    json!({"type":"boolean"});
+            }
+            let expected = if case[0] == true {
+                Ok(())
+            } else {
+                Err("SCHEMA")
+            };
+            assert_eq!(rpc_schema(&p, &response(), &rates), expected, "{case}");
+        }
+    }
 
     fn response() -> Value {
         json!({

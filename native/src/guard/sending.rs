@@ -8,6 +8,7 @@ use serde_json::json;
 
 mod retries;
 mod timing;
+mod writing;
 
 type Hook = Box<dyn FnOnce(&mut Fake)>;
 struct Fake {
@@ -105,13 +106,18 @@ impl Io for Fake {
         Ok(())
     }
     type Session = usize;
-    fn allowed(&mut self, j: &Job, _: bool) -> R<Value> {
+    type Request<'s> = (usize, Uuid);
+    fn allowed(&mut self, j: &Job, _: bool, history: History) -> R<Value> {
         self.step("allowed")?;
         check(!marker()?.exists(), "MIGRATION")?;
         let p = stored()?;
         check(!j.cancelled(), "CANCELLED")?;
         permitted(&p)?;
         check(Job::from(&p)?.is_some_and(|v| v.data == j.data), "JOB")?;
+        if history == History::Scan {
+            self.step("history")?;
+            inspect_other_jobs(Some(j), |_| {})?;
+        }
         Ok(p)
     }
     fn policy(&mut self) -> R<Value> {
@@ -121,15 +127,16 @@ impl Io for Fake {
     fn sample(&mut self) -> R<()> {
         self.step("sample")
     }
-    fn current(&mut self) -> R<i64> {
+    fn current(&mut self) -> R<Duration> {
         self.step("current")?;
-        Ok(self.ms / 1000)
+        Ok(Duration::from_millis(self.ms as u64))
     }
-    fn wait(&mut self, until: i64, deadline: Duration, cancel: &dyn Fn() -> bool) -> R<()> {
+    fn wait(&mut self, until: Due, deadline: Duration, cancel: &dyn Fn() -> bool) -> R<()> {
         self.step("wait")?;
         check(!cancel(), "CANCELLED")?;
         let left = deadline.saturating_sub(self.elapsed()).as_millis() as i64;
-        let delay = (until * 1000 - self.ms).max(0);
+        let delay = (until.wall.as_millis() as i64 - self.ms)
+            .max(until.elapsed.saturating_sub(self.elapsed()).as_millis() as i64);
         self.pass(if self.frozen && delay > 0 {
             left
         } else {
@@ -150,23 +157,32 @@ impl Io for Fake {
         check(stored()?["accountEmailSha256"] == account, "ACCOUNT")?;
         server::parse(&self.rows)
     }
-    fn consume(
+    fn prepare_consume<'s>(
         &mut self,
-        session: &mut usize,
+        session: &'s mut usize,
         c: &Credit,
         target: &Value,
         key: Uuid,
-        permit: File,
-    ) -> R<Outcome> {
+    ) -> R<Self::Request<'s>> {
         assert_eq!(c.target, *target);
         // The uncertain record must be on disk before any request.
         let saved = read(&Job::from(&stored().unwrap()).unwrap().unwrap().path).unwrap();
         assert_eq!(saved["execution"]["phase"], "postDispatch");
+        assert_eq!(saved["execution"]["provisional"], true);
+        self.step("before_write")?;
+        Ok((*session, key))
+    }
+    fn write(&mut self, (session, key): Self::Request<'_>, permit: File) -> R<()> {
         self.keys.push(key);
         self.times.push(self.ms / 1000);
-        self.sessions.push(*session);
+        self.sessions.push(session);
         assert_eq!(lock(&state("controller.lock")?).err(), Some("BUSY"));
+        self.step("write")?;
         drop(permit);
+        Ok(())
+    }
+    fn receive(&mut self, _: &mut usize) -> R<Outcome> {
+        assert!(lock(&state("controller.lock")?).is_ok());
         self.step("consume")?;
         self.outcomes.remove(0)
     }
@@ -359,14 +375,19 @@ fn a_transient_failure_before_the_first_send_repeats_every_check() {
             sequence,
             [
                 "allowed",
+                "history",
                 "sample",
                 "wait",
                 "open",
                 "sample",
                 "list",
                 "allowed",
+                "history",
+                "check_pin",
                 "INDETERMINATE",
                 "policy",
+                "before_write",
+                "write",
                 "consume",
                 "SUCCEEDED",
                 "disable"
@@ -385,6 +406,8 @@ fn other_failures_are_never_retried() {
         ("open", "SIGNATURE"),
         ("open", "PLATFORM"),
         ("open", "RPC"),
+        ("check_pin", "CLI_CHANGED"),
+        ("before_write", "PROTOCOL"),
         ("list", "ACCOUNT"),
         ("list", "LOGIN"),
         ("list", "PROTOCOL"),

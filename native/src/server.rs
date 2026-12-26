@@ -37,12 +37,13 @@ impl Credit {
 pub(crate) fn parse(summary: &Value) -> R<Vec<Credit>> {
     let rows = summary["credits"].as_array().ok_or("LIST")?;
     check(
-        summary["availableCount"].as_u64() == Some(rows.len() as u64),
+        summary.as_object().is_some_and(|fields| fields.len() == 2)
+            && summary["availableCount"].as_u64() == Some(rows.len() as u64),
         "LIST",
     )?;
     let mut out: Vec<Credit> = Vec::new();
     for row in rows {
-        let id = text(row, "id")?;
+        let id = text(row, "id").map_err(|_| "LIST")?;
         check(
             row.as_object().is_some_and(|o| {
                 o.keys().all(|k| {
@@ -62,7 +63,10 @@ pub(crate) fn parse(summary: &Value) -> R<Vec<Credit>> {
                 && row["resetType"] == "codexRateLimits",
             "LIST",
         )?;
-        let granted = row["grantedAt"].as_i64().filter(|&n| n > 0).ok_or("LIST")?;
+        let granted = row["grantedAt"]
+            .as_i64()
+            .filter(|&n| n > 0 && n < 253402300800)
+            .ok_or("LIST")?;
         let expires = row.get("expiresAt").ok_or("LIST")?;
         check(
             expires.is_null()
@@ -214,6 +218,26 @@ fn retry_only_transient_read_errors() {
         "PROTOCOL"
     );
 }
+/// An encoded request bound to this child's already-open pipe. Once handed
+/// off, even an error from the first write is a possible dispatch.
+pub(crate) struct PendingWrite<'a> {
+    input: &'a mut std::process::ChildStdin,
+    line: String,
+}
+impl PendingWrite<'_> {
+    pub(crate) fn write(self, _permit: File) -> R<()> {
+        write_line(self.input, self.line.as_bytes())
+    }
+}
+fn write_line(input: &mut impl Write, line: &[u8]) -> R<()> {
+    input.write_all(line).map_err(|_| "LOST")
+}
+fn notification(r: &Value) -> bool {
+    r.get("id").is_none()
+        && r["method"].is_string()
+        && r.get("result").is_none()
+        && r.get("error").is_none()
+}
 impl Server {
     pub fn checked_pin(&self) -> R<&Value> {
         self.verified.as_ref().ok_or("CLI")?.checked_pin()
@@ -271,30 +295,29 @@ impl Server {
                 && Path::new(text(&r, "codexHome")?) == home,
             "PLATFORM",
         )?;
-        s.write(json!({"method":"initialized"}))?;
+        s.write(Self::line(json!({"method":"initialized"})))?;
         Ok(s)
     }
-    fn write(&mut self, v: Value) -> R<()> {
+    fn line(v: Value) -> String {
         let mut line = v.to_string();
         line.push('\n');
-        self.child
-            .stdin
-            .as_mut()
-            .ok_or("LOST")?
-            .write_all(line.as_bytes())
-            .map_err(|_| "LOST")
+        line
+    }
+    fn write(&mut self, line: String) -> R<()> {
+        write_line(self.child.stdin.as_mut().ok_or("LOST")?, line.as_bytes())
     }
     fn rpc(&mut self, method: &str, params: Value, ms: u64) -> R<Value> {
-        self.send(method, params)?;
+        let line = self.request(method, params);
+        self.write(line)?;
         self.receive(method, ms)
     }
-    fn send(&mut self, method: &str, params: Value) -> R<()> {
+    fn request(&mut self, method: &str, params: Value) -> String {
         self.id += 1;
         let mut msg = json!({"method":method,"id":self.id});
         if !params.is_null() {
             msg["params"] = params;
         }
-        self.write(msg)
+        Self::line(msg)
     }
     fn receive(&mut self, method: &str, ms: u64) -> R<Value> {
         let start = Instant::now();
@@ -303,11 +326,7 @@ impl Server {
                 .checked_sub(start.elapsed())
                 .ok_or("LOST")?;
             let r = self.rx.recv_timeout(limit).map_err(|_| "LOST")??;
-            if r.get("id").is_none()
-                && r["method"].is_string()
-                && r.get("result").is_none()
-                && r.get("error").is_none()
-            {
+            if notification(&r) {
                 continue;
             }
             check(
@@ -333,18 +352,27 @@ impl Server {
         }
         Ok((account, parse(&l["rateLimitResetCredits"])?))
     }
+    // The child may still be running after closing stdout. No RPC is pending
+    // here, so only notifications are legitimate before the next request.
+    fn check_connection(&mut self) -> R<()> {
+        use std::sync::mpsc::TryRecvError;
+        check(self.child.try_wait().map_err(|_| "CLI")?.is_none(), "LOST")?;
+        for _ in 0..128 {
+            match self.rx.try_recv() {
+                Err(TryRecvError::Empty) => return Ok(()),
+                Err(TryRecvError::Disconnected) => return Err("LOST"),
+                Ok(message) => check(notification(&message?), "PROTOCOL")?,
+            }
+        }
+        Err("PROTOCOL")
+    }
     // No public method accepts an arbitrary ID, nor can callers omit it.
-    pub fn consume(
+    pub(crate) fn prepare_consume(
         &mut self,
         c: &Credit,
         expected: &Value,
         key: Uuid,
-        timeout: u64,
-        permit: File,
-    ) -> R<Outcome> {
-        if let Some(verified) = &self.verified {
-            verified.unchanged()?;
-        }
+    ) -> R<PendingWrite<'_>> {
         check(
             c.target == *expected
                 && !c.id.trim().is_empty()
@@ -352,11 +380,18 @@ impl Server {
                 && key.get_version_num() == 4,
             "TARGET",
         )?;
-        self.send(
+        let line = self.request(
             CONSUME_METHOD,
             json!({"creditId":c.id,"idempotencyKey":key.to_string()}),
-        )?;
-        drop(permit);
+        );
+        if let Some(verified) = &self.verified {
+            verified.unchanged()?;
+        }
+        self.check_connection()?;
+        let input = self.child.stdin.as_mut().ok_or("LOST")?;
+        Ok(PendingWrite { input, line })
+    }
+    pub(crate) fn receive_consume(&mut self, timeout: u64) -> R<Outcome> {
         let r = self.receive(CONSUME_METHOD, timeout)?;
         Outcome::parse(&r)
     }
@@ -458,10 +493,14 @@ mod tests {
         assert!(s.list(Some(&a)).is_ok());
         let c = &v[0];
         let k = Uuid::new_v4();
-        assert_eq!(
-            s.consume(c, &Value::Null, k, 50, tempfile::tempfile().unwrap()),
-            Err("TARGET")
-        );
+        assert_eq!(s.prepare_consume(c, &Value::Null, k).err(), Some("TARGET"));
+        // Refusing final approval after serialization must not reach the pipe.
+        drop(s.prepare_consume(c, &c.target, k).unwrap());
+        let send = |s: &mut Server| {
+            s.prepare_consume(c, &c.target, k)?
+                .write(tempfile::tempfile().unwrap())?;
+            s.receive_consume(300)
+        };
         for result in [
             Err("LOST"),
             Ok(Outcome::Empty),
@@ -470,16 +509,43 @@ mod tests {
             Ok(Outcome::Denied),
             Err("OUTCOME"),
         ] {
-            assert_eq!(
-                s.consume(c, &c.target, k, 300, tempfile::tempfile().unwrap()),
-                result
-            );
+            assert_eq!(send(&mut s), result);
         }
         let mut s = fake(&[("FAKE_EOF_ON_CONSUME", "1")]);
-        assert_eq!(
-            s.consume(c, &c.target, k, 300, tempfile::tempfile().unwrap()),
-            Err("LOST")
-        )
+        assert_eq!(send(&mut s), Err("LOST"));
+        s.child.wait().unwrap();
+        assert_eq!(s.prepare_consume(c, &c.target, k).err(), Some("LOST"));
+        let mut s = fake(&[]);
+        drop(s.child.stdin.take());
+        assert_eq!(s.prepare_consume(c, &c.target, k).err(), Some("LOST"));
+    }
+    #[test]
+    fn closed_reply_pipe_or_stale_reply_refuses_the_first_write() {
+        let mut s = fake(&[]);
+        let (_, rows) = s.list(None).unwrap();
+        let c = &rows[0];
+        for stale in [false, true] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            s.rx = rx;
+            tx.send(Ok(json!({"method":"notification"}))).unwrap();
+            if stale {
+                tx.send(Ok(json!({"id":s.id,"result":{}}))).unwrap();
+            }
+            drop(tx);
+            assert_eq!(
+                s.prepare_consume(c, &c.target, Uuid::new_v4()).err(),
+                Some(if stale { "PROTOCOL" } else { "LOST" })
+            );
+        }
+    }
+    #[test]
+    fn a_failed_write_including_a_partial_line_is_lost() {
+        for capacity in [0, 1, 4] {
+            let mut bytes = [0; 4];
+            let mut output = &mut bytes[..capacity];
+            assert_eq!(write_line(&mut output, b"test\n"), Err("LOST"));
+            assert_eq!(&bytes[..capacity], &b"test"[..capacity]);
+        }
     }
     #[test]
     fn enrollment_rereads_both_endpoints() {

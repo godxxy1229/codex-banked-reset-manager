@@ -1,4 +1,4 @@
-# Windows native manager · v3.0.0-beta.12
+# Windows native manager · v3.0.0-beta.13
 
 The same x64 executable is the installer, manager, tray and scheduled guard.
 The window is optional. There is no UI startup task, permanent Codex process,
@@ -14,7 +14,8 @@ Windows manages the title bar, system menu, borders and caption buttons.
 The executable embeds a monochrome reset clock icon in 11 sizes from 16 to 256 px.
 Details expands or collapses over about 140 ms using the native window frame.
 It switches immediately with animations disabled, high contrast or no DWM composition.
-When the work area is short, only the lower part of Details scrolls. Use
+When space is limited, the lower part of Details scrolls. In a very short
+work area the entire client area scrolls to keep focused actions visible. Use
 the wheel, Page Up, Page Down or Tab. When scrolling moves a focused action
 out of view, focus moves to a visible button. Enter and Space cannot activate
 a hidden action. Setup and Details expose their text to screen readers.
@@ -31,7 +32,10 @@ The tray keeps **Paused** visible after a successful check. If a pause fails,
 the manager reads the policy again and shows whether automatic use is still on,
 paused with a reservation to check, or unconfirmed. Selecting an existing
 warning opens Details. When the window is hidden, a failed direct command
-can request one silent alert. The tray menu keeps the failure and retry
+can request one silent alert. A final failed or uncertain reservation gets
+at most one notice per job and outcome in this session, even if another
+result intervenes. A visible window acknowledges the result silently.
+The tray menu keeps the failure and retry
 action visible. Routine checks and successful commands stay quiet.
 Restoring the window also checks that the title bar is reachable. The tray
 reuses a surviving icon after a display change.
@@ -55,7 +59,9 @@ delay hint appears after two missed 30-minute intervals with a known last
 success. Login and resume allow another interval. Delays do not trigger a
 notification. A current reservation keeps its scheduled time visible.
 The status command and window check the named sync and reset tasks for an
-active reservation. The optional `syncState` and `consumeState` fields report
+active reservation. With automatic use enabled and no reservation, the
+manager checks the named sync task alone. A missing or disabled sync task
+points to setup. An unreadable task calls for another check. The optional `syncState` and `consumeState` fields report
 `ready`, `disabled`, `missing` or `unknown`. A missing or disabled reset task
 shows **Check reservation**. Pause automatic use and check setup before
 starting it again. A file-only restore leaves the scheduler unchanged.
@@ -80,7 +86,9 @@ cleanup can retire the unsent job, including a verified PREPARED record left
 by interrupted registration. A background sync cannot authorize this.
 Check why an executable was removed before restoring it. **Restore app file**
 requires the recorded SHA-256 and restores only the missing file. Local
-backups retain the current and previous builds. Existing enabled tasks may
+backups retain the current and previous builds. Before reporting a successful
+switch, setup checks the reservation again by name and in the task list.
+Removal verifies the sync task is gone with both reads. Existing enabled tasks may
 run again as soon as the file is restored. This operation does not create,
 enable or repair any task. Reopen setup for a separate update or task repair.
 New update backups record both executable digests before switching tasks.
@@ -100,6 +108,13 @@ item must expire first, `WAITING_FOR_PREVIOUS` and
 the last observed inventory. Check the usage history first if the result is
 unconfirmed. A new reservation needs 18 min 45 s on Windows or 15 min 45 s
 on Linux before expiry.
+
+During setup and sync, the Windows manager checks older pre-dispatch
+removals that a pause in beta 12 could leave without a policy reference.
+A matching account, manifest filename, task, target, schedule and terminal
+record restore the missing ID to the quarantine list. A later change of
+expiry cannot authorize that ID again. Existing records keep their original
+restrictions. No additional history scan runs on a normal sync.
 
 An existing Windows reservation keeps its task ID and trigger when a CLI
 update replaces the old executable. The manager must verify the replacement
@@ -126,6 +141,14 @@ The status becomes `verifying` while the reservation can still run.
 The guard rechecks the timer, service and process identity before proceeding.
 An actual mismatch still blocks dispatch. With no successful verification
 before the cutoff, no request is sent.
+
+The Linux installer checks the service, wrapper, policy and any surviving
+timer before choosing an installation root. Empty XDG variables use their
+defaults. If these locations disagree, resolve the original installation
+before updating. An active reservation retains its pinned guard until it
+finishes or the user cancels it. Stopped jobs that failed account, inventory
+or task checks before sending require an explicit `enable` after correction,
+expiry, verified absence and verification of the original account and units.
 
 The Linux installer stages bootstrap in a private directory. Before applying
 changes it reacquires the locks and compares policy, reservation, files and
@@ -179,6 +202,19 @@ deadline.
   with delays of 1, 2, 4, 8 and up to 15 seconds. The cutoff and a monotonic
   540-second limit bound the wait. The user timer still fires only once.
 
+The manager records successful and confirmed pre-send removals before
+releasing the old reservation. If a handled ID reappears, it blocks dispatch
+even when its expiration changed. A fresh, complete inventory must establish
+absence before scheduling can continue. Incomplete responses cannot prove
+absence. Both parsers run the fixtures in `tests/credit_contract.json`.
+
+The first Windows attempt reuses the history verification from preparation.
+The last check and checks on retries still read fresh data. Both platforms
+recheck consent, the CLI and time at the write boundary. A proven local
+refusal before the first byte is distinct from an ambiguous write. The
+two replay delays of 2 and 4 seconds run from the preceding response or
+failure, including any time spent rechecking the clock.
+
 ## Build and test
 
 From the repository root on x64 Windows with a recent stable MSVC Rust toolchain,
@@ -214,11 +250,23 @@ To package an unsigned Windows build with local paths remapped, run
 `pwsh -File .\native\package.ps1` from the repository root. The EXE
 and SHA256SUMS.txt are written to `dist/`. Packaging links the MSVC runtime
 statically and rejects references to redistributable runtime DLLs.
+Packaging reads Cargo's executable artifact for the chosen target directory,
+compares the packaged SHA-256 to it and checks `--version` against the package
+metadata. The application manifest opts in to long paths. The CLI check
+covers a path longer than 260 UTF-16 code units in addition to the default path.
 
 The Windows 11 ARM64 CI job downloads that same x64 artifact. It checks the
 checksum, process architecture, preview controls, and CLI discovery against
-unsigned placeholders. On an x64 development PC, run
+unsigned placeholders. On a clean Windows 10 or 11 x64 test image, run
 `pwsh -File tests/ci_windows_arm.ps1 -HostArchitecture X64` for a baseline.
+The x64 check reads the PE type and checks the running process with
+[IsWow64Process](https://learn.microsoft.com/en-us/windows/win32/api/wow64apiset/nf-wow64apiset-iswow64process).
+It can identify an older x64 host even without
+[IsWow64Process2](https://learn.microsoft.com/en-us/windows/win32/api/wow64apiset/nf-wow64apiset-iswow64process2).
+The emulation check still requires the [Windows 11 machine information API](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/ns-processthreadsapi-process_machine_information).
+For release qualification record the OS build, check the signed CLI, try
+Details at 125% and 200%, and run the isolated recovery tests on that image.
+A passing Windows 11 check does not certify Windows 10.
 Add `-MeasureDetails` for a one-minute check of the packaged EXE on an
 isolated desktop. It compares GDI and USER counts after 20 and 220 toggles.
 Each Windows runner also runs `tests/ci_signed_cli.ps1 -Version All` with
@@ -252,6 +300,14 @@ These create temporary timers with unique names and use stub services.
 CI adds `--require-systemd 5` and requires the missing-Python service test
 to run. A skipped required check blocks packaging.
 
+Linux CI includes CPython 3.11 and 3.14 on x64 and ARM64. The separate
+online release check pairs CPython 3.11 with npm 11.12.0 and CPython 3.14
+with npm 12.2.3 under Node.js 24 on both architectures. For example,
+run `python3 -I -B tests/ci_linux_cli.py --arch arm64 --npm 11.12.0` as a
+non-root user. This verifies the same three CLI versions as Windows in
+disposable prefixes. Each version needs room for the package, the independent
+verification copy and both caches. No sign-in or scheduled task is used.
+
 ## Installation and commands
 
 Compare the downloaded EXE with the release checksum before running it.
@@ -271,9 +327,21 @@ $p = Get-Content -Raw "$root\state\policy.json" | ConvertFrom-Json
 $app = Join-Path $root "runners\CodexResetManager-$($p.nativeSha256).exe"
 & $app status --json | Out-String
 & $app doctor | Out-String
+& $app storage | ConvertFrom-Json
 # Only if reservationStatus is SCHEDULED:
 & $app run --manifest $p.currentJob.manifestPath | Out-String
 ```
+
+The read-only `storage` command counts runner executables and bytes. It
+estimates `reclaimableBytes` only for archived packages matching known
+published digests. It excludes active and backup builds, referenced files,
+hard links and running copies. Unverifiable history or task state can yield
+`null` with an `unavailableReason`. No background scan or deletion occurs.
+
+The manager caps individual reservation manifests at 256 KiB. Larger
+manifests block automatic use for review. The limit does not truncate
+backups or policies. The combined application logs retain up to 90 days
+and 2,000,000 bytes. Scheduler journals and reservation history are separate.
 
 The commands above never consume a reset. Other installed commands: `ui`,
 `enable`, `pause`, `check`, `sync --scheduled`, and `uninstall`.

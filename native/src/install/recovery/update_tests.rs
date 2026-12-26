@@ -19,6 +19,9 @@ pub(super) struct Fake {
     fails: Cell<usize>,
     /// The process ends before or after the call with this number.
     ends: Cell<Option<(usize, bool)>>,
+    /// A task can disappear from just one of the two scheduler views.
+    omit_sync: Cell<bool>,
+    omit_lookup: Cell<bool>,
 }
 impl Fake {
     pub(super) fn set(&self, name: &str, xml: &str, enabled: bool, running: bool) {
@@ -48,6 +51,7 @@ impl Scheduler for &Fake {
         let tasks = self.tasks.borrow();
         Ok(tasks
             .iter()
+            .filter(|t| !(self.omit_sync.get() && t.name == SYNC))
             .map(|t| Task {
                 name: t.name.clone(),
                 xml: t.xml.clone(),
@@ -58,9 +62,17 @@ impl Scheduler for &Fake {
     }
     fn get(&self, name: &str) -> R<Task> {
         check(self.broken.get() != "get", "TASK")?;
-        self.list()?
-            .into_iter()
+        check(!self.omit_lookup.get(), "MISSING_TASK")?;
+        self.tasks
+            .borrow()
+            .iter()
             .find(|t| t.name == name)
+            .map(|t| Task {
+                name: t.name.clone(),
+                xml: t.xml.clone(),
+                enabled: t.enabled,
+                running: t.running,
+            })
             .ok_or("MISSING_TASK")
     }
     fn register(&self, name: &str, xml: &str) -> R<()> {
@@ -78,8 +90,14 @@ impl Scheduler for &Fake {
         })
     }
     fn delete(&self, name: &str) -> R<()> {
-        self.call("delete", name, || {
-            self.tasks.borrow_mut().retain(|t| t.name != name)
+        self.call("delete", name, || match self.broken.get() {
+            "noop" => (),
+            "hidden" => self.omit_sync.set(true),
+            "unreadable" => {
+                self.tasks.borrow_mut().retain(|t| t.name != name);
+                self.broken.set("get");
+            }
+            _ => self.tasks.borrow_mut().retain(|t| t.name != name),
         })
     }
     fn shortcut(&self, bin: &Path, link: &Path) -> R<()> {
@@ -1263,6 +1281,225 @@ fn a_backup_only_excuses_the_sync_task() {
 }
 
 #[test]
+fn legacy_first_binding_can_only_restore_the_verified_paused_policy() {
+    for (bound, step, after) in [
+        (true, 1, false),
+        (false, 1, false),
+        (false, 1, true),
+        (false, 2, true),
+    ] {
+        isolated(|| {
+            let fake = Fake::default();
+            let account = digest(b"mock account");
+            let directory = root().unwrap();
+            let script = directory
+                .join("runners")
+                .join(format!("codex_reset_manager-{}.py", digest(b"mock script")));
+            fs::write(&script, b"mock script").unwrap();
+            let arg = string(&script).unwrap().replace('&', "&amp;");
+            let sync = xml(&directory.join("pythonw.exe"), None).unwrap().replacen(
+                "<Arguments>sync --scheduled",
+                &format!("<Arguments>\"{arg}\" sync --scheduled"),
+                1,
+            );
+            fake.set(SYNC, &sync, true, false);
+            fs::write(shortcut().unwrap(), b"old shortcut").unwrap();
+            let mut old = blank();
+            old["schemaVersion"] = json!(1);
+            old["updatedAtUtc"] = old["createdAtUtc"].clone();
+            old["lastSyncAtUtc"] = Value::Null;
+            old["runtimeGuard"] = json!(directory.join("runners/mock-guard.py"));
+            old["runtimeInstaller"] = json!(directory.join("installers/mock.ps1"));
+            old["approvedCli"] = Value::Null;
+            if bound {
+                old["accountEmailSha256"] = json!(account);
+            }
+            save(&policy().unwrap(), &old).unwrap();
+            let bin = runtime(&digest(b"new placeholder")).unwrap();
+            fs::write(&bin, b"new placeholder").unwrap();
+            let mut p = previous().unwrap();
+            let list = checked_list(&&fake, None).unwrap();
+            assert_eq!(admit(&list, &mut p, None, true), Ok(Ready));
+            let found = Found {
+                account: account.clone(),
+                pin: json!({"codexExe":"mock", "codexVersion":"mock", "codexHome":"mock",
+                            "codexSha256":digest(b"mock CLI")}),
+                time: "synchronized",
+                at: &|| Ok(now()),
+            };
+            fake.ends.set(Some((step, after)));
+            assert!(
+                catch_unwind(AssertUnwindSafe(|| {
+                    switch(&&fake, &list, p, None, &bin, found)
+                }))
+                .is_err()
+            );
+            fake.ends.set(None);
+            assert_eq!(fake.calls.borrow().len(), step);
+            let live = previous().unwrap();
+            assert_eq!(live["accountEmailSha256"], account);
+            assert_eq!(live["enabled"], false);
+            assert_eq!(binding(&live).unwrap(), bin);
+            let plan = Plan::read().unwrap();
+            assert_eq!(plan.policy, old);
+            for (key, value) in [
+                ("accountEmailSha256", json!(digest(b"another"))),
+                ("enabled", json!(true)),
+                ("currentJob", json!({"jobId":"other"})),
+                ("lastResult", json!({"state":"INDETERMINATE"})),
+            ] {
+                let mut changed = live.clone();
+                changed[key] = value;
+                save(&policy().unwrap(), &changed).unwrap();
+                assert_eq!(plan.validate(&&fake), Err("RECOVERY_CHANGED"), "{key}");
+                assert_eq!(previous().unwrap(), changed);
+            }
+            save(&policy().unwrap(), &live).unwrap();
+            if !bound {
+                let mut unproven = plan.snapshot.clone();
+                unproven
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("firstBindingSha256");
+                let dir = backup_dir(&plan.snapshot).unwrap();
+                super::tests::publish(&dir, &unproven);
+                assert_eq!(
+                    Plan::read().unwrap().validate(&&fake),
+                    Err("RECOVERY_CHANGED")
+                );
+                super::tests::publish(&dir, &plan.snapshot);
+            }
+            plan.apply(&&fake, |_| Ok(now())).unwrap();
+            assert_eq!(previous().unwrap(), old);
+            assert_eq!((&fake).get(SYNC).unwrap().xml, sync);
+            assert_eq!(fs::read(shortcut().unwrap()).unwrap(), b"old shortcut");
+            assert!(!marker().unwrap().exists());
+        });
+    }
+}
+
+#[test]
+fn a_single_start_upgrades_to_repeating_and_reinstallation_keeps_the_reservation() {
+    isolated(|| {
+        let host = Host::new(Ready);
+        let args = (host.job.path.as_path(), host.job.t);
+        let old = crate::tasks::beta7_xml(&host.old, args).unwrap();
+        host.fake.set(&host.job.name, &old, true, false);
+        for _ in 0..2 {
+            assert_eq!(host.update(), Ok(Ready));
+            host.assert_updated(true);
+            let task = (&host.fake).get(&host.job.name).unwrap();
+            task.verify(&host.next, Some(args), None).unwrap();
+            assert!(task.verify_beta7(&host.next, args).is_err());
+        }
+    });
+}
+
+#[test]
+fn update_rechecks_the_new_reservation_before_finishing() {
+    for change in [
+        "missing", "disabled", "single", "command", "running", "lookup", "sent",
+    ] {
+        isolated(|| {
+            let host = Host::new(Ready);
+            let before = host.world();
+            let mut p = previous().unwrap();
+            let job = Job::from(&p).unwrap().unwrap();
+            let list = checked_list(&&host.fake, Some(&job)).unwrap();
+            assert_eq!(admit(&list, &mut p, Some(&job), true), Ok(Ready));
+            let fired = Cell::new(false);
+            let at = || -> R<i64> {
+                if !fired.replace(true) {
+                    let name = &host.job.name;
+                    let task = (&host.fake).get(name)?;
+                    let args = (host.job.path.as_path(), host.job.t);
+                    task.verify(&host.next, Some(args), None)?;
+                    match change {
+                        "missing" => host.fake.tasks.borrow_mut().retain(|t| t.name != *name),
+                        "disabled" => host.fake.set(name, &switched_off(&task.xml), false, false),
+                        "single" => host.fake.set(
+                            name,
+                            &crate::tasks::beta7_xml(&host.next, args)?,
+                            true,
+                            false,
+                        ),
+                        "command" => host.fake.set(
+                            name,
+                            &task.xml.replace("--live", "--changed"),
+                            true,
+                            false,
+                        ),
+                        "running" => host.fake.set(name, &task.xml, true, true),
+                        "lookup" => host.fake.omit_lookup.set(true),
+                        "sent" => {
+                            let mut changed = read(&host.job.path)?;
+                            changed["execution"]["phase"] = json!("postDispatch");
+                            save(&host.job.path, &changed)?;
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+                Ok(now())
+            };
+            let found = Found {
+                account: text(&p, "accountEmailSha256").unwrap().to_owned(),
+                pin: p["approvedCli"].clone(),
+                time: "synchronized",
+                at: &at,
+            };
+            let result = switch(&&host.fake, &list, p, Some(job), &host.next, found);
+            assert!(fired.get() && result.is_err(), "{change}");
+            if !marker().unwrap().exists() {
+                assert_eq!(host.world(), before);
+            }
+            if matches!(change, "command" | "single" | "running" | "sent") {
+                assert!(marker().unwrap().exists(), "{change}");
+                assert_eq!(host.fake.calls.borrow().len(), 4);
+            }
+        });
+    }
+}
+
+#[test]
+fn removal_needs_consistent_enumeration_and_direct_lookup() {
+    for case in ["missing", "hidden", "lookup"] {
+        isolated(|| {
+            let host = Host::new(if case == "missing" { Missing } else { Ready });
+            host.pause();
+            match case {
+                "missing" => host.fake.broken.set("get"),
+                "hidden" => host.fake.omit_sync.set(true),
+                _ => host.fake.omit_lookup.set(true),
+            }
+            let before = host.world();
+            assert_eq!(remove(&&host.fake, previous().unwrap()), Err("TASK"));
+            assert_eq!(host.world(), before);
+            assert!(host.fake.calls.borrow().is_empty());
+            assert!(!marker().unwrap().exists());
+        });
+    }
+}
+
+#[test]
+fn successful_delete_is_not_enough_to_finish_removal() {
+    for failure in ["noop", "hidden", "unreadable"] {
+        isolated(|| {
+            let host = Host::new(Ready);
+            host.pause();
+            host.fake.broken.set(failure);
+            let before = host.world();
+            assert!(
+                remove(&&host.fake, previous().unwrap()).is_err(),
+                "{failure}"
+            );
+            assert!(marker().unwrap().exists() || host.world() == before);
+            assert_eq!(previous().unwrap()["enabled"], false);
+            assert_eq!(host.world().0, before.0);
+        });
+    }
+}
+
+#[test]
 fn removal_works_without_a_sync_task() {
     for state in [Ready, Disabled, Missing] {
         isolated(|| {
@@ -1413,4 +1650,54 @@ pub(super) fn windows_repair(tasks: &Tasks, state: TaskState) {
     job.verify(tasks, &host.next).unwrap();
     assert!(job.armed() && previous().unwrap()["blocked"].is_null());
     assert_eq!(tasks.list().unwrap().len(), 2);
+}
+
+#[test]
+fn beta12_detached_pre_dispatch_removal_survives_upgrade_and_reappearance() {
+    isolated(|| {
+        let mut host = Host::new(Ready);
+        host.pause();
+        host.job
+            .finish("FAILED", crate::controller::REMOVED, false)
+            .unwrap();
+        assert!(host.job.cancel_matches());
+        let original = host.world();
+        assert_eq!(host.install_from(&host.next, true, false), Ok(Ready));
+        assert_eq!(original, host.world());
+        assert_eq!(host.update(), Ok(Ready));
+        host.assert_updated(false);
+        let mut p = previous().unwrap();
+        assert!(p["currentJob"].is_null());
+        assert_eq!(p["quarantine"][0]["reason"], crate::controller::REMOVED);
+        assert_eq!(
+            p["quarantine"][0]["absentObservedAtUtc"],
+            host.job.data["execution"]["terminalAt"]
+        );
+        for expiry in [json!(host.job.t), json!(host.job.t + 3600), Value::Null] {
+            let rows=crate::server::parse(&json!({"availableCount":1,"credits":[{"id":"fake entry","status":"available","resetType":"codexRateLimits","grantedAt":host.job.t-7210,"expiresAt":expiry}]})).unwrap();
+            assert_eq!(barrier(&mut p, &rows, now()), Err("QUARANTINE"));
+        }
+        assert_eq!(barrier(&mut p, &[], now()), Ok(false));
+        assert_eq!(host.update(), Ok(Ready));
+        assert_eq!(previous().unwrap()["quarantine"], p["quarantine"]);
+    });
+}
+#[test]
+fn interrupted_upgrade_reproduces_only_verified_old_removals() {
+    isolated(|| {
+        let host = Host::new(Ready);
+        let mut target = host.job.data["target"].clone();
+        target["creditIdSha256"] = json!(digest(b"retired"));
+        let mut old = Job::new(&previous().unwrap(), &target).unwrap();
+        old.finish("FAILED", crate::controller::REMOVED, false)
+            .unwrap();
+        host.interrupt_after_backup();
+        let plan = Plan::read().unwrap();
+        plan.validate(&&host.fake).unwrap();
+        let mut q = previous().unwrap()["quarantine"].clone();
+        assert_eq!(q[0]["creditIdSha256"], target["creditIdSha256"]);
+        q[0]["reason"] = json!("SUCCEEDED");
+        host.edit("quarantine", q);
+        assert_eq!(plan.validate(&&host.fake), Err("RECOVERY_CHANGED"));
+    });
 }

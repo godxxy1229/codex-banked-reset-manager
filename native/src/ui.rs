@@ -98,12 +98,14 @@ struct View {
     stage: &'static str,
     moving: bool,
     block_notices: std::collections::HashMap<String, Instant>,
+    // Cheap to share when cloning a view for painting or the command worker.
+    past_results: std::sync::Arc<std::collections::HashSet<String>>,
     icon: bool,
     msg: &'static str,
     failure: Option<CommandFailure>,
     taskbar: u32,
     scale: i32,
-    // Logical height the monitor allows (0 is unknown) and the Details offset.
+    // Logical height the monitor allows (0 is unknown) and the scroll offset.
     room: i32,
     scroll: i32,
     // Control that gets focus back, or 0.
@@ -200,6 +202,36 @@ impl View {
     fn cleanup_pending(&self) -> bool {
         self.data["pausePending"] == true
     }
+    fn sync_issue(&self) -> Option<&'static str> {
+        let issue = match self.data["syncState"].as_str()? {
+            "missing" => "syncMissing",
+            "disabled" => "syncDisabled",
+            "unknown" => "syncUnknown",
+            _ => return None,
+        };
+        if self.setup || !self.on() || self.data["schedule"].is_object() || self.provisional() {
+            return None;
+        }
+        // A refresh may have recorded the very same task error. Keep unrelated
+        // hard stops (account, CLI, etc.) and failed pauses in the foreground.
+        let related = |code: &str| {
+            matches!(
+                code,
+                "MISSING_TASK" | "NOT_INSTALLED" | "TASK_ACTION" | "TASK" | "SCHEDULER"
+            ) || self.data["syncError"] == code
+                || crate::guard::transient_sync_error(code)
+        };
+        if self
+            .failure
+            .is_some_and(|f| f.pausing() || !related(f.code))
+            || self.data["blocked"]
+                .as_str()
+                .is_some_and(|code| !related(code))
+        {
+            return None;
+        }
+        Some(issue)
+    }
     fn late(&self) -> bool {
         self.on()
             && matches!(
@@ -254,6 +286,7 @@ impl View {
             || self.setup
             || self.preview
             || self.data["blocked"].is_string()
+            || self.sync_issue().is_some()
             || self.elapsed()
             || self.provisional()
             || self.late()
@@ -302,9 +335,27 @@ impl View {
             format!("{day} · {}", self.t(key))
         }
     }
+    fn previous_code(&self) -> bool {
+        self.msg == "accountReady" && self.failure.is_none()
+    }
+    fn code_label(&self) -> &'static str {
+        self.t(if self.previous_code() {
+            "previousErrorCode"
+        } else {
+            "errorCode"
+        })
+    }
     fn detail_code(&self) -> Option<&str> {
         if let Some(failure) = self.failure {
             Some(failure.code)
+        } else if self.msg == "accountReady" {
+            self.data["blocked"].as_str()
+        } else if let Some(issue) = self.sync_issue() {
+            Some(match issue {
+                "syncMissing" => "MISSING_TASK",
+                "syncDisabled" => "TASK_ACTION",
+                _ => self.data["syncError"].as_str().unwrap_or("SCHEDULER"),
+            })
         } else if self.warning() {
             Some(self.effective())
         } else if !self.elapsed()
@@ -329,6 +380,8 @@ impl View {
             } else {
                 "busy"
             }
+        } else if let Some(issue) = self.sync_issue() {
+            issue
         } else if let Some(failure) = self.failure {
             if failure.pausing() {
                 self.pause_status()
@@ -391,19 +444,43 @@ impl View {
     fn provisional(&self) -> bool {
         controller::provisional(&self.data)
     }
-    fn result_notice(&self, old: &View) -> Option<&str> {
+    fn terminal_problem(&self) -> Option<&str> {
         let result = self.data["lastResult"].as_str()?;
-        if !matches!(result, "FAILED" | "INDETERMINATE")
-            || !self.on()
-            || !old.on()
-            || self.provisional()
+        (matches!(result, "FAILED" | "INDETERMINATE") && !self.provisional()).then_some(result)
+    }
+    fn result_key(&self, result: &str) -> Option<String> {
+        if let Some(id) = self.data["lastResultJobId"].as_str() {
+            return Some(id.to_owned());
+        }
+        // Older records have no job ID. Do not merge all undated results.
+        let expiry = self.data["lastResultExpiresAtUtc"].as_str()?;
+        Some(format!("{result}:{expiry}"))
+    }
+    fn replace_snapshot(&mut self, data: Value) {
+        // Retain the outgoing terminal observation even when the window was
+        // visible, or it was the initial snapshot. Enrollment can roll back.
+        if let Some(key) = self.terminal_problem().and_then(|r| self.result_key(r))
+            && !self.past_results.contains(&key)
+        {
+            std::sync::Arc::make_mut(&mut self.past_results).insert(key);
+        }
+        self.data = data;
+    }
+    fn result_notice(&self, old: &View) -> Option<&str> {
+        let result = self.terminal_problem()?;
+        // Disabling the policy does not recall an already dispatched request.
+        if !(old.on() || old.cleanup_pending() || old.provisional())
+            || !self.data["enabled"].is_boolean()
+            || (result == "FAILED" && self.data["lastFailureCode"] == "CANCELLED")
+            || self
+                .result_key(result)
+                .is_some_and(|key| self.past_results.contains(&key))
         {
             return None;
         }
         // A watcher can see just the final write. The job ID survives retirement.
         // For older records the expiry is the best available identifier.
-        if old.provisional() || !matches!(val(&old.data, "lastResult"), "FAILED" | "INDETERMINATE")
-        {
+        if old.terminal_problem().is_none() {
             return Some(result);
         }
         let same_job = match (
@@ -446,7 +523,16 @@ impl View {
             "delayed" if self.previous_problem() || self.removed() => {
                 format!("{} · {}", self.t("delayed"), self.check_label())
             }
+            "off" if self.terminal_problem() == Some("INDETERMINATE") => {
+                self.t("pausedTitle").into()
+            }
             "off" => self.t("resumeHint").into(),
+            "accountReady" => self.t("pausedTitle").into(),
+            "syncMissing" | "syncDisabled" | "syncUnknown"
+                if self.terminal_problem() == Some("INDETERMINATE") =>
+            {
+                self.t("historyFirst").into()
+            }
             "ok" if !self.setup && !self.on() => self.t("pausedTitle").into(),
             "PAUSE_PENDING" => self.t("pausedTitle").into(),
             "waiting"
@@ -494,6 +580,10 @@ impl View {
             (self.t("cleanupTitle"), self.cleanup_hint().into())
         } else if key == "pausing" {
             (self.t(key), String::new())
+        } else if key == "accountReady" {
+            (self.t(key), self.t("accountStart").into())
+        } else if matches!(key, "ACCOUNT" | "LOGIN") && self.data["enabled"] == false {
+            (self.t(key), self.t("accountVerify").into())
         } else if key == "ok" && self.data["enabled"] == false && !self.previous_problem() {
             (self.t("ok"), self.t("resumeHint").into())
         } else if matches!(key, controller::TOO_LATE | controller::WAITING_FOR_PREVIOUS) {
@@ -536,13 +626,17 @@ impl View {
             (self.t("pending"), self.t("auto").into())
         } else if self.previous_problem() {
             (
-                self.t(if !self.on() {
-                    "pausedTitle"
-                } else if self.data["lastResult"] == "INDETERMINATE" {
-                    "checkHistory"
-                } else {
-                    "waiting"
-                }),
+                self.t(
+                    if !self.on() && self.data["lastResult"] == "INDETERMINATE" {
+                        "historyFirst"
+                    } else if !self.on() {
+                        "pausedTitle"
+                    } else if self.data["lastResult"] == "INDETERMINATE" {
+                        "checkHistory"
+                    } else {
+                        "waiting"
+                    },
+                ),
                 self.previous_hint(),
             )
         } else if self.on() {
@@ -552,6 +646,9 @@ impl View {
         }
     }
     fn cleanup_hint(&self) -> &'static str {
+        if self.terminal_problem() == Some("INDETERMINATE") {
+            return self.t("historyFirst");
+        }
         let code = self
             .failure
             .map_or_else(|| val(&self.data, "blocked"), |f| f.code);
@@ -579,6 +676,8 @@ impl View {
         } else if key == "TASK_ACTION" {
             // A different command cannot be repaired from setup.
             key
+        } else if matches!(key, "ACCOUNT" | "LOGIN") {
+            self.t("accountSetup")
         } else if self.warning() {
             next_step(self.l, key).unwrap_or(key)
         } else if self.runner_note().is_some() {
@@ -657,6 +756,7 @@ impl View {
             && !matches!(
                 self.effective(),
                 "ok" | "ready"
+                    | "accountReady"
                     | "unlisted"
                     | "delayed"
                     | "waiting"
@@ -675,14 +775,17 @@ impl View {
             )
     }
     fn emphasized(&self, id: u32) -> bool {
-        if self.setup
+        if matches!(self.effective(), "syncMissing" | "syncDisabled") {
+            // Repair is in setup. Neither manager button performs it.
+            false
+        } else if self.setup
             || (self.on() && matches!(self.effective(), "CONSUME_MISSING" | "CONSUME_DISABLED"))
         {
             id == 2
         } else if self.warning() || self.cleanup_pending() || self.effective() == "delayed" {
             id == 1
         } else {
-            !self.on() && id == 2
+            !self.on() && self.terminal_problem() != Some("INDETERMINATE") && id == 2
         }
     }
     fn height(&self) -> i32 {
@@ -692,21 +795,25 @@ impl View {
     fn showing_details(&self) -> bool {
         self.details || self.slide.is_some()
     }
-    fn target(&self) -> i32 {
+    fn content_height(&self) -> i32 {
         if self.setup {
             200
         } else if self.details {
-            if self.room > 0 {
-                EXPANDED.min(self.room)
-            } else {
-                EXPANDED
-            }
+            EXPANDED
         } else {
             COMPACT
         }
     }
+    fn target(&self) -> i32 {
+        if self.room > 0 {
+            self.content_height().min(self.room)
+        } else {
+            self.content_height()
+        }
+    }
     fn px(&self, x: i32) -> i32 {
-        (x * self.scale + 48) / 96
+        // Scrolled controls can have negative origins.
+        (x * self.scale + 48).div_euclid(96)
     }
     fn rect(&self, x: i32, y: i32, w: i32, h: i32) -> RECT {
         RECT {
@@ -748,6 +855,9 @@ impl View {
             tip.push_str(&format!(" · {}", self.t("unlisted")));
         } else if self.previous_problem() && !self.busy {
             tip.push_str(&format!(" · {}", self.previous_hint()));
+            if self.sync_issue().is_some() && self.data["lastResult"] == "INDETERMINATE" {
+                tip.push_str(&format!(" · {}", self.t("historyFirst")));
+            }
         }
         tip
     }
@@ -955,7 +1065,7 @@ unsafe fn dot(dc: HDC, s: &View, x: i32, y: i32, fg: u32, bg: u32) {
     }
 }
 fn strip(s: &View) -> RECT {
-    s.rect(18, 178, 416, 3)
+    s.rect(18, 178 - s.header_offset(), 416, 3)
 }
 // A moving segment signals activity, never a fabricated percentage.
 fn segment(ms: u128) -> i32 {
@@ -1011,10 +1121,12 @@ unsafe fn paint_client(hwnd: HWND, s: &View, dst: HDC, dirty: RECT, c: Colors) {
     let bg = CreateSolidBrush(c.bg);
     FillRect(dc, &r, bg);
     DeleteObject(bg);
+    let header = s.header_offset();
+    let rect = |x, y, w, h| s.rect(x, y - header, w, h);
     let txt = |x, y, w, h, v: &str, size, bold, col, align| {
-        label(dc, s.rect(x, y, w, h), v, s.px(size), bold, col, align)
+        label(dc, rect(x, y, w, h), v, s.px(size), bold, col, align)
     };
-    let block = |x, y, w, h, col| shape(dc, s.rect(x, y, w, h), col, col, s.px(h), PS_SOLID);
+    let block = |x, y, w, h, col| shape(dc, rect(x, y, w, h), col, col, s.px(h), PS_SOLID);
     let key = s.effective();
     let warn = s.warning();
     // Setup text belongs to the status control, see draw_control.
@@ -1070,10 +1182,10 @@ unsafe fn paint_client(hwnd: HWND, s: &View, dst: HDC, dirty: RECT, c: Colors) {
         }
         if s.showing_details() {
             let top = s.detail_top();
-            let offset = s.detail_offset();
+            let offset = s.detail_offset() - header;
             block(22, top - 1, 408, 1, c.line);
             let saved = SaveDC(dc);
-            IntersectClipRect(dc, 0, s.px(top), r.right, r.bottom);
+            IntersectClipRect(dc, 0, s.px(top - header), r.right, r.bottom);
             for (idx, (k, v)) in s.detail_rows().iter().enumerate() {
                 let y = 261 + idx as i32 * 25 - offset;
                 if scheduled
@@ -1089,8 +1201,9 @@ unsafe fn paint_client(hwnd: HWND, s: &View, dst: HDC, dirty: RECT, c: Colors) {
             }
             if let Some(code) = s.detail_code() {
                 let y = 361 - offset;
-                txt(26, y, 142, 24, s.t("errorCode"), 14, false, c.sub, 0);
-                txt(172, y, 254, 24, code, 14, true, c.warn, DT_RIGHT);
+                txt(26, y, 142, 24, s.code_label(), 14, false, c.sub, 0);
+                let color = if s.previous_code() { c.sub } else { c.warn };
+                txt(172, y, 254, 24, code, 14, true, color, DT_RIGHT);
             }
             RestoreDC(dc, saved);
         }
@@ -1228,7 +1341,7 @@ unsafe fn resize(h: HWND, s: &View, work: Option<RECT>) {
     // A notification can reopen an already expanded window at the taskbar.
     // Check its position even if the frame has exactly the requested size.
     let y = work
-        .filter(|_| s.details && !s.setup)
+        .filter(|_| (s.details && !s.setup) || s.whole_page())
         .map_or(bounds.top, |area| access::fit_top(bounds.top, height, area));
     if bounds.top == y
         && bounds.right - bounds.left == width
@@ -1273,31 +1386,33 @@ unsafe fn fit_window(h: HWND) {
     access::reveal(h);
 }
 unsafe fn layout_controls(h: HWND, mode: Layout) {
-    let first = match mode {
-        Layout::Refresh | Layout::Fit => 1,
-        Layout::Toggle => 3,
-        Layout::Scroll => 4,
-    };
     let scrolling = matches!(mode, Layout::Scroll);
     let s = if scrolling {
         view()
     } else {
         let work = access::work_area(h);
-        let scale = UI.with_borrow(|s| s.scale);
+        let (scale, previous) = UI.with_borrow(|s| (s.scale, s.room));
         let room = work.map_or(0, |area| access::room_in(area, scale));
         edit(|v| {
             v.room = room;
             v.clamp_scroll();
         });
         let s = view();
-        resize(h, &s, work.filter(|_| !matches!(mode, Layout::Refresh)));
+        let fit = !matches!(mode, Layout::Refresh) || (previous != room && s.whole_page());
+        resize(h, &s, work.filter(|_| fit));
         s
     };
-    let y = if s.setup { 133 } else { 191 };
+    let first = match mode {
+        Layout::Toggle if !s.whole_page() => 3,
+        Layout::Scroll if !s.whole_page() => 4,
+        _ => 1,
+    };
+    let header = s.header_offset();
+    let y = s.main_y() - header;
     let status = GetDlgItem(h, STATUS);
-    if matches!(mode, Layout::Toggle) {
+    if matches!(mode, Layout::Toggle) && !s.whole_page() {
         access::set_text(status, &s.spoken());
-    } else if !scrolling {
+    } else if !scrolling || s.whole_page() {
         let (x, y, w, ht) = if s.setup && s.runner_note().is_some() {
             (26, 5, 402, 73)
         } else if s.setup {
@@ -1305,9 +1420,11 @@ unsafe fn layout_controls(h: HWND, mode: Layout) {
         } else {
             (20, 144, 301, 31)
         };
-        MoveWindow(status, s.px(x), s.px(y), s.px(w), s.px(ht), 0);
-        update_status(h, &s);
-        ShowWindow(status, SW_SHOWNA);
+        MoveWindow(status, s.px(x), s.px(y - header), s.px(w), s.px(ht), 0);
+        if !scrolling {
+            update_status(h, &s);
+            ShowWindow(status, SW_SHOWNA);
+        }
     }
     let mut buttons = vec![
         (
@@ -1326,15 +1443,15 @@ unsafe fn layout_controls(h: HWND, mode: Layout) {
     ];
     if s.setup {
         buttons.extend([
-            (3, 18, 83, 145, 31, s.t("help")),
-            (8, 163, 83, 126, 31, s.t("guide")),
-            (6, 289, 83, 145, 31, s.t("lang")),
+            (3, 18, 83 - header, 145, 31, s.t("help")),
+            (8, 163, 83 - header, 126, 31, s.t("guide")),
+            (6, 289, 83 - header, 145, 31, s.t("lang")),
         ]);
     } else {
         buttons.push((
             3,
             321,
-            142,
+            142 - header,
             112,
             34,
             s.t(if s.details { "hide" } else { "details" }),
@@ -1397,7 +1514,7 @@ unsafe fn layout_controls(h: HWND, mode: Layout) {
         if !scrolling {
             InvalidateRect(GetDlgItem(h, 3), null(), 0);
         }
-        let start = s.detail_top() - 2;
+        let start = (s.scroll_top() - 2).max(0);
         let band = s.rect(0, start, W, EXPANDED - start);
         RedrawWindow(
             h,
@@ -1773,7 +1890,8 @@ unsafe fn toggle(h: HWND) {
     let s = view();
     let from = s.height();
     let mut composition = 0;
-    let animate = animations_enabled()
+    let animate = (s.room == 0 || s.room > COMPACT)
+        && animations_enabled()
         && !high_contrast()
         && IsWindowVisible(h) != 0
         && IsIconic(h) == 0
@@ -2428,7 +2546,7 @@ pub fn run(preview: bool) -> R<()> {
                 DispatchMessageW(&msg);
             }
             if msg.message == WM_KEYDOWN {
-                access::reveal(h);
+                access::reveal_focus(h, msg.wParam as u16 == VK_TAB);
             }
         }
     }

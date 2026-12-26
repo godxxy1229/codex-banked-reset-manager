@@ -106,6 +106,9 @@ class Clock:
     def now(self) -> float:
         return self.value
 
+    def monotonic(self) -> float:
+        return sum(self.sleeps)
+
     def sleep(self, seconds: float) -> None:
         self.sleeps.append(seconds)
         if len(self.sleeps) > 5000:
@@ -204,6 +207,11 @@ class LinuxRunCase(unittest.TestCase):
         options = {"transport_factory": server, "sleeper": clock.sleep,
                    "now_func": clock.now, "binary_observer": self.observe,
                    "time_verifier": self.verify_time, "task_verifier": self.verify_task}
+        # Do not charge real filesystem or test-runner latency to this clock.
+        if guard.time is time:
+            simulated = types.SimpleNamespace(time=time.time, sleep=time.sleep, monotonic=clock.monotonic)
+            with mock.patch.object(guard, "time", simulated):
+                return guard.run_guard(self.path, live=True, **{**options, **overrides})
         return guard.run_guard(self.path, live=True, **{**options, **overrides})
 
     def hold_lock(self) -> guard.DispatchLock:
@@ -244,7 +252,7 @@ class DispatchLockWaitTests(LinuxRunCase):
 
         self.assertEqual((result.state, result.outcome), ("SUCCEEDED", "reset"))
         self.assertEqual(seen, [[]])
-        self.assertEqual(self.checks[:3], ["cli", "task", "time"])
+        self.assertEqual(self.checks[:3], ["task", "time", "cli"])
         self.assertEqual(len(server.consumed), 1)
         self.assertGreaterEqual(clock.now(), PROCESS)
         self.assertEqual(self.event_names(),
@@ -372,7 +380,7 @@ class TransientRetryTests(LinuxRunCase):
                 self.assertEqual(self.run_live(server, clock).state, "SUCCEEDED")
                 self.assertEqual(len(server.consumed), 1)
                 self.assertEqual(server.connections, server.closed)
-                self.assertEqual(self.checks.count("cli"), failures + 1)
+                self.assertEqual(self.checks.count("cli"), server.connections)
                 self.assertEqual(self.checks.count("task"), failures + 1)
                 self.assertEqual(sum(clock.sleeps), 2 ** failures - 1)
         self.assertIn("pre-dispatch-retry", self.event_names())
@@ -477,7 +485,7 @@ class TaskQueryTimeoutTests(LinuxRunCase):
         self.answers = [self.timeout(), self.timeout()]
         self.assertEqual(self.run_live(self.server, self.clock).state, "SUCCEEDED")
         self.assertEqual((self.server.connections, len(self.server.consumed)), (1, 1))
-        self.assertEqual(self.checks[:7], ["cli", "task", "cli", "task", "cli", "task", "time"])
+        self.assertEqual(self.checks, ["task"] * 3 + ["time", "cli", "time"])
         self.assertEqual(self.clock.sleeps, [1.0, 1.0, 1.0])
         retries = [row for row in self.events() if row["event"] == "pre-dispatch-retry"]
         self.assertEqual({row["failureCode"] for row in retries},
@@ -505,7 +513,7 @@ class TaskQueryTimeoutTests(LinuxRunCase):
         retries = [(row["attempt"], row["delaySeconds"]) for row in self.events()
                    if row["event"] == "pre-dispatch-retry"]
         self.assertEqual(retries, [(1, 1), (2, 2), (1, 0.25), (2, 0.5)])
-        self.assertEqual(self.checks[:10], ["cli", "task"] * 5)
+        self.assertEqual(self.checks, ["task"] * 5 + ["time", "cli", "time"])
         self.assertEqual((self.server.connections, len(self.server.consumed)), (1, 1))
 
     def test_interleaved_timeouts_do_not_reset_or_spend_bus_retries(self) -> None:
@@ -546,7 +554,7 @@ class TaskQueryTimeoutTests(LinuxRunCase):
             self.assertEqual(self.run_live(self.server, self.clock).state, "SUCCEEDED")
         self.assertEqual([call.args[0][0] for call in query.call_args_list],
                          ["list-unit-files", "list-units"] * 3)
-        self.assertEqual(self.checks[:6], ["cli", "cli", "task", "cli", "task", "time"])
+        self.assertEqual(self.checks, ["task", "task", "time", "cli", "time"])
         self.assertEqual(self.clock.sleeps, [0.25, 0.5])
         self.assertEqual((self.server.connections, len(self.server.consumed)), (1, 1))
 
@@ -673,6 +681,80 @@ class TaskQueryTimeoutTests(LinuxRunCase):
 
 
 class ClockCorrectionTests(LinuxRunCase):
+    def test_nothing_retry_keeps_original_slot_across_a_slow_durable_update(self) -> None:
+        clock, server = Clock(EXPIRY - 32), Server([{"outcome": "nothingToReset"}, RESET])
+        update = guard._update_manifest_state
+
+        def slow_update(path, job, state, **options):
+            update(path, job, state, **options)
+            if state == "INDETERMINATE" and options.get("failure_code") == guard.FAILURE_POST_DISPATCH_NOTHING:
+                clock.sleep(2)
+
+        with mock.patch.object(guard, "_update_manifest_state", side_effect=slow_update):
+            self.assertEqual(self.run_live(server, clock).state, "SUCCEEDED")
+        self.assertEqual(clock.now(), EXPIRY - 30)
+        self.assertEqual(len(server.consumed), 2)
+        self.assertEqual(server.consumed[0], server.consumed[1])
+
+    def test_rollback_cannot_extend_the_slot_or_send_before_the_window(self) -> None:
+        for start, rollback, expected in (
+            (PROCESS, 7200, "NO_ACTION"), (PROCESS, 60, "NO_ACTION"), (PROCESS + 90, 60, "SUCCEEDED"),
+        ):
+            with self.subTest(start=start, rollback=rollback):
+                self.path = write_job(self.root)
+                clock, server = Clock(start), Server([{"outcome": "nothingToReset"}, RESET])
+
+                def sleep(seconds):
+                    clock.sleep(seconds)
+                    if len(clock.sleeps) == 1:
+                        clock.value -= rollback
+
+                simulated = types.SimpleNamespace(time=clock.now, sleep=sleep, monotonic=clock.monotonic)
+                with mock.patch.object(guard, "time", simulated):
+                    result = self.run_live(server, clock, now_func=simulated.time, sleeper=sleep)
+                self.assertEqual(result.state, expected)
+                self.assertEqual(clock.monotonic(), 15)
+                self.assertEqual(len(server.consumed), 2 if expected == "SUCCEEDED" else 1)
+                self.assertEqual(server.consumed[0], server.consumed[-1])
+
+    def test_either_clock_can_close_the_window_before_a_retry_write(self) -> None:
+        for prior, expected in ((network_down(), "INDETERMINATE"), ({"outcome": "nothingToReset"}, "NO_ACTION")):
+            for clock_name in ("monotonic", "wall"):
+                with self.subTest(expected=expected, clock=clock_name):
+                    self.path = write_job(self.root)
+                    clock, server = Clock(CUTOFF - 17), Server([prior, RESET])
+                    request = server.request
+
+                    def before_write(method, *args, **kwargs):
+                        if method == guard.CONSUME_METHOD and server.consumed:
+                            if clock_name == "wall":
+                                clock.value = CUTOFF
+                            else:
+                                clock.sleep(17 - clock.monotonic())
+                                clock.value -= 60
+                        return request(method, *args, **kwargs)
+
+                    server.request = before_write
+                    self.assertEqual(self.run_live(server, clock).state, expected)
+                    self.assertEqual(len(server.consumed), 1)
+                    self.assertEqual(self.outcome()[1], "postDispatch")
+
+    def test_lost_reply_waits_two_then_four_full_seconds_despite_wall_step(self) -> None:
+        clock = Clock(PROCESS + 90.9)
+        server = Server([network_down(), network_down(), network_down(), RESET])
+        request, times = server.request, []
+
+        def record(method, *args, **kwargs):
+            if method == guard.CONSUME_METHOD:
+                times.append(clock.monotonic())
+            return request(method, *args, **kwargs)
+
+        server.request = record
+        clock.on_sleep = lambda n: n == 1 and setattr(clock, "value", clock.value - 60)
+        self.assertEqual(self.run_live(server, clock).state, "INDETERMINATE")
+        self.assertEqual(times, [0, 2, 6])
+        self.assertTrue(all(item == server.consumed[0] for item in server.consumed))
+
     def test_correction_to_before_the_trigger_waits_for_the_window(self) -> None:
         def step_back(count: int) -> None:
             if count == 1:
@@ -752,7 +834,12 @@ class AfterFirstRequestTests(LinuxRunCase):
                     events = []
                     server = Server([network_down() for _ in range(attempt)] + [RESET])
                     server.restart = lambda: events.append("restart")
-                    clock = Clock(PROCESS, lambda n: events.append("changed" if n == attempt else "wait"))
+
+                    def change_at_replay(_count):
+                        if clock.monotonic() in (2, 6):
+                            events.append("changed" if clock.monotonic() == (2, 6)[attempt - 1] else "wait")
+
+                    clock = Clock(PROCESS, change_at_replay)
 
                     def observe_pin(manifest):
                         events.append("check")
@@ -826,7 +913,9 @@ class AfterFirstRequestTests(LinuxRunCase):
 
     def test_no_new_attempt_follows_a_request(self) -> None:
         cases = {
-            "write not started": Server([network_down(False)]),
+            # The mock has entered the write guard and recorded a request.
+            # A contradictory later flag cannot prove a local refusal.
+            "false flag after write": Server([network_down(False)]),
             "nothing to reset, then offline": Server(
                 [{"outcome": "nothingToReset"}], account=[account(), account(), network_down()]),
             "replay offline": Server([network_down()], start=[{}, network_down(False)]),
@@ -836,11 +925,11 @@ class AfterFirstRequestTests(LinuxRunCase):
             with self.subTest(name=name):
                 self.path = write_job(self.root)
                 expected = len(server.scripts[guard.CONSUME_METHOD])
-                try:
-                    self.assertEqual(self.run_live(server, Clock(PROCESS)).state, "INDETERMINATE")
-                except guard.GuardError:
-                    pass
-                self.assertEqual(self.outcome()[:2], ("INDETERMINATE", "postDispatch"))
+                # Only the read went offline after an explicit no-action reply.
+                # A write without a reply still has an unknown result.
+                final = "NO_ACTION" if name == "nothing to reset, then offline" else "INDETERMINATE"
+                self.assertEqual(self.run_live(server, Clock(PROCESS)).state, final)
+                self.assertEqual(self.outcome()[:2], (final, "postDispatch"))
                 self.assertEqual((server.connections, len(server.consumed)), (1, expected))
                 self.assertEqual(len({item["idempotencyKey"] for item in server.consumed}), 1)
         self.assertNotIn("pre-dispatch-retry", self.event_names())

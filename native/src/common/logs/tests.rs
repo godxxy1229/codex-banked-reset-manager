@@ -19,6 +19,91 @@ fn fixture() -> (tempfile::TempDir, PathBuf) {
 }
 
 #[test]
+fn ordinary_appends_keep_the_existing_files_in_place() {
+    let (base, dir) = fixture();
+    let native = dir.join(NATIVE);
+    let manager = dir.join("manager.jsonl");
+    let fresh = row(NOW - 1);
+    fs::write(&manager, &fresh).unwrap();
+    record(base.path(), "guard", "RETRY", NOW).unwrap();
+    let first = stamp(&native).unwrap().unwrap();
+    let legacy = stamp(&manager).unwrap();
+    for i in 1..=8 {
+        record(base.path(), "guard", "OK", NOW + i).unwrap();
+    }
+    assert_eq!(stamp(&manager).unwrap(), legacy);
+    assert_eq!(&stamp(&native).unwrap().unwrap()[..3], &first[..3]);
+    assert_eq!(fs::read_to_string(native).unwrap().lines().count(), 9);
+}
+
+#[test]
+fn legacy_sweeps_bound_handles_for_mixed_clean_and_over_budget_files() {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
+    fn handles() -> u32 {
+        let mut n = 0;
+        assert_ne!(
+            unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut n) },
+            0
+        );
+        n
+    }
+
+    const ROWS: usize = 2_000;
+    let fresh = row(NOW - 10);
+    let pair = row(NOW - KEEP_SECONDS - 1) + &fresh;
+    for count in [1, ROWS] {
+        let (base, dir) = fixture();
+        let paths: Vec<_> = (1..=count)
+            .map(|i| dir.join(format!("{}.jsonl", uuid::Uuid::from_u128(i as u128))))
+            .collect();
+        let seed = pair.repeat(ROWS / count);
+        for path in &paths {
+            fs::write(path, &seed).unwrap();
+        }
+        let baseline = handles();
+        let mut peak = baseline;
+        let (mixed, clean) = std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                let start = Instant::now();
+                record(base.path(), "guard", "RETRY", NOW).unwrap();
+                let mixed = start.elapsed();
+                let start = Instant::now();
+                record(base.path(), "guard", "SUCCEEDED", NOW + 1).unwrap();
+                let clean = start.elapsed();
+                let native = fs::read_to_string(dir.join(NATIVE)).unwrap();
+                assert_eq!(native.lines().count(), 2);
+                let kept = fresh.repeat(ROWS / count);
+                for path in &paths {
+                    assert_eq!(fs::read(path).unwrap(), kept.as_bytes());
+                }
+                // Force a second pass which drops just the first tied row.
+                trim(&dir, NOW + 1, native.len() + (ROWS - 1) * fresh.len()).unwrap();
+                assert_eq!(fs::read_to_string(dir.join(NATIVE)).unwrap(), native);
+                (mixed, clean)
+            });
+            while !worker.is_finished() {
+                peak = peak.max(handles());
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            worker.join().unwrap()
+        });
+        eprintln!("legacy={count} mixed={mixed:?} clean={clean:?} handles={baseline}..{peak}");
+        // Allow concurrent tests in this process. Holding even one handle
+        // per source would exceed this margin several times over.
+        assert!(peak - baseline < 512);
+        if count == ROWS {
+            assert!(!paths[0].exists());
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), ROWS);
+        } else {
+            assert_eq!(
+                fs::read_to_string(&paths[0]).unwrap(),
+                fresh.repeat(ROWS - 1)
+            );
+        }
+    }
+}
+
+#[test]
 fn locked_manager_does_not_suspend_retention_and_rejoins_on_unlock() {
     let (base, dir) = fixture();
     let native = dir.join(NATIVE);
@@ -136,20 +221,10 @@ fn unterminated_tail_cannot_swallow_a_new_event() {
     assert_eq!(serde_json::from_str::<Value>(last).unwrap()["code"], "OK");
 }
 
-#[test]
-fn mid_read_failure_cannot_evict_rows_from_another_file() {
-    let (base, dir) = fixture();
-    let manager = dir.join("manager.jsonl");
-    let native = dir.join(NATIVE);
-    let newer = row(NOW).repeat(900);
-    let older = row(NOW - 1);
-    fs::write(&manager, &newer).unwrap();
-    fs::write(&native, format!("{}{}", row(NOW - KEEP_SECONDS - 1), older)).unwrap();
-    // The handle shares reads and deletion, but a later buffer overlaps
-    // a byte-range lock. None of the preceding rows can count.
-    let held = File::open(&manager).unwrap();
+fn lock_byte(path: &Path, offset: u32) -> File {
+    let held = File::open(path).unwrap();
     let mut ov: windows_sys::Win32::System::IO::OVERLAPPED = unsafe { std::mem::zeroed() };
-    ov.Anonymous.Anonymous.Offset = 32_768;
+    ov.Anonymous.Anonymous.Offset = offset;
     assert_ne!(
         unsafe {
             LockFileEx(
@@ -163,6 +238,21 @@ fn mid_read_failure_cannot_evict_rows_from_another_file() {
         },
         0
     );
+    held
+}
+
+#[test]
+fn mid_read_failure_cannot_evict_rows_from_another_file() {
+    let (base, dir) = fixture();
+    let manager = dir.join("manager.jsonl");
+    let native = dir.join(NATIVE);
+    let newer = row(NOW).repeat(900);
+    let older = row(NOW - 1);
+    fs::write(&manager, &newer).unwrap();
+    fs::write(&native, format!("{}{}", row(NOW - KEEP_SECONDS - 1), older)).unwrap();
+    // The handle shares reads and deletion, but a later buffer overlaps
+    // a byte-range lock. None of the preceding rows can count.
+    let held = lock_byte(&manager, 32_768);
     let mut source = Source::open(manager.clone(), &[]).unwrap();
     let mut seen = 0;
     assert!(
@@ -180,6 +270,73 @@ fn mid_read_failure_cannot_evict_rows_from_another_file() {
     drop(held);
     assert_eq!(fs::read_to_string(&manager).unwrap(), newer);
     record(base.path(), "sync", "OK", NOW).unwrap();
+}
+
+#[test]
+fn failed_reread_discards_the_partial_replacement() {
+    let (_base, dir) = fixture();
+    let file = dir.join("manager.jsonl");
+    let data = row(NOW - KEEP_SECONDS - 1) + &row(NOW).repeat(900);
+    fs::write(&file, &data).unwrap();
+    let scanned = Scanned::inspect(file.clone(), NOW, MAX_BYTES, &mut Budget::default()).unwrap();
+    let held = lock_byte(&file, 32_768);
+    assert_eq!(scanned.apply(NOW, MAX_BYTES, i64::MIN, &mut 0), Err("LOG"));
+    drop(held);
+    assert_eq!(fs::read_to_string(file).unwrap(), data);
+    assert_eq!(fs::read_dir(dir).unwrap().count(), 1);
+}
+
+#[test]
+fn a_failed_native_append_never_prunes_legacy_for_the_missing_event() {
+    let (_base, dir) = fixture();
+    let file = dir.join(NATIVE);
+    let manager = dir.join("manager.jsonl");
+    let current = row(NOW - 1);
+    let prior = row(NOW - KEEP_SECONDS - 1) + &row(NOW - 2);
+    fs::write(&file, &current).unwrap();
+    fs::write(&manager, &prior).unwrap();
+    let held = lock_byte(&file, current.len() as u32);
+    for limit in [MAX_BYTES, 2 * current.len()] {
+        assert_eq!(
+            maintain(&dir, NOW, limit, row(NOW).as_bytes()),
+            Err("WRITE")
+        );
+        assert_eq!(fs::read_to_string(&manager).unwrap(), prior);
+    }
+    drop(held);
+    assert_eq!(fs::read_to_string(file).unwrap(), current);
+    assert_eq!(fs::read_dir(dir).unwrap().count(), 2);
+}
+
+#[test]
+fn rechecking_legacy_rejects_changes_before_replacing_or_deleting() {
+    let (base, dir) = fixture();
+    let file = dir.join("manager.jsonl");
+    for replace in [false, true] {
+        let mut data = row(NOW - KEEP_SECONDS - 1);
+        if replace {
+            data.push_str(&row(NOW));
+        }
+        fs::write(&file, &data).unwrap();
+        let time = fs::metadata(&file).unwrap().modified().unwrap();
+        let scanned =
+            Scanned::inspect(file.clone(), NOW, MAX_BYTES, &mut Budget::default()).unwrap();
+        let changed = data.replace("테스트", "new value");
+        assert_eq!(changed.len(), data.len());
+        if replace {
+            fs::rename(&file, base.path().join("original")).unwrap();
+        }
+        fs::write(&file, &changed).unwrap();
+        File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+        assert_eq!(scanned.apply(NOW, MAX_BYTES, i64::MIN, &mut 0), Err("BUSY"));
+        assert_eq!(fs::read_to_string(&file).unwrap(), changed);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+    }
 }
 
 #[test]
@@ -214,6 +371,40 @@ fn tied_timestamps_drop_whole_rows_in_original_order() {
     fs::write(&file, format!("{short}{long}{last}")).unwrap();
     trim(&dir, NOW, short.len() + last.len()).unwrap();
     assert_eq!(fs::read_to_string(file).unwrap(), last);
+}
+
+#[test]
+fn equal_seconds_cross_files_in_legacy_then_native_order() {
+    for keep in [2, 4] {
+        let (_base, dir) = fixture();
+        let native = dir.join(NATIVE);
+        let manager = dir.join("manager.jsonl");
+        let job = dir.join(format!("{}.jsonl", uuid::Uuid::from_u128(1)));
+        let [a, b, c, d, e] = ["a", "b", "c", "d", "e"].map(|s| row(NOW).replace("테스트", s));
+        fs::write(&native, format!("{c}{d}")).unwrap();
+        fs::write(&manager, &b).unwrap();
+        fs::write(&job, &a).unwrap();
+        maintain(&dir, NOW, keep * a.len(), e.as_bytes()).unwrap();
+        assert!(!job.exists());
+        if keep == 2 {
+            assert!(!manager.exists());
+            assert_eq!(fs::read_to_string(native).unwrap(), d + &e);
+        } else {
+            assert_eq!(fs::read_to_string(manager).unwrap(), b);
+            assert_eq!(fs::read_to_string(native).unwrap(), c + &d + &e);
+        }
+    }
+}
+
+#[test]
+fn even_future_legacy_rows_leave_space_for_the_current_event() {
+    let (_base, dir) = fixture();
+    let manager = dir.join("manager.jsonl");
+    let event = row(NOW);
+    fs::write(&manager, row(NOW + 5)).unwrap();
+    maintain(&dir, NOW, event.len(), event.as_bytes()).unwrap();
+    assert!(!manager.exists());
+    assert_eq!(fs::read_to_string(dir.join(NATIVE)).unwrap(), event);
 }
 
 #[test]

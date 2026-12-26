@@ -660,17 +660,26 @@ class RunLoopTests(unittest.TestCase):
                     consume_actions=[{"outcome": "nothingToReset"}] if posted else [],
                     rate_responses=[rate_response()] * (2 if posted else 1) + [missing],
                 )
-                with self.assertRaises(GuardError):
-                    self.run_with(fake, FakeClock(EXPIRY - 300), live=True)
-                execution = self.read_manifest()["execution"]
-                self.assertEqual(len(fake.consume_params()), int(posted))
-                if posted:
-                    self.assertEqual(execution["phase"], "postDispatch")
-                    self.assertEqual(execution["result"], "INDETERMINATE")
-                    self.assertNotEqual(execution["failureCode"], "REMOVED_BEFORE_DISPATCH")
+                if posted and guard._is_linux():
+                    # The running Linux guard knows the only consume was answered.
+                    # A missing row on the later read cannot change that outcome.
+                    result, _ = self.run_with(fake, FakeClock(EXPIRY - 300), live=True)
+                    self.assertEqual((result.state, result.outcome), ("NO_ACTION", "nothingToReset"))
+                    expected = ("postDispatch", "NO_ACTION", guard.FAILURE_POST_DISPATCH_NOTHING)
                 else:
-                    self.assertEqual(execution["phase"], "preDispatch")
-                    self.assertEqual(execution["failureCode"], "REMOVED_BEFORE_DISPATCH")
+                    with self.assertRaises(GuardError):
+                        self.run_with(fake, FakeClock(EXPIRY - 300), live=True)
+                    if posted:
+                        # The legacy Python Windows runner keeps its original crash barrier.
+                        expected = ("postDispatch", "INDETERMINATE", guard.FAILURE_POST_DISPATCH_NOTHING)
+                    else:
+                        expected = ("preDispatch", "FAILED", "REMOVED_BEFORE_DISPATCH")
+                stored = self.read_manifest()
+                self.assertFalse(stored["armed"])
+                self.assertEqual(len(fake.consume_params()), int(posted))
+                execution = stored["execution"]
+                self.assertEqual((execution["phase"], execution["result"], execution["failureCode"]),
+                                 expected)
 
     def test_v2_pre_dispatch_failure_has_stable_failure_code(self) -> None:
         self.write_manifest(armed=True, state="ARMED", schema_version=2)

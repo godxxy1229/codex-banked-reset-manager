@@ -108,7 +108,8 @@ fn adjacent_empty_slots_share_only_one_verified_connection() {
         (io.count("open"), io.count("list"), io.count("consume")),
         (10, 19, 19)
     );
-    assert_eq!((io.count("sample"), io.count("check_pin")), (20, 18));
+    // Recheck all 19 after listing, and the nine retained clients before it.
+    assert_eq!((io.count("sample"), io.count("check_pin")), (20, 28));
     for (n, &at) in io.times.iter().enumerate() {
         assert_eq!(at, f.job.t - 300 + 15 * n as i64);
         assert_eq!(io.sessions[n], 1 + n / 2);

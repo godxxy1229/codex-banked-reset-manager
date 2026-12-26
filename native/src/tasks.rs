@@ -163,11 +163,11 @@ impl Tasks {
     }
     // The guard and the controller validate the current task and ManagerSync
     // separately. This check needs only the names of other active tasks.
-    pub fn check_inventory(
+    pub fn check_inventory<T: Send>(
         &self,
         current: Option<&str>,
-        history: impl Fn() -> R<()> + Sync,
-    ) -> R<()> {
+        history: impl Fn() -> R<T> + Sync,
+    ) -> R<T> {
         let items = unsafe { com(self.0.GetTasks(TASK_ENUM_HIDDEN.0))? };
         let count = unsafe { com(items.Count())? };
         let active = || unsafe {

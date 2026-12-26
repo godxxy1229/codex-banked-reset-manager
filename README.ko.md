@@ -4,9 +4,9 @@ Codex에 저장된 [사용 한도 초기화 항목(banked reset)](https://help.o
 
 **Usage limit resets**에서 가장 먼저 만료되는 항목을 예약합니다. 새로 구매하지 않습니다.
 
-[Windows x64 다운로드 · v3.0.0-beta.12][release] · [Linux 소스][source] · [English](README.md)
+[Windows x64 다운로드 · v3.0.0-beta.13][release] · [Linux 소스][source] · [English](README.md)
 
-**베타 12**에서는 Windows 예약 작업이 사라지거나 꺼지면 관리창에 확인 방법을 표시합니다. Linux에서도 일시정지가 끝난 뒤 새 요청을 보내지 않으며, 업데이트 중 systemd 연결이 끊겨도 예약 정보를 보존합니다.
+**베타 13**에서는 사용 요청을 보내기 직전까지 일시정지 여부와 마감 시각을 확인합니다. 이전에 처리한 항목이 다시 나타나면 자동 사용을 보류합니다. 동기화에서 해당 항목이 사라진 것을 확인하면 유효한 다음 예약은 원래 시각을 유지합니다.
 
 ![10시 만료 항목을 9시 55분에 사용하도록 예약한 Windows 관리창 예시](docs/images/manager-native-ko.png)
 
@@ -49,6 +49,10 @@ Windows 11 ARM64에서는 같은 x64 앱을 에뮬레이션으로 실행합니�
 <details>
 <summary>Windows · 예약 확인이 필요하거나 동기화가 늦어진 경우</summary>
 
+**예약 없음**과 **자동 사용 켜짐**이 함께 표시되면 30분마다 목록을 확인합니다. 지금 확인하려면 **예약 새로고침**을 누르세요.
+
+![자동 사용이 켜져 있고 예약이 없을 때의 확인 주기](docs/images/manager-native-empty-ko.png)
+
 **예약 확인 필요**는 Windows에 등록된 사용 작업이 사라졌거나 꺼졌다는 뜻입니다. **자동 사용 일시정지**를 누른 뒤 설치 상태를 확인하세요. 실행 파일을 복원해도 누락된 작업이 자동으로 생성되거나 켜지지 않습니다.
 
 ![사용 작업 누락 시 자동 사용 일시정지 버튼을 강조한 화면](docs/images/manager-native-check-ko.png)
@@ -81,6 +85,10 @@ Windows 11 ARM64에서는 같은 x64 앱을 에뮬레이션으로 실행합니�
 **초기화 내역을 확인하세요**가 표시되면 먼저 Codex에서 이미 사용됐는지 확인하세요. 사용 요청을 보냈을 가능성이 있으면 재시작한 작업은 다시 요청하지 않습니다. 이전 항목이 만료되고 목록에서 사라졌다면 다른 항목의 예약 시간 부족 사유를 표시하고, 이전 결과는 **상세 정보**에 남겨 둡니다.
 
 ![사용 결과를 확인할 수 없을 때 내역 확인을 안내하는 창](docs/images/manager-native-uncertain-ko.png)
+
+일시정지 전에 보낸 요청의 결과가 불명확하면 자동 사용을 다시 시작하기 전에 Codex에서 사용 내역을 확인하세요.
+
+![일시정지 상태에서 사용 내역을 먼저 확인하라는 안내](docs/images/manager-native-paused-uncertain-ko.png)
 
 Windows는 만료 8분 45초 전부터 45초 전까지 1분 간격으로 최대 9번 작업을 시작할 기회를 둡니다. 이미 실행 중인 작업은 중복으로 시작하지 않습니다. 처음에 시각을 확인하지 못하면 제한 시간 안에 재시도합니다. 시각을 검증한 뒤 만료 5분 전부터 사용 요청을 보내며, 마지막 15초에는 보내지 않습니다. 로그인이나 네트워크 연결이 늦어지면 사용하지 못할 수 있습니다.
 
@@ -119,6 +127,8 @@ Windows 기본 제목 표시줄과 무채색 초기화 시계 아이콘을 사�
 
 동기화가 실패했다면 관리창을 종료하기 전에 **예약 새로고침**을 시도하세요. Windows 네이티브 앱의 `ManagerSync` 작업이 없거나 꺼져 있으면 설치 화면에 복구 내용이 표시됩니다. **업데이트**를 누르면 기존 실행 파일, 계정, CLI와 예약을 검증하고 자동 사용 설정을 유지합니다. 실행 명령이 바뀌었거나 사용 예약 작업 자체가 사라진 경우에는 업데이트를 중단합니다.
 
+![예약이 비어 있을 때도 동기화 작업 누락을 알리고 업데이트를 안내하는 관리창](docs/images/manager-native-sync-missing-ko.png)
+
 ![누락된 동기화 작업을 업데이트로 복구할 수 있다고 안내하는 설치 화면](docs/images/manager-native-repair-ko.png)
 
 - 예약 작업까지 사라진 경우에는 기존 앱에서 직접 **자동 사용 일시정지**를 누르세요. 필요하면 **예약 정리**(F5)를 누릅니다. 작업이 실제로 없고 전송 전 상태인 경우에만 정리됩니다. 업데이트 후 자동 사용을 다시 켜세요.
@@ -138,9 +148,16 @@ Windows 기본 제목 표시줄과 무채색 초기화 시계 아이콘을 사�
 
 ![시간 확인 실패 후에도 기존 예약과 동기화 성공 시각이 표시된 화면](docs/images/manager-native-time-ko.png)
 
-Codex CLI 오류가 발생하면 설치 여부, 경로, 버전에 따라 화면에 표시되는 안내를 따라 주세요.
+**CLI와 설치 상태 확인**
+
+- 예약이 비어 있어도 동기화 작업이 없거나 꺼졌다면 설치 화면에서 **업데이트**를 확인하세요. 작업 상태를 읽지 못했다면 먼저 다시 확인하세요. 상태 확인만으로 자동 사용이 켜지지 않습니다.
+- CLI 서명을 확인할 수 없다면 공식 npm 패키지와 설치 경로를 확인하세요. 경로 길이 안내가 표시되면 npm 기본 경로를 사용하고 불필요하게 긴 상위 경로를 줄이세요. 서명 검증에 실패하면 실행을 중단합니다.
+- 작은 화면에서는 상세 정보의 위쪽도 함께 스크롤됩니다. Tab과 Shift+Tab으로 마지막 버튼까지 이동할 수 있습니다. 현재 상태에 맞는 안내는 F1로 열 수 있습니다.
+- PowerShell에서 `.\CodexResetManager-x64.exe storage | ConvertFrom-Json`을 실행하면 설치된 실행 파일의 수와 크기를 볼 수 있습니다. `reclaimableBytes`는 참조가 없는 것으로 확인된 일부 과거 배포본의 예상 용량입니다. 확인할 수 없으면 `null`로 표시합니다. 파일을 삭제하지 않습니다.
 
 ![기존 예약과 함께 Codex CLI 실행 경로 확인 방법을 표시한 화면](docs/images/manager-native-cli-ko.png)
+
+![CLI 서명을 검증할 수 없을 때 실행 경로와 디지털 서명 확인을 안내하는 화면](docs/images/manager-native-signature-ko.png)
 
 </details>
 
@@ -151,15 +168,23 @@ Codex CLI 오류가 발생하면 설치 여부, 경로, 버전에 따라 화면�
 
 시스템 시간 동기화와 systemd 사용자 세션이 필요합니다. 가상 환경이 아닌 CPython 3.11 이상을 사용하고, npm으로 전역 설치한 Codex CLI 0.144.1 이상에 로그인하세요. WSL과 사용자 lingering은 지원하지 않습니다.
 
+배포 증빙을 확인할 수 있는 **npm 11.12.0 이상**을 사용하세요. `npm --version`으로 버전을 확인할 수 있습니다. 설치기의 임시 검증 복사본 생성에 실패하면 npm 레지스트리 연결과 임시 저장 공간을 확인하세요.
+
+`XDG_DATA_HOME`을 바꾼 후 설치기가 중단됐다면 화면에 표시된 기존 경로와 요청 경로를 확인하세요. 서비스와 실행 스크립트가 같은 기존 경로를 가리킬 때만 설치기가 제시한 `--install-root` 옵션으로 다시 실행하세요. 서로 다른 경로의 예약이 남아 있으면 먼저 해당 설치의 예약 상태를 확인하세요.
+
 systemd 조회 시간이 초과되면 기존 예약을 유지합니다. 실행 가능한 시간이 남아 있으면 `status --json`의 `reservationStatus`에 검증 대기를 뜻하는 `verifying`이 표시됩니다. 조회 중 타이머가 실행을 시작하면 타이머와 서비스 상태를 한 번 더 확인합니다. 검증에 실패하거나 마감이 지나면 사용 요청을 보내지 않습니다.
 
 사용자 버스 연결이 일시적으로 거부되면 두 번 더 조회합니다. 권한 오류나 작업 변경이 확인되면 실행을 차단합니다.
 
-**전송 전에 중단된 예약**이 만료되고 목록에서 사라지면 계정, CLI와 이전 작업의 종료 상태를 확인한 후 다음 항목을 예약할 수 있습니다. 작업 정의 검사 실패(`PRE_DISPATCH_TASK_CONTRACT`)라면 원인을 해결한 뒤 직접 `~/.local/bin/codex-reset-manager enable`을 실행해야 합니다. 전송 여부가 불명확한 항목은 다시 사용하지 않습니다.
+일시정지 후 기존 작업이 종료되는 동안 `reservationStatus`에 `cancelling`이 표시되고 자동 사용 예정 시각은 숨겨집니다. 이전 설치가 사용 중인 예약을 확인할 수 없다면 해당 설치 경로에서 먼저 일시정지하세요. 타이머를 끈 뒤에도 이미 시작된 서비스는 실행 중일 수 있습니다.
+
+현재 요청에 대한 응답을 기다리는 동안에는 `pending`과 `lastResultProvisional: true`로 표시됩니다. 확정된 결과는 다음 동기화 전에도 확인할 수 있습니다. 이전에 처리한 항목이 다시 나타나면 사용을 보류합니다. 해당 항목이 사라진 것을 동기화에서 확인하면 유효한 다음 예약의 ID와 시각을 유지합니다.
+
+**전송 전에 중단된 예약**이 만료되고 목록에서 사라지면 계정, CLI와 이전 작업의 종료 상태를 확인한 후 다음 항목을 예약할 수 있습니다. 작업 정의, 계정 또는 초기화 항목 목록 확인에 실패했다면 기존 계정에서 원인을 해결한 뒤 직접 `~/.local/bin/codex-reset-manager enable`을 실행해야 합니다. 전송 여부가 불명확한 항목은 다시 사용하지 않습니다.
 
 업데이트 도중 일시정지하거나 예약이 바뀌면 설치를 중단하고 최신 상태를 보존합니다. 설치와 복구 과정에서 모두 systemd 연결이 끊기면 예약 정보를 보존하고 자동 사용을 일시정지합니다. 사용자 세션을 복구한 뒤 같은 소스 폴더에서 `sh setup-linux.sh`를 다시 실행하세요. `status`로 상태를 확인한 뒤 `enable`로 자동 사용을 재개하세요.
 
-[베타 12 소스 압축 파일][source]을 받아 압축을 풉니다. 처음 설치할 때는 프로젝트 폴더에서 `sudo` 없이 다음 명령을 실행하세요.
+[베타 13 소스 압축 파일][source]을 받아 압축을 풉니다. 처음 설치할 때는 프로젝트 폴더에서 `sudo` 없이 다음 명령을 실행하세요.
 
 ```sh
 sh setup-linux.sh
@@ -173,7 +198,7 @@ sh setup-linux.sh
 
 **로그 보관 기준** — 관리 앱과 개별 예약의 JSONL 로그를 합쳐 최근 90일, 최대 2MB(2,000,000바이트)까지 보관합니다. 기록을 추가할 때와 정기 동기화 때 오래된 항목부터 정리합니다. 예약 파일과 systemd 저널은 이 한도에 포함되지 않습니다. 더 오래 보관할 기록은 업데이트 전에 로그 폴더 밖으로 복사하세요.
 
-업데이트하려면 새 소스 폴더에서 `sh setup-linux.sh`를 실행하세요. 기존 예약 때문에 업데이트가 중단되면 예약이 끝난 뒤 다시 시도하세요. 현재 예약을 취소하려면 `~/.local/bin/codex-reset-manager pause`를 실행하세요. 일시정지가 완료되면 다시 켤 때까지 새 요청이나 재전송을 하지 않습니다. 이미 보낸 요청의 결과는 `status`로 확인하세요.
+업데이트하려면 새 소스 폴더에서 `sh setup-linux.sh`를 실행하세요. 기존 예약에 고정된 실행 코드가 바뀌는 경우에는 예약을 유지한 채 업데이트를 중단합니다. 예약이 끝난 뒤 다시 시도하세요. 현재 예약을 취소하려면 `~/.local/bin/codex-reset-manager pause`를 실행하세요. 일시정지가 완료되면 다시 켤 때까지 새 요청이나 재전송을 하지 않습니다. 이미 보낸 요청의 결과는 `status`로 확인하세요.
 
 **Python 복구** — 예약에 연결된 기존 Python을 계속 사용할 수 있으면 설치기가 안내하는 `--python-path`로 예약을 유지하세요. 기존 Python이 사라지거나 호환되지 않아 설치기가 복구를 안내한 경우에만 `sh setup-linux.sh --pause-and-replace-python`으로 **기존 예약을 취소하고 일시정지한 상태로 업데이트**할 수 있습니다. 전송 여부가 불확실하면 만료까지 기다리세요. 일시정지 후 설치가 실패해도 취소한 예약은 복원되지 않습니다. 설치가 끝난 뒤 자동 사용을 다시 켜려면 `~/.local/bin/codex-reset-manager enable`을 실행하세요.
 
@@ -183,7 +208,7 @@ sh setup-linux.sh
 
 사용 요청을 보내기 전에 예약한 항목이 목록에서 사라지면 다음 동기화 때 또는 **예약 새로고침**을 누를 때 다음 예약 가능 항목을 확인합니다. 이전 항목의 실제 사용 여부는 Codex 사용 내역에서 확인하세요.
 
-[release]: https://github.com/godxxy1229/codex-banked-reset-manager/releases/tag/v3.0.0-beta.12
-[source]: https://github.com/godxxy1229/codex-banked-reset-manager/archive/refs/tags/v3.0.0-beta.12.tar.gz
-[exe]: https://github.com/godxxy1229/codex-banked-reset-manager/releases/download/v3.0.0-beta.12/CodexResetManager-x64.exe
-[checksums]: https://github.com/godxxy1229/codex-banked-reset-manager/releases/download/v3.0.0-beta.12/SHA256SUMS.txt
+[release]: https://github.com/godxxy1229/codex-banked-reset-manager/releases/tag/v3.0.0-beta.13
+[source]: https://github.com/godxxy1229/codex-banked-reset-manager/archive/refs/tags/v3.0.0-beta.13.tar.gz
+[exe]: https://github.com/godxxy1229/codex-banked-reset-manager/releases/download/v3.0.0-beta.13/CodexResetManager-x64.exe
+[checksums]: https://github.com/godxxy1229/codex-banked-reset-manager/releases/download/v3.0.0-beta.13/SHA256SUMS.txt

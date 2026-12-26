@@ -78,6 +78,13 @@ pub fn tr(l: usize, k: &str) -> &'static str {
             "需要检查",
             "需要檢查",
         ],
+        "previousErrorCode" => [
+            "Previous error code",
+            "이전 오류 코드",
+            "前回のエラーコード",
+            "上次错误代码",
+            "上次錯誤代碼",
+        ],
         "errorCode" => [
             "Error code",
             "오류 코드",
@@ -163,6 +170,13 @@ pub fn tr(l: usize, k: &str) -> &'static str {
             "请检查重置记录",
             "請檢查重設紀錄",
         ],
+        "historyFirst" => [
+            "Check usage history in Codex first.",
+            "Codex에서 사용 내역을 먼저 확인하세요.",
+            "まず Codex で使用履歴を確認。",
+            "请先在 Codex 中查看使用记录。",
+            "請先在 Codex 中查看使用紀錄。",
+        ],
         "pending" => [
             "Use not yet confirmed",
             "사용 결과 미확인",
@@ -192,6 +206,41 @@ pub fn tr(l: usize, k: &str) -> &'static str {
             "アカウントを確認",
             "请检查账户",
             "請檢查帳戶",
+        ],
+        "accountVerify" => [
+            "Sign in to the original account, then choose Check status.",
+            "처음 연결한 계정으로 로그인한 뒤 ‘상태 확인’을 누르세요.",
+            "最初のアカウントでログインし「状態を確認」を選択。",
+            "请登录最初关联的账户，然后选择“检查状态”。",
+            "請登入最初連結的帳戶，再選取「檢查狀態」。",
+        ],
+        "accountReady" => [
+            "Account checked",
+            "계정 확인 완료",
+            "アカウントの確認が完了しました",
+            "已检查账户",
+            "已檢查帳戶",
+        ],
+        "accountStart" => [
+            "If this is the original account, choose Start automatic use.",
+            "처음 연결한 계정이 맞으면 ‘자동 사용 시작’을 누르세요.",
+            "最初のアカウントなら「自動使用を開始」を選択。",
+            "如为最初关联的账户，请选择“开始自动使用”。",
+            "若為最初連結的帳戶，請選取「開始自動使用」。",
+        ],
+        "accountRefresh" => [
+            "Sign in to the original account, then Refresh schedule.",
+            "처음 연결한 계정으로 로그인 후 ‘예약 새로고침’을 누르세요.",
+            "最初のアカウントでログインし「予約を更新」を選択。",
+            "请登录最初关联的账户，然后选择“刷新预约”。",
+            "請登入最初連結的帳戶，再選取「重新整理預約」。",
+        ],
+        "accountSetup" => [
+            "Sign in to the original Codex account, then retry.",
+            "처음 연결한 Codex 계정으로 로그인한 뒤 다시 확인하세요.",
+            "最初の Codex アカウントでログインして再確認。",
+            "请登录最初关联的 Codex 账户，然后重试。",
+            "請登入最初連結的 Codex 帳戶，再重試。",
         ],
         "kept" => [
             "Reservation kept",
@@ -556,6 +605,29 @@ pub fn tr(l: usize, k: &str) -> &'static str {
             "保留設定和預約",
         ],
         "guide" => ["Quick guide", "사용 안내", "使い方", "使用指南", "使用指南"],
+        "checksTab" => [
+            "Auto-checks",
+            "자동 확인",
+            "自動確認",
+            "自动检查",
+            "自動檢查",
+        ],
+        "accountTab" => ["Account", "계정", "アカウント", "账户", "帳戶"],
+        "waitTab" => ["Waiting", "만료 대기", "期限待ち", "等待到期", "等待到期"],
+        "emptyHelp" => [
+            "Automatic use is on. Stay signed in and online. The manager checks at sign-in and every 30 minutes.\r\n\r\nIt schedules the earliest eligible reset, including new ones. Choose Refresh schedule to check now.",
+            "자동 사용이 켜져 있습니다. 로그인할 때와 이후 30분마다 확인합니다. PC를 켜고 로그인과 인터넷 연결을 유지하세요.\r\n\r\n새 항목이 생기면 예약 가능한 항목 중 가장 먼저 만료되는 것을 예약합니다. 지금 확인하려면 ‘예약 새로고침’을 누르세요.",
+            "自動使用はオンです。ログイン時とその後30分ごとに確認します。ログインとネット接続を維持してください。\r\n\r\n新しい項目も含め、予約可能な中で期限が最も近いものを予約します。今すぐ確認するには「予約を更新」を選択します。",
+            "自动使用已开启。登录时及之后每 30 分钟检查一次。请保持登录和联网。\r\n\r\n新增的重置次数也会纳入检查，优先预约最早到期的可用次数。选择“刷新预约”可立即检查。",
+            "自動使用已開啟。登入時及之後每 30 分鐘檢查一次。請保持登入及連網。\r\n\r\n新增的重設次數也會納入檢查，優先預約最早到期的可用次數。選取「重新整理預約」可立即檢查。",
+        ],
+        "previousHelp" => [
+            "The manager is waiting for the previous reset to expire. At the next automatic check after expiry it will look for a new reset to schedule.",
+            "이전 항목이 만료될 때까지 다음 예약을 기다립니다. 만료 후 다음 자동 확인 때 새로 예약할 항목을 찾습니다.",
+            "前の項目の期限が切れるまで次の予約を待ちます。期限後の次の自動確認で、予約できる項目を探します。",
+            "正在等待上一项到期。到期后的下一次自动检查会查找可预约的新项目。",
+            "正在等待上一項到期。到期後的下一次自動檢查會尋找可預約的新項目。",
+        ],
         "help" => [
             "Codex setup",
             "Codex 설치 안내",
@@ -627,7 +699,49 @@ pub fn tr(l: usize, k: &str) -> &'static str {
             "检查可用重置",
             "檢查可用重設",
         ],
-        "SIGNATURE" | "SCHEMA" | "CLI_CHANGED" => [
+        "SIGNATURE" => [
+            "Cannot verify the CLI signature",
+            "CLI 서명을 확인할 수 없습니다",
+            "CLI の署名を確認できません",
+            "无法验证 CLI 签名",
+            "無法驗證 CLI 簽章",
+        ],
+        "SIGNATURE.next" => [
+            "Check the path and digital signature of codex.exe.",
+            "codex.exe의 경로와 파일 속성의 디지털 서명을 확인하세요.",
+            "codex.exe のパスとプロパティのデジタル署名を確認。",
+            "请检查 codex.exe 的路径和文件属性中的数字签名。",
+            "請檢查 codex.exe 的路徑和檔案內容中的數位簽章。",
+        ],
+        "LONG_PATH" => [
+            "CLI path too long to verify",
+            "경로가 길어 CLI를 확인할 수 없습니다",
+            "パスが長く CLI を確認できません",
+            "路径过长，无法验证 CLI",
+            "路徑過長，無法驗證 CLI",
+        ],
+        "LONG_PATH.next" => [
+            "Check the length of the codex.exe path under npm root -g.",
+            "npm root -g에서 codex.exe의 전체 경로 길이를 확인하세요.",
+            "npm root -g 配下の codex.exe のフルパスの長さを確認。",
+            "用 npm root -g 检查 codex.exe 的完整路径长度。",
+            "用 npm root -g 檢查 codex.exe 的完整路徑長度。",
+        ],
+        "SCHEMA" => [
+            "Cannot verify the CLI response format",
+            "CLI 응답 형식을 확인할 수 없습니다",
+            "CLI の応答形式を確認できません",
+            "无法确认 CLI 响应格式",
+            "無法確認 CLI 回應格式",
+        ],
+        "SCHEMA.next" => [
+            "Check that the manager and Codex CLI are compatible.",
+            "관리 앱과 Codex CLI가 호환되는 버전인지 확인하세요.",
+            "管理アプリと Codex CLI の互換性を確認してください。",
+            "请检查管理器与 Codex CLI 的版本是否兼容。",
+            "請檢查管理員與 Codex CLI 的版本是否相容。",
+        ],
+        "CLI_CHANGED" => [
             "Check Codex CLI version",
             "Codex CLI 버전 확인",
             "Codex CLI の版を確認",
@@ -705,18 +819,53 @@ pub fn tr(l: usize, k: &str) -> &'static str {
             "只還原檔案，不執行同步或變更工作。",
         ],
         "runnerSyncDisabled" => [
-            "File only. The sync task stays disabled.",
-            "파일만 복원하며 동기화 작업은 꺼진 상태로 유지됩니다.",
-            "ファイルのみ復元し、同期タスクは無効のままです。",
-            "仅恢复文件，同步任务仍处于禁用状态。",
-            "只還原檔案，同步工作仍維持停用。",
+            "Sync stays off. Reopen setup after restore to update.",
+            "동기화 작업 꺼짐 · 복원 후 설치 화면에서 업데이트하세요.",
+            "同期は無効のままです。復元後にセットアップで更新。",
+            "同步任务仍处于禁用状态。恢复后请重新打开安装界面更新。",
+            "同步工作仍維持停用。還原後請重新開啟安裝畫面更新。",
         ],
         "runnerSyncMissing" => [
-            "File only. The missing sync task won’t be created.",
-            "파일만 복원하며 누락된 동기화 작업은 만들지 않습니다.",
-            "ファイルのみ復元し、同期タスクは作成しません。",
-            "仅恢复文件，不会创建缺失的同步任务。",
-            "只還原檔案，不會建立遺失的同步工作。",
+            "Sync task missing. Reopen setup after restore to update.",
+            "동기화 작업 누락 · 복원 후 설치 화면에서 업데이트하세요.",
+            "同期タスクなし。復元後にセットアップで更新。",
+            "不会创建缺失的同步任务。恢复后请重新打开安装界面更新。",
+            "不會建立遺失的同步工作。還原後請重新開啟安裝畫面更新。",
+        ],
+        "syncMissing" => [
+            "Auto-checks stopped · task missing",
+            "자동 확인 중단 · 동기화 작업 누락",
+            "自動確認が停止中・同期タスクなし",
+            "自动检查已停止 · 缺少同步任务",
+            "自動檢查已停止 · 缺少同步工作",
+        ],
+        "syncDisabled" => [
+            "Auto-checks stopped · task disabled",
+            "자동 확인 중단 · 동기화 작업 꺼짐",
+            "自動確認が停止中・同期タスクが無効",
+            "自动检查已停止 · 同步任务已禁用",
+            "自動檢查已停止 · 同步工作已停用",
+        ],
+        "syncRepair" => [
+            "Choose Exit UI in the tray, then Update in setup to repair.",
+            "트레이에서 ‘관리창 종료’ 후 설치 화면의 ‘업데이트’로 복구하세요.",
+            "トレイで「画面を終了」後、セットアップの「更新」で修復。",
+            "在托盘选择“退出界面”，再到安装界面选择“更新”以修复。",
+            "在系統匣選取「結束介面」，再到安裝畫面選取「更新」以修復。",
+        ],
+        "syncUnknown" => [
+            "Cannot verify automatic checks",
+            "자동 확인 상태를 확인할 수 없습니다",
+            "自動確認の状態を取得できません",
+            "无法确认自动检查状态",
+            "無法確認自動檢查狀態",
+        ],
+        "syncRetry" => [
+            "Choose Refresh schedule (F5) to check again.",
+            "‘예약 새로고침’(F5)을 눌러 다시 확인하세요.",
+            "「予約を更新」(F5) で再確認してください。",
+            "请选择“刷新预约”(F5) 再次检查。",
+            "請選取「重新整理預約」(F5) 再次檢查。",
         ],
         "RESTORE_CHANGED" => [
             "Installation changed. Restore stopped.",
@@ -979,6 +1128,9 @@ pub fn tr(l: usize, k: &str) -> &'static str {
 /// the generic "open Details" hint.
 pub fn next_step(l: usize, code: &str) -> Option<&'static str> {
     match code {
+        "ACCOUNT" | "LOGIN" => Some(tr(l, "accountRefresh")),
+        "syncMissing" | "syncDisabled" => Some(tr(l, "syncRepair")),
+        "syncUnknown" => Some(tr(l, "syncRetry")),
         "QUARANTINE" => Some(tr(l, "checkHistory")),
         "RESTORE_CHANGED" => Some(tr(l, "retry")),
         "MIGRATION" => Some(tr(l, "migrationHint")),
@@ -991,6 +1143,9 @@ pub fn next_step(l: usize, code: &str) -> Option<&'static str> {
         "NO_CLI" => Some(tr(l, "NO_CLI.next")),
         "CLI_VERSION" => Some(tr(l, "CLI_VERSION.next")),
         "CLI_PATH" => Some(tr(l, "CLI_PATH.next")),
+        "SIGNATURE" => Some(tr(l, "SIGNATURE.next")),
+        "LONG_PATH" => Some(tr(l, "LONG_PATH.next")),
+        "SCHEMA" => Some(tr(l, "SCHEMA.next")),
         _ => None,
     }
 }
@@ -1010,21 +1165,32 @@ fn locales() {
 #[test]
 fn cli_errors_are_distinct() {
     for l in 0..5 {
-        let codes = ["NO_CLI", "CLI_VERSION", "CLI_PATH"];
+        let codes = [
+            "NO_CLI",
+            "CLI_VERSION",
+            "CLI_PATH",
+            "SIGNATURE",
+            "LONG_PATH",
+            "SCHEMA",
+        ];
         let titles = codes.map(|c| tr(l, c));
         let steps = codes.map(|c| next_step(l, c).unwrap());
-        for i in 0..3 {
+        for i in 0..codes.len() {
             assert_ne!(titles[i], tr(l, "unmapped"), "{l} {}", codes[i]);
-            assert!(steps[i].contains("npm "), "{l} {}", codes[i]);
-            for j in i + 1..3 {
+            assert_ne!(titles[i], tr(l, "CLI_CHANGED"), "{l} {}", codes[i]);
+            assert_ne!(steps[i], tr(l, "unmapped"), "{l} {}", codes[i]);
+            for j in i + 1..codes.len() {
                 assert_ne!(titles[i], titles[j], "{l}");
                 assert_ne!(steps[i], steps[j], "{l}");
             }
         }
+        assert!(steps[..3].iter().all(|step| step.contains("npm ")));
         assert!(steps[1].contains("@latest") && steps[2].contains("npm root -g"));
+        assert!(steps[3].contains("codex.exe") && steps[4].contains("npm root -g"));
         for k in ["TIME_KEPT", "never", "unknown", "last"] {
             assert_ne!(tr(l, k), tr(l, "unmapped"), "{l} {k}");
         }
     }
-    assert!(next_step(0, "TIME").is_none() && next_step(0, "ACCOUNT").is_none());
+    assert!(next_step(0, "TIME").is_none());
+    assert_eq!(next_step(0, "ACCOUNT"), Some(tr(0, "accountRefresh")));
 }

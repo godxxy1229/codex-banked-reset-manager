@@ -289,8 +289,20 @@ impl Plan {
         }
         if self.snapshot["files"][0]["existed"] == true {
             check(policy()?.is_file(), "RECOVERY_CHANGED")?;
-            for key in ["currentJob", "accountEmailSha256", "enabled", "lastResult"] {
+            for key in ["currentJob", "enabled", "lastResult"] {
                 check(current.get(key) == old.get(key), "RECOVERY_CHANGED")?;
+            }
+            if current.get("accountEmailSha256") != old.get("accountEmailSha256") {
+                // A first binding is possible only on the pinned native side
+                // of this exact, paused migration. Never infer it from a live hash.
+                check(
+                    self.target.is_some()
+                        && self.job.is_none()
+                        && unbound_legacy(old)
+                        && current["schemaVersion"] == 2
+                        && self.snapshot["firstBindingSha256"] == first_binding_digest(current),
+                    "RECOVERY_CHANGED",
+                )?;
             }
             // Setup clears an error that its own checks have resolved.
             let cleared = current.get("blocked").is_some_and(Value::is_null)
@@ -305,10 +317,23 @@ impl Plan {
                 "RECOVERY_CHANGED",
             )?;
         }
-        check(
-            self.job.is_none() || current["quarantine"] == old["quarantine"],
-            "RECOVERY_CHANGED",
-        )
+        if self.job.is_some() && current["quarantine"] != old["quarantine"] {
+            // Only accept the exact historical additions the installer could
+            // reproduce from this backup. Unrelated edits still stop recovery.
+            let target = self.target.as_ref().ok_or("RECOVERY_CHANGED")?;
+            check(
+                pinned_runner(current).as_ref() == Ok(target),
+                "RECOVERY_CHANGED",
+            )?;
+            let mut expected = old.clone();
+            recover_removals(&mut expected, self.job.as_ref(), None)
+                .map_err(|_| "RECOVERY_CHANGED")?;
+            check(
+                current["quarantine"] == expected["quarantine"],
+                "RECOVERY_CHANGED",
+            )?;
+        }
+        Ok(())
     }
 
     /// The backup holds an armed, unsent reservation that nobody cancelled.
@@ -399,16 +424,42 @@ impl Plan {
         if let Some(repair) = &self.repair {
             repair.publish()?;
         }
+        self.restore(tasks)
+    }
+
+    fn restore(&self, tasks: &impl Scheduler) -> R<()> {
         restore_snapshot(tasks, &self.snapshot)?;
         let restored = previous()?;
+        let existed = self.snapshot["files"][0]["existed"] == true;
+        check(
+            policy()?.try_exists().map_err(|_| "RESTORE")? == existed
+                && (!existed || restored == self.policy),
+            "RESTORE",
+        )?;
         let restored_job = Job::from(&restored)?;
-        let sync = verify_existing(&tasks.list()?, &restored, restored_job.as_ref())?;
+        let list = checked_list(tasks, self.job.as_ref())?;
+        let sync = verify_existing(&list, &restored, restored_job.as_ref())?;
         check(sync == self.sync, "RESTORE")?;
-        if let Some(job) = restored_job {
-            check(job.armed(), "RECOVERY_CHANGED")?;
+        if let Some(job) = &self.job {
+            check(
+                restored_job.is_some_and(|j| j.data == job.data && j.armed()),
+                "RECOVERY_CHANGED",
+            )?;
         }
         finish()
     }
+}
+
+// Automatic rollback has no approval to replace an unexpected live task,
+// repair a missing runner or discard changed dispatch evidence.
+pub(super) fn rollback(tasks: &impl Scheduler, snapshot: &Value) -> R<()> {
+    let plan = Plan::read()?;
+    check(
+        plan.snapshot == *snapshot && plan.repair.is_none(),
+        "RESTORE",
+    )?;
+    plan.validate(tasks)?;
+    plan.restore(tasks)
 }
 
 pub fn check_recovery() -> R<Value> {

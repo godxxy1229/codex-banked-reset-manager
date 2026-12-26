@@ -1000,7 +1000,9 @@ class LinuxFailedJobTests(unittest.TestCase):
         self.assertEqual([task.name for task in self.services.consume_tasks() if task.enabled],
                          [active[0].task_name])
 
-    def prepare_python_upgrade(self) -> None:
+    def prepare_python_upgrade(
+        self, digest: str = "b8afc1b9efccb53a356ca58719c550c2a20f16b4bfbd79f97ab8e21f3f50420e",
+    ) -> None:
         """Use actual setup renderers and the guard, with an isolated home and fake user bus."""
         del self.services.verify_retired
         self.services._guard = guard_module
@@ -1017,7 +1019,6 @@ class LinuxFailedJobTests(unittest.TestCase):
                 self.enterContext(mock.patch.object(guard_module, name))
         old_manager = self.layout.runners / f"codex_reset_manager-{hashlib.sha256(b'old').hexdigest()}.py"
         old_manager.write_bytes(b"old")
-        digest = "b8afc1b9efccb53a356ca58719c550c2a20f16b4bfbd79f97ab8e21f3f50420e"
         old_guard = self.layout.runners / f"codex_reset_guard-{digest}.py"
         old_guard.write_bytes(b"archived guard fixture")
         real_hash = guard_module._sha256_file
@@ -1165,8 +1166,77 @@ class LinuxFailedJobTests(unittest.TestCase):
         self.assert_successor(self.controller.enable())
         self.assertEqual(self.services.verify_retired.call_count, 2)
 
+    def check_restored_failure(self, code: str) -> None:
+        self.fail_job(code)
+        self.now -= 1
+        self.assert_old_reference(self.controller.enable(), code)
+        self.now += 1
+        self.services.rows.append(self.first)
+        self.assert_old_reference(self.controller.enable(), code)
+        self.services.rows.remove(self.first)
+        self.services.time_failure = "TIME_NOT_SYNCHRONIZED"
+        self.assert_old_reference(self.controller.enable(), self.services.time_failure)
+        self.services.time_failure = None
+        snapshot = self.services.validate_cli(None)
+        for change, expected in (
+            ({"accountEmailSha256": "d" * 64}, "ACCOUNT_CHANGED"),
+            ({"availableCount": 2}, "INVENTORY_INCOMPLETE"),
+            ({"credits": [dict(self.first, expiresAt=None)]}, "TARGET_METADATA_CHANGED"),
+        ):
+            with mock.patch.object(self.services, "validate_cli", return_value={**snapshot, **change}):
+                self.assert_old_reference(self.controller.enable(), expected)
+        self.assert_old_reference(self.controller.sync(scheduled=True), code)
+        self.services.verify_retired.assert_not_called()
+        self.controller.pause()
+        self.assertFalse(self.path.with_suffix(".json.cancel").exists())
+        self.services.verify_retired.side_effect = manager.ManagerError("TASK_CONTRACT_INVALID")
+        self.assert_old_reference(self.controller.enable(), "TASK_CONTRACT_INVALID")
+        self.services.verify_retired.side_effect = None
+        self.assert_old_reference(self.controller.sync(), code)
+        self.assert_successor(self.controller.enable())
+        self.assertEqual(self.services.verify_retired.call_count, 2)
+        self.assertEqual(self.policy()["quarantine"][0]["reason"], code)
+        self.assertEqual(self.controller.enable()["reservationStatus"], "scheduled")
+        self.assertEqual(self.services.created, 2)
+
+    def test_restored_account_requires_explicit_enable(self) -> None:
+        self.check_restored_failure("PRE_DISPATCH_ACCOUNT_MISMATCH")
+
+    def test_restored_inventory_requires_explicit_enable(self) -> None:
+        self.check_restored_failure("PRE_DISPATCH_INVENTORY_INVALID")
+
+    def test_pinned_beta12_validator_never_falls_back_to_timer_state(self) -> None:
+        del self.services.verify_retired
+        validator = mock.Mock()
+        self.services._guard = SimpleNamespace(
+            APP_VERSION="3.0.0-beta.12", _load_json=FakeGuard._load_json,
+            _validate_retired_systemd_task_contract=validator,
+        )
+        for code in ("PRE_DISPATCH_ACCOUNT_MISMATCH", "PRE_DISPATCH_INVENTORY_INVALID"):
+            self.fail_job(code)
+            self.assert_old_reference(self.controller.enable(), "GUARD_RUNTIME_OUTDATED")
+        validator.assert_not_called()
+        self.fail_job(manager.FAILED_TASK_CHECK)
+        self.assert_successor(self.controller.enable())
+        validator.assert_called_once_with(self.task, self.path, json.loads(self.failed))
+
+    def test_beta12_service_requires_current_validator_and_retirement(self) -> None:
+        self.prepare_python_upgrade("56fbba90a5802f56db7f3cc3f791090a9200e0b79260778ed379fbf141c38e60")
+        self.fail_job("PRE_DISPATCH_ACCOUNT_MISMATCH")
+        staged = self.stage_upgrade()
+        self.controller._save_policy(staged)
+        self.assertEqual(staged["runtimeGuard"], guard_module.__file__)
+        self.assertIn("retiredPythonSha256", staged["currentJob"])
+        self.unit_changes[self.service.name] = {"MainPID": "99"}
+        self.assertEqual(self.controller.enable()["blockedCode"], "TASK_CONTRACT_INVALID")
+        self.assertEqual(self.policy()["currentJob"], staged["currentJob"])
+        self.unit_changes.clear()
+        self.assertEqual(self.controller.sync()["blockedCode"], "PRE_DISPATCH_ACCOUNT_MISMATCH")
+        self.assert_successor(self.controller.enable())
+
     def test_no_recovery_on_changed_account_unknown_phase_or_cancellation(self) -> None:
-        for code in (manager.FAILED_CLI_CHECK, manager.FAILED_TASK_CHECK):
+        for code in (manager.FAILED_CLI_CHECK, manager.FAILED_TASK_CHECK,
+                     "PRE_DISPATCH_ACCOUNT_MISMATCH", "PRE_DISPATCH_INVENTORY_INVALID"):
             self.fail_job(code)
             for change, expected in (
                 ({"armed": True}, code),
@@ -1253,6 +1323,10 @@ class ScriptedLinuxServices(manager.LinuxServices):
 
     def disarm(self, job: manager.Job) -> None:
         self.disarmed.append(job.job_id)
+        self.tasks = [
+            manager.ScheduledTask(task.name, False) if task.name == job.task_name else task
+            for task in self.tasks
+        ]
 
     def create_child(self, *_args: object) -> dict[str, object]:
         self.children += 1

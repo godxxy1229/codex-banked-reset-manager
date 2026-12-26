@@ -42,11 +42,19 @@ unsafe fn capture(h: HWND, name: &str, manager: bool) {
         // visible child controls to paint the current state into the capture DC.
         let saved = SaveDC(dc);
         SetViewportOrgEx(dc, origin.x - r.left, origin.y - r.top, null_mut());
-        paint_client(h, &view(), dc, bounds, colors());
-        for id in BUTTON_ORDER.into_iter().chain([STATUS]) {
+        // Printing child controls into one DC bypasses normal HWND clipping.
+        // Reproduce the client and detail viewport, including negative scroll offsets.
+        IntersectClipRect(dc, 0, 0, bounds.right, bounds.bottom);
+        let s = view();
+        paint_client(h, &s, dc, bounds, colors());
+        for id in BUTTON_ORDER.into_iter().chain([STATUS, SCROLL]) {
             let ctl = GetDlgItem(h, id);
             if ctl.is_null() || IsWindowVisible(ctl) == 0 {
                 continue;
+            }
+            let child = SaveDC(dc);
+            if (4..=LAST_BUTTON).contains(&id) && !s.setup {
+                IntersectClipRect(dc, 0, s.px(s.scroll_top()), bounds.right, s.px(s.target()));
             }
             let mut drawing: DRAWITEMSTRUCT = std::mem::zeroed();
             drawing.CtlID = id as u32;
@@ -59,12 +67,20 @@ unsafe fn capture(h: HWND, name: &str, manager: bool) {
             let mut pos = POINT { x: 0, y: 0 };
             ClientToScreen(ctl, &mut pos);
             SetViewportOrgEx(dc, pos.x - r.left, pos.y - r.top, null_mut());
-            draw_control(&drawing, &view());
+            if id == SCROLL {
+                SendMessageW(ctl, WM_PRINTCLIENT, dc as _, PRF_CLIENT as _);
+            } else {
+                if GetFocus() == ctl {
+                    drawing.itemState |= ODS_FOCUS;
+                }
+                draw_control(&drawing, &s);
+            }
+            RestoreDC(dc, child);
         }
         RestoreDC(dc, saved);
         let mut primary = POINT { x: 30, y: 16 };
         ClientToScreen(GetDlgItem(h, 2), &mut primary);
-        if !view().busy && view().emphasized(2) {
+        if !s.busy && s.emphasized(2) && access::usable(h, GetDlgItem(h, 2)) {
             assert_ne!(
                 GetPixel(dc, primary.x - r.left, primary.y - r.top),
                 colors().bg
@@ -108,6 +124,7 @@ unsafe fn capture(h: HWND, name: &str, manager: bool) {
         visible.top - r.top,
         SRCCOPY,
     );
+    GdiFlush();
     SelectObject(output, old);
     DeleteDC(output);
     SelectObject(dc, prev);
@@ -338,11 +355,12 @@ unsafe fn check_fits(h: HWND) {
     }
     ReleaseDC(h, dc);
 }
-unsafe fn guide_pages(h: HWND) {
+unsafe fn guide_pages(h: HWND, context: Option<&str>) {
     use windows_sys::Win32::UI::Controls::{BST_CHECKED, IsDlgButtonChecked};
     let language = view().l;
     for l in 0..5 {
         edit(|v| v.l = l);
+        let expected = guide::pages(&view());
         let d = CreateDialogParamW(
             GetModuleHandleW(null()),
             guide::RESOURCE,
@@ -352,6 +370,8 @@ unsafe fn guide_pages(h: HWND) {
         );
         assert!(!d.is_null());
         ShowWindow(d, SW_SHOWNOACTIVATE);
+        let initial = 101 + expected.initial as i32;
+        assert_eq!(IsDlgButtonChecked(d, initial), BST_CHECKED);
         let mut texts = std::collections::HashSet::new();
         for (id, name) in [
             (101, "first"),
@@ -359,8 +379,12 @@ unsafe fn guide_pages(h: HWND) {
             (103, "late"),
             (104, "history"),
         ] {
-            SetFocus(GetDlgItem(d, id));
-            SendMessageW(GetDlgItem(d, id), BM_CLICK, 0, 0);
+            if context.is_none() {
+                SetFocus(GetDlgItem(d, id));
+                SendMessageW(GetDlgItem(d, id), BM_CLICK, 0, 0);
+            } else if id != initial {
+                continue;
+            }
             assert_eq!(IsDlgButtonChecked(d, id), BST_CHECKED);
             for item in [id, 110, 111, IDOK] {
                 let ctl = GetDlgItem(d, item);
@@ -374,6 +398,10 @@ unsafe fn guide_pages(h: HWND) {
                 let prev = SelectObject(dc, SendMessageW(ctl, WM_GETFONT, 0, 0) as _);
                 let wrap = if item == 110 {
                     assert!(texts.insert(buf[..n as usize].to_vec()));
+                    assert_eq!(
+                        String::from_utf16_lossy(&buf[..n as usize]),
+                        expected.text[(id - 101) as usize]
+                    );
                     DT_WORDBREAK
                 } else {
                     DT_SINGLELINE
@@ -396,13 +424,15 @@ unsafe fn guide_pages(h: HWND) {
                     bounds.bottom
                 );
             }
-            if l < 2 {
-                // Let the system theme finish the radio button transition.
+            if context.is_some() || l < 2 {
+                // Wait for native controls to finish their first paint or tab
+                // transition before PrintWindow samples the dialog surface.
                 UpdateWindow(d);
                 std::thread::sleep(std::time::Duration::from_millis(220));
+                let suffix = ["-en", "", "-ja", "-zh-cn", "-zh-tw"][l];
                 capture(
                     d,
-                    &format!("guide-{name}{}", if l == 0 { "-en" } else { "" }),
+                    &format!("guide-{}{suffix}", context.unwrap_or(name)),
                     false,
                 );
             }
@@ -478,6 +508,23 @@ unsafe fn check_details_opening(h: HWND) {
     place(original.left, original.top);
 }
 
+unsafe fn assert_button_focus(h: HWND, ctl: HWND, id: i32) {
+    let mut rect: RECT = std::mem::zeroed();
+    assert_ne!(GetWindowRect(ctl, &mut rect), 0);
+    let area = access::work_area(h).unwrap();
+    assert_eq!(
+        GetFocus(),
+        ctl,
+        "button {id} at {:?}, work area {:?}, focus {}, scroll {}/{}",
+        (rect.left, rect.top, rect.right, rect.bottom),
+        (area.left, area.top, area.right, area.bottom),
+        GetDlgCtrlID(GetFocus()),
+        view().scroll,
+        view().overflow()
+    );
+    assert!(access::usable(h, ctl), "button {id} must be fully visible");
+}
+
 unsafe fn check_tab_cycle(h: HWND) {
     let count = BUTTON_ORDER.len();
     SetFocus(GetDlgItem(h, BUTTON_ORDER[0]));
@@ -488,31 +535,78 @@ unsafe fn check_tab_cycle(h: HWND) {
             assert_eq!(ctl, GetDlgItem(h, id));
             SetFocus(ctl);
             access::reveal(h);
-            assert_eq!(GetFocus(), ctl);
-            assert!(access::usable(h, ctl));
+            assert_button_focus(h, ctl, id);
             if id >= 4 {
                 let mut r: RECT = std::mem::zeroed();
                 assert_ne!(GetWindowRect(ctl, &mut r), 0);
                 MapWindowPoints(null_mut(), h, (&mut r as *mut RECT).cast(), 2);
                 let s = view();
-                assert!(r.top >= s.px(s.detail_top()) && r.bottom <= s.px(s.target()));
+                assert!(r.top >= s.px(s.scroll_top()) && r.bottom <= s.px(s.target()));
             }
         }
     }
 }
 
+// Exercise actual child HWNDs with a smaller work area, without changing
+// the user's display or relying on a particular monitor resolution.
+unsafe fn check_short_desktop(h: HWND) {
+    let monitor = access::work_area(h).unwrap();
+    for scale in [120, 144, 168, 192] {
+        let mut border: RECT = std::mem::zeroed();
+        assert_ne!(AdjustWindowRectExForDpi(&mut border, STYLE, 0, 0, scale), 0);
+        for room in [470, 549, 550, 553] {
+            let mut area = monitor;
+            area.bottom = area.top + room + border.bottom - border.top;
+            access::PREVIEW_WORK_AREA.set(Some(area));
+            edit(|s| {
+                s.scale = scale as _;
+                s.details = true;
+                s.scroll = 0;
+            });
+            layout_controls(h, Layout::Fit);
+            check_tab_cycle(h);
+            let remove = GetDlgItem(h, 7);
+            SetFocus(remove);
+            access::reveal(h);
+            let mut r: RECT = std::mem::zeroed();
+            assert_ne!(GetWindowRect(remove, &mut r), 0);
+            assert!(r.top >= area.top && r.bottom <= area.bottom);
+            assert!(access::usable(h, remove));
+            if scale == 192 && room == 470 {
+                assert!(view().whole_page() && view().scroll > 0);
+                focus_cue(h, true);
+                snapshot(h, "short-desktop-focus");
+                focus_cue(h, false);
+            }
+        }
+    }
+    access::PREVIEW_WORK_AREA.set(None);
+    eprintln!("Tab and Shift+Tab across 16 short work areas passed");
+}
+
 unsafe fn check_keyboard(h: HWND) {
     let initial = view();
-    edit(|s| {
-        s.details = true;
-        s.scale = 192;
-    });
-    layout(h);
+    edit(|s| s.details = true);
+    // A passive layout intentionally preserves placement. Exercise the
+    // actual DPI-change handler with a suggested origin near the bottom,
+    // independent of where Windows cascaded the original compact window.
+    let change_dpi = |dpi: i32| {
+        let work = access::work_area(h).unwrap();
+        let mut suggested = work;
+        suggested.top = work.bottom - 100;
+        let pair = dpi as usize | ((dpi as usize) << 16);
+        SendMessageW(h, WM_DPICHANGED, pair, (&suggested as *const RECT) as isize);
+        assert_eq!(view().scale, dpi);
+        let mut window: RECT = std::mem::zeroed();
+        assert_ne!(GetWindowRect(h, &mut window), 0);
+        assert!(window.top >= work.top && window.bottom <= work.bottom);
+    };
+    change_dpi(192);
     for id in [1, 2, 4] {
         let ctl = GetDlgItem(h, id);
         SetFocus(ctl);
         access::reveal(h);
-        assert_eq!(GetFocus(), ctl);
+        assert_button_focus(h, ctl, id);
         edit(|s| s.busy = true);
         layout(h);
         assert_eq!(GetFocus(), h);
@@ -535,8 +629,7 @@ unsafe fn check_keyboard(h: HWND) {
     // Force a short logical viewport even on a large monitor. Scrolling
     // away from Uninstall must leave the next key on a visible control.
     let scale = (access::room(h, 96) * 96 / 340).max(192);
-    edit(|s| s.scale = scale);
-    layout(h);
+    change_dpi(scale);
     check_tab_cycle(h);
     // Page Down cuts through the upper row. Do not scroll back to that row.
     access::scroll_to(h, 0);
@@ -573,6 +666,7 @@ unsafe fn check_keyboard(h: HWND) {
         }
         assert!(access::usable(h, remove));
     }
+    check_short_desktop(h);
     SetFocus(h);
     edit(|s| *s = initial);
     layout(h);
@@ -617,7 +711,7 @@ pub(super) unsafe fn exercise(h: HWND) {
     ClientToScreen(h, &mut pt);
     let hit = SendMessageW(h, WM_NCHITTEST, 0, ((pt.y << 16) | (pt.x & 65535)) as isize);
     assert_eq!(hit, HTCAPTION as isize);
-    guide_pages(h);
+    guide_pages(h, None);
     measure(h);
     check_details_opening(h);
     check_keyboard(h);
@@ -707,8 +801,42 @@ pub(super) unsafe fn exercise(h: HWND) {
     edit(|v| v.complete_command("pause", Some("BUSY"), original.clone()));
     localized_snapshots(h, "pause-failed");
     assert_eq!(view().effective(), "pauseFailed");
-    edit(|v| v.failure = None);
+    let saved = json!({"enabled":false,"blocked":"ACCOUNT","lastResult":null});
+    for (op, code, name) in [
+        ("enable", "ACCOUNT", "first-account"),
+        ("check", "BLOCKED", "account-checked"),
+    ] {
+        edit(|v| {
+            v.details = true;
+            v.complete_command(op, Some(code), saved.clone());
+        });
+        localized_snapshots(h, name);
+        guide_pages(h, Some(name));
+    }
+    edit(|v| {
+        v.details = false;
+        v.msg = "";
+        v.failure = None;
+    });
     for (name, data) in [
+        ("empty", json!({"enabled":true,"syncState":"ready"})),
+        (
+            "sync-missing",
+            json!({"enabled":true,"syncState":"missing","lastSync":utc(now()-300)}),
+        ),
+        (
+            "sync-disabled",
+            json!({"enabled":true,"syncState":"disabled"}),
+        ),
+        (
+            "sync-unknown",
+            json!({"enabled":true,"syncState":"unknown","syncError":"TASK"}),
+        ),
+        (
+            "paused-uncertain",
+            json!({"enabled":false,"lastResult":"INDETERMINATE",
+            "lastFailureCode":"CANCELLED","lastResultProvisional":false}),
+        ),
         (
             "removed",
             json!({"enabled":true,"lastResult":"DISARMED","lastFailureCode":controller::REMOVED}),
@@ -778,6 +906,13 @@ pub(super) unsafe fn exercise(h: HWND) {
         assert!(String::from_utf16_lossy(&buf[..n as usize]).starts_with(&view().tooltip()));
         localized_snapshots(h, name);
         edit(|v| v.preview = true);
+        if matches!(
+            name,
+            "empty" | "waiting-previous" | "on-hold" | "paused-uncertain"
+        ) || name.starts_with("sync-")
+        {
+            guide_pages(h, Some(name));
+        }
     }
     edit(|v| {
         v.data = original.clone();
@@ -813,6 +948,9 @@ pub(super) unsafe fn exercise(h: HWND) {
             json!({"enabled":true,"blocked":"TIME","time":"unknown","lastSync":"2029-12-31T09:30:00Z"}),
         ),
         ("no-cli", json!({"enabled":true,"blocked":"NO_CLI"})),
+        ("signature", json!({"enabled":true,"blocked":"SIGNATURE"})),
+        ("long-path", json!({"enabled":true,"blocked":"LONG_PATH"})),
+        ("schema", json!({"enabled":true,"blocked":"SCHEMA"})),
         (
             "cli-kept",
             json!({"enabled":true,"blocked":"CLI_PATH","schedule":sample()["schedule"]}),
@@ -920,6 +1058,7 @@ pub(super) unsafe fn exercise(h: HWND) {
         "runnerOnly":true,"repair":null,"schedule":null,"syncState":"missing"})
     });
     localized_snapshots(h, "setup-runner-only");
+    guide_pages(h, Some("setup-runner-only"));
     edit(|v| {
         v.msg = "MIGRATION";
         v.data = json!({"interrupted":true});
@@ -1309,6 +1448,8 @@ fn file_only_restore_keeps_the_install_route_and_explains_unchanged_tasks() {
             assert_eq!(s.effective(), "repairRunnerTitle");
             assert_eq!(s.setup_hint(), tr(l, "runnerOnly"));
             assert_eq!(s.runner_note(), Some(tr(l, note)));
+            let guide = guide::pages(&s);
+            assert!(guide.text[guide.initial].contains(tr(l, note)));
             assert_eq!(
                 s.spoken().lines().collect::<Vec<_>>(),
                 [tr(l, "repairRunnerTitle"), tr(l, "runnerOnly"), tr(l, note)]
@@ -1681,36 +1822,49 @@ fn reservation_and_previous_outcome_stay_distinct() {
     }
 }
 
+const CLI_ERRORS: [&str; 6] = [
+    "NO_CLI",
+    "CLI_VERSION",
+    "CLI_PATH",
+    "SIGNATURE",
+    "LONG_PATH",
+    "SCHEMA",
+];
+
 #[test]
 fn cli_errors_name_the_next_step() {
     for l in 0..5 {
         let mut seen = Vec::new();
-        for code in ["NO_CLI", "CLI_VERSION", "CLI_PATH"] {
+        for code in CLI_ERRORS {
             let mut s = blocked(code, json!({}));
             s.l = l;
             let (title, hint) = s.message();
             assert_eq!(title, tr(l, code));
             assert_eq!(hint, next_step(l, code).unwrap());
             assert_ne!(hint, tr(l, "trouble"));
+            assert_eq!(s.detail_code(), Some(code));
+            assert!(s.spoken().contains(&hint));
+            s.data["schedule"] = schedule(2_000_000_000);
+            assert!(s.held() && s.spoken().contains(&hint));
+            assert!(s.tooltip().contains(title));
+            let guide = guide::pages(&s);
+            assert!(guide.text[guide.initial].contains(&hint));
             seen.push((title, hint));
             // Setup has no Details pane, so it shows the step directly.
             let setup = View {
                 setup: true,
-                msg: match code {
-                    "NO_CLI" => "NO_CLI",
-                    "CLI_VERSION" => "CLI_VERSION",
-                    _ => "CLI_PATH",
-                },
+                msg: code,
                 l,
                 ..View::default()
             };
             assert_eq!(setup.setup_hint(), next_step(l, code).unwrap());
+            assert_eq!(setup.spoken(), format!("{title}\n{}", setup.setup_hint()));
         }
         seen.dedup();
-        assert_eq!(seen.len(), 3, "language {l}");
+        assert_eq!(seen.len(), CLI_ERRORS.len(), "language {l}");
     }
     let other = blocked("ACCOUNT", json!({}));
-    assert_eq!(other.message().1, tr(0, "trouble"));
+    assert_eq!(other.message().1, tr(0, "accountRefresh"));
     let setup = View {
         setup: true,
         msg: "WRITE",
@@ -1931,7 +2085,7 @@ fn error_texts_fit_at_common_dpi() {
                     let (title, hint) = s.message();
                     [(title.to_string(), 18, true, 428), (hint, 14, false, 428)]
                 };
-                for code in ["NO_CLI", "CLI_VERSION", "CLI_PATH"] {
+                for code in CLI_ERRORS {
                     let mut s = blocked(code, json!({}));
                     s.l = l;
                     checks.extend(message(&s));
@@ -1941,6 +2095,20 @@ fn error_texts_fit_at_common_dpi() {
                     let mut kept = blocked(code, json!({"schedule":schedule}));
                     kept.l = l;
                     checks.push((kept.status_line(), 14, true, 280));
+                }
+                for key in ["syncMissing", "syncDisabled", "syncUnknown", "ACCOUNT"] {
+                    checks.push((tr(l, key).into(), 18, true, 428));
+                }
+                for key in ["accountReady", "historyFirst"] {
+                    checks.push((tr(l, key).into(), 22, true, 428));
+                }
+                checks.push((tr(l, "historyFirst").into(), 14, true, 280));
+                checks.push((tr(l, "previousErrorCode").into(), 14, false, 142));
+                for key in ["syncRepair", "syncRetry", "accountStart", "accountVerify"] {
+                    checks.push((tr(l, key).into(), 14, false, 428));
+                }
+                for key in ["accountRefresh", "accountSetup"] {
+                    checks.push((tr(l, key).into(), 14, false, 402));
                 }
                 for extra in [last.clone(), json!({"time":"unknown"})] {
                     let mut s = blocked("TIME", extra);

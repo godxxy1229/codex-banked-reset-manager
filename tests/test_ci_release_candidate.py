@@ -22,7 +22,7 @@ class WorkflowTests(unittest.TestCase):
         gate = jobs["release-candidate"]
         required = re.search(r"(?m)^    needs: \[(.+)\]$", gate).group(1).split(", ")
         self.assertEqual(set(required), {
-            "rust", "python", "com", "package", "windows-arm", "com-tests-x64", "windows-arm-com",
+            "rust", "python", "com", "linux-cli", "package", "windows-arm", "com-tests-x64", "windows-arm-com",
         })
         self.assertIn("if: github.event_name != 'pull_request'", gate)
         self.assertNotRegex(gate, r"always\(|failure\(|cancelled\(|continue-on-error|upload-artifact|package\.ps1")
@@ -32,6 +32,20 @@ class WorkflowTests(unittest.TestCase):
             self.assertIn("artifact-ids: ${{ needs.package.outputs.artifact-id }}", jobs[job])
         self.assertIn("EXE_SHA256: ${{ needs.package.outputs.sha256 }}", gate)
         self.assertIn("run: tests/ci_release_candidate.ps1", gate)
+        self.assertIn('python: ["3.11", "3.12", "3.14"]', jobs["python"])
+        self.assertIn('os: [ubuntu-24.04, ubuntu-24.04-arm]', jobs["linux-cli"])
+        self.assertIn('npm: ["11.12.0", "12.2.3"]', jobs["linux-cli"])
+        self.assertIn('tests/ci_linux_cli.py --arch "${{ matrix.arch }}" --npm "${{ matrix.npm }}"',
+                      jobs["linux-cli"])
+        self.assertIn('npm: "11.12.0", python: "3.11"', jobs["linux-cli"])
+        self.assertIn('npm: "12.2.3", python: "3.14"', jobs["linux-cli"])
+        self.assertIn('actions/setup-python@', jobs["linux-cli"])
+        self.assertNotIn("continue-on-error", jobs["linux-cli"])
+        self.assertIn("CARGO_TARGET_DIR", jobs["package"])
+        self.assertIn("Get-FileHash -LiteralPath $built", jobs["package"])
+        for job, host in (("package", "X64"), ("windows-arm", "Arm64")):
+            self.assertIn("tests/ci_windows_arm.ps1 -Executable dist/CodexResetManager-x64.exe "
+                          f"-HostArchitecture {host}", jobs[job])
         self.assertIn('CODEX_RESET_TEST_X64_ON_ARM64: "1"', jobs["windows-arm"])
         self.assertIn("ci_signed_cli.ps1 -Architecture arm64 -Version All", jobs["windows-arm"])
 

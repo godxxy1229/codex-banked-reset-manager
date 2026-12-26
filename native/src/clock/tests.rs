@@ -4,6 +4,26 @@ use super::*;
 const GOOD: R<(f64, f64)> = Ok((0.02, 0.5));
 
 #[test]
+fn corrected_readings_preserve_fractions_without_extending_sample_age() {
+    let base = Duration::from_secs(1_900_000_000);
+    let age = Duration::from_millis(59_999);
+    for (offset, expected_ms) in [(-0.100, 59_899), (0.0, 59_999), (0.501, 60_500)] {
+        let clock = Clock {
+            offset,
+            state: "corrected",
+            tick: Instant::now(),
+            base: base.as_secs_f64(),
+        };
+        assert_eq!(
+            clock.corrected(base + age, age),
+            Ok(base + Duration::from_millis(expected_ms))
+        );
+        let expired = Duration::from_secs(60);
+        assert_eq!(clock.corrected(base + expired, expired), Err("TIME"));
+    }
+}
+
+#[test]
 fn chart_rows_and_their_failures() {
     let row = "Tracking example\nheader\n1, 2, 3, 0.0213, -0.5";
     assert_eq!(parse(row), Ok((0.0213, -0.5)));

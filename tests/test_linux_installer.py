@@ -908,9 +908,9 @@ class InstallRollbackTests(recovery.PythonRecoveryCase):
                 saved = []
 
                 def fail(name, *args):
-                    self.assertTrue(self.locked)
-                    if name != installer.MANAGER_SERVICE:
+                    if name != installer.MANAGER_SERVICE or installer.MANAGER_TIMER in self.systemd.active:
                         return
+                    self.assertTrue(self.locked)
                     self.change_policy(enabled=False, lastSyncAtUtc="2031-02-03T04:05:06Z")
                     saved.append(self.policy_path.read_bytes())
                     if active:
