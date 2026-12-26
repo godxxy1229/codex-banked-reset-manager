@@ -33,18 +33,18 @@ from typing import Any, Callable, Mapping, Protocol, Sequence
 
 
 UTC = timezone.utc
-APP_VERSION = "3.0.0-beta.11"
+APP_VERSION = "3.0.0-beta.12"
 REMOVED_BEFORE_DISPATCH = "REMOVED_BEFORE_DISPATCH"
 POLICY_SCHEMA_VERSION = 1
 MINIMUM_SCHEDULE_MARGIN_SECONDS = 600
 TASK_START_LEAD_SECONDS = 345
 WINDOWS_START_LEAD = 525
 INSUFFICIENT_LEAD_TIME = "INSUFFICIENT_LEAD_TIME"
-LEAD_TIME_QUARANTINE_REASONS = {
-    INSUFFICIENT_LEAD_TIME,
-    "EARLIER_CREDIT_TOO_LATE",
-    "CLI_CHANGED_TOO_LATE",
-}
+WAITING_FOR_PREVIOUS = "WAITING_FOR_PREVIOUS"
+SKIPPED_BEFORE_ENROLLMENT = "SKIPPED_BEFORE_ENROLLMENT"
+# Only these reasons originate from a candidate rejected before enrollment.
+NEW_CREDIT_TOO_LATE = {INSUFFICIENT_LEAD_TIME, "EARLIER_CREDIT_TOO_LATE"}
+LEAD_TIME_QUARANTINE_REASONS = NEW_CREDIT_TOO_LATE | {"CLI_CHANGED_TOO_LATE"}
 TERMINAL_STATES = {
     "SUCCEEDED",
     "NO_ACTION",
@@ -260,9 +260,10 @@ def _read_object(path: Path, code: str) -> dict[str, Any]:
 class FileLock:
     """One-byte advisory lock shared by manager processes and the v2 guard."""
 
-    def __init__(self, path: Path, *, busy_code: str) -> None:
+    def __init__(self, path: Path, *, busy_code: str, blocking: bool = False) -> None:
         self.path = path
         self.busy_code = busy_code
+        self.blocking = blocking
         self.stream: Any = None
 
     def __enter__(self) -> "FileLock":
@@ -277,11 +278,13 @@ class FileLock:
             if os.name == "nt":
                 import msvcrt
 
-                msvcrt.locking(self.stream.fileno(), msvcrt.LK_NBLCK, 1)
+                mode = msvcrt.LK_LOCK if self.blocking else msvcrt.LK_NBLCK
+                msvcrt.locking(self.stream.fileno(), mode, 1)
             else:
                 import fcntl
 
-                fcntl.flock(self.stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                flags = fcntl.LOCK_EX if self.blocking else fcntl.LOCK_EX | fcntl.LOCK_NB
+                fcntl.flock(self.stream.fileno(), flags)
         except OSError as error:
             self.stream.close()
             self.stream = None
@@ -2211,11 +2214,69 @@ class Controller:
             }
         )
 
+    @staticmethod
+    def _valid_skipped_target(entry: Mapping[str, Any]) -> bool:
+        granted, expires = entry["grantedAt"], entry["expiresAt"]
+        if (type(granted) is not int or type(expires) is not int
+                or not 0 < granted < expires < 253402300800 or entry["resetType"] != "codexRateLimits"):
+            return False
+        try:
+            _utc_epoch(entry["firstSeenAtUtc"])
+            if entry["absentObservedAtUtc"] is not None:
+                _utc_epoch(entry["absentObservedAtUtc"])
+        except ManagerError:
+            return False
+        return True
+
+    @staticmethod
+    def _unconfirmed_request(policy: Mapping[str, Any], at: float) -> bool:
+        last = policy.get("lastResult")
+        if not last or last["state"] != "INDETERMINATE":
+            return False
+        try:
+            return _utc_epoch(last["expiresAtUtc"]) > at
+        except ManagerError:
+            return True
+
+    def _release_unenrolled(
+        self, policy: dict[str, Any], jobs: Sequence[Job], credits: Sequence[Credit]
+    ) -> None:
+        """A skipped candidate can stop holding up a different credit after a verified absence."""
+        if (not isinstance(self.services, LinuxServices) or policy["currentJob"] is not None
+                or not any(e["reason"] in NEW_CREDIT_TOO_LATE for e in policy["quarantine"])):
+            return
+        at = self._verified_now()
+        present = {credit.credit_sha256 for credit in credits}
+        enrolled = set()
+        for job in jobs:
+            if not job.terminal or (job.expires_at > at and job.state != "SUCCEEDED"
+                                   and (job.state == "INDETERMINATE" or job.schema_version < 2
+                                        or not job.pre_dispatch)):
+                return
+            enrolled.add(job.credit_sha256)
+        # No proof from an ambiguous result, even if its manifest was lost.
+        if self._unconfirmed_request(policy, at):
+            return
+        for entry in policy["quarantine"]:
+            digest = entry["creditIdSha256"]
+            if (entry["reason"] in NEW_CREDIT_TOO_LATE and digest not in present
+                    and digest not in enrolled and self._valid_skipped_target(entry)
+                    and at < entry["expiresAt"]):
+                # Keep the hash and evidence of absence so every later check
+                # still rejects a reappearance, including the final write.
+                entry["reason"] = SKIPPED_BEFORE_ENROLLMENT
+                if entry["absentObservedAtUtc"] is None:
+                    entry["absentObservedAtUtc"] = _utc_text(at)
+
     def _quarantine_barrier(self, policy: dict[str, Any], credits: Sequence[Credit]) -> bool:
         by_hash = {credit.credit_sha256: credit for credit in credits}
         unresolved = False
         for entry in policy["quarantine"]:
             present = by_hash.get(entry["creditIdSha256"])
+            if entry["reason"] == SKIPPED_BEFORE_ENROLLMENT and (
+                entry["absentObservedAtUtc"] is None or not self._valid_skipped_target(entry)
+            ):
+                raise ManagerError("POLICY_INVALID")
             if present is not None:
                 if entry["absentObservedAtUtc"] is not None:
                     raise ManagerError("QUARANTINED_CREDIT_REAPPEARED")
@@ -2229,9 +2290,18 @@ class Controller:
             else:
                 if entry["absentObservedAtUtc"] is None:
                     entry["absentObservedAtUtc"] = _utc_text(self.now())
-                if entry["reason"] != REMOVED_BEFORE_DISPATCH and self._verified_now() < entry["expiresAt"]:
+                if (entry["reason"] not in {REMOVED_BEFORE_DISPATCH, SKIPPED_BEFORE_ENROLLMENT}
+                        and self._verified_now() < entry["expiresAt"]):
                     unresolved = True
         return unresolved
+
+    def _terminal_result(self, job: Job) -> dict[str, Any]:
+        return {
+            "state": job.state,
+            "atUtc": job.terminal_at or _utc_text(self.now()),
+            "expiresAtUtc": _utc_text(job.expires_at),
+            "failureCode": job.failure_code,
+        }
 
     def _terminal_reconciled(
         self,
@@ -2242,12 +2312,7 @@ class Controller:
         explicit_enable: bool = False,
     ) -> bool:
         """Return True when the terminal job's succession barrier has cleared."""
-        policy["lastResult"] = {
-            "state": job.state,
-            "atUtc": job.terminal_at or _utc_text(self.now()),
-            "expiresAtUtc": _utc_text(job.expires_at),
-            "failureCode": job.failure_code,
-        }
+        policy["lastResult"] = self._terminal_result(job)
         current = next((credit for credit in credits if credit.credit_sha256 == job.credit_sha256), None)
         if current is not None and not self._credit_matches_job(current, job):
             raise ManagerError("TARGET_METADATA_CHANGED")
@@ -2304,6 +2369,23 @@ class Controller:
                 return True
             raise ManagerError(job.failure_code or "JOB_FAILED")
         if job.state in {"DISARMED", "SUPERSEDED_CLI", "CLEANED"}:
+            if (isinstance(self.services, LinuxServices) and job.state == "DISARMED"
+                    and job.failure_code == "USER_CANCELLED"):
+                marker = job.path.with_suffix(".json.cancel")
+                if (job.schema_version != 2 or job.armed or job.path.parent != self.manifest_dir
+                        or job.account_sha256 != policy["accountEmailSha256"] or marker.is_symlink()):
+                    raise ManagerError("DISARM_FAILED")
+                evidence = _read_object(marker, "DISARM_FAILED")
+                if (set(evidence) != {"schemaVersion", "jobId", "requestedAtUtc"}
+                        or type(evidence["schemaVersion"]) is not int or evidence["schemaVersion"] != 1
+                        or evidence["jobId"] != job.job_id):
+                    raise ManagerError("DISARM_FAILED")
+                _utc_epoch(evidence["requestedAtUtc"])
+                self.services.verify_retired(job)
+                if not job.pre_dispatch:
+                    # Older guards could record USER_CANCELLED between two writes.
+                    self._quarantine_credit(policy, job, "USER_CANCELLED")
+                return True
             if (isinstance(self.services, LinuxServices) and any(
                 entry["creditIdSha256"] == job.credit_sha256
                 and entry["reason"] == REMOVED_BEFORE_DISPATCH
@@ -2517,6 +2599,8 @@ class Controller:
             }
             policy["currentJob"] = None
             current = None
+        if current is None:
+            self._release_unenrolled(policy, jobs, credits)
         if self._quarantine_barrier(policy, credits):
             self._save_policy(policy)
             return self._status_from(policy, current, time_state=time_state, reservation="waiting")
@@ -2650,9 +2734,23 @@ class Controller:
             return True
         return self.services.binary_pin_available(job)
 
+    def _installation_hold(self, policy: Mapping[str, Any]) -> str | None:
+        # The installer alone can compare both units with its recovery record.
+        # Keep a user's pause effective even if publishing the record failed.
+        if policy["enabled"] or not isinstance(self.services, LinuxServices):
+            return None
+        if os.path.lexists(self.state_dir / "python-replacement.json"):
+            return "PYTHON_REPLACEMENT_PENDING"
+        if ((policy.get("blocked") or {}).get("code") == "INSTALL_TASK_UNVERIFIED"
+                or os.path.lexists(self.state_dir / "install-verification.json")):
+            return "INSTALL_TASK_UNVERIFIED"
+        return None
+
     def _mutating_operation(self, operation: Callable[[dict[str, Any], list[Job]], dict[str, Any]]) -> dict[str, Any]:
         with self._controller_lock(), self._dispatch_lock():
             policy = self._load_policy()
+            if self._installation_hold(policy):
+                return self._status_from(policy, self._adopt(policy, self._jobs()), time_state="unknown")
             jobs: list[Job] = []
             try:
                 self._recover_enrollment(policy)
@@ -2730,15 +2828,43 @@ class Controller:
 
         return self._mutating_operation(action)
 
+    def _publish_pause(self, policy: dict[str, Any]) -> None:
+        """Revoke consent without waiting for dispatch.lock or a server reply."""
+        if not isinstance(self.services, LinuxServices):
+            self._save_policy(policy)
+            return
+        with FileLock(self.state_dir / "consume.lock", busy_code="DISARM_FAILED", blocking=True):
+            # A guard returning from a read must see the matching marker by
+            # the time it observes disabled consent. Never mark a final failure.
+            try:
+                ref = policy["currentJob"]
+                if ref is None:
+                    return
+                path = Path(ref["manifestPath"]).resolve()
+                if path.parent != self.manifest_dir or path.suffix != ".json":
+                    raise ManagerError("CURRENT_JOB_MISMATCH")
+                job = _read_job(path)
+                if job.job_id != ref["jobId"]:
+                    raise ManagerError("CURRENT_JOB_MISMATCH")
+                marker = path.with_suffix(".json.cancel")
+                if (not job.terminal or job.state == "INDETERMINATE") and not (
+                    marker.exists() or marker.is_symlink()
+                ):
+                    _atomic_json(marker, {
+                        "schemaVersion": 1, "jobId": job.job_id,
+                        "requestedAtUtc": _utc_text(self.now()),
+                    })
+            finally:
+                self._save_policy(policy)
+
     def pause(self) -> dict[str, Any]:
-        # Pause deliberately does not acquire dispatch.lock. A live guard may
-        # own it for the whole T-5 window; guard._disarm first writes the
-        # cancellation marker and then performs a non-blocking manifest update.
         with self._controller_lock():
             policy = self._load_policy()
+            if self._installation_hold(policy):
+                return self._status_from(policy, self._adopt(policy, self._jobs()), time_state="unknown")
             policy["enabled"] = False
             self._clear_block(policy)
-            self._save_policy(policy)
+            self._publish_pause(policy)
             jobs = self._jobs()
             active = [job for job in jobs if not job.terminal]
             current = self._ref_job(policy, jobs) if policy["currentJob"] else None
@@ -2749,10 +2875,11 @@ class Controller:
             # crash-safe terminal INDETERMINATE sentinel while it retains the
             # raw ID in memory. Request cancellation for the referenced job
             # even though its persisted state already looks terminal.
-            failed_check = (isinstance(self.services, LinuxServices) and current is not None
-                            and current.failed_before_dispatch)
-            if failed_check:
-                # These final failures cannot send. Keep the timer stopped without
+            linux = isinstance(self.services, LinuxServices)
+            finished = (linux and current is not None and current.terminal
+                        and current.state != "INDETERMINATE" and not current.armed)
+            if finished:
+                # These final results cannot send. Keep the timer stopped without
                 # fabricating a pending cancellation on an already finished job.
                 if current.matches_linux_timer():
                     self.services.disable_task(current.task_name)
@@ -2760,17 +2887,19 @@ class Controller:
                 cancellation_targets[current.job_id] = current
             for job in cancellation_targets.values():
                 self.services.disarm(job)
-            if len(active) == 1 and not failed_check:
+            if len(active) == 1 and not finished:
                 current = active[0]
                 with contextlib.suppress(ManagerError):
                     current = _read_job(active[0].path)
                 policy["currentJob"] = self._current_ref(current)
-            if current is not None:
+            if linux and current is not None and current.terminal:
+                policy["lastResult"] = self._terminal_result(current)
+            elif current is not None:
                 policy["lastResult"] = {
                     "state": current.state if current.terminal else "CANCEL_REQUESTED",
                     "atUtc": _utc_text(self.now()),
                     "expiresAtUtc": _utc_text(current.expires_at),
-                    "failureCode": current.failure_code if failed_check else None,
+                    "failureCode": None,
                 }
             self._save_policy(policy)
             self._notify_once(
@@ -2847,17 +2976,26 @@ class Controller:
             return None
         now = self.now()
         late: set[str] = set()
+        waiting_for_previous = False
+        if self._unconfirmed_request(policy, now):
+            return None
         for entry in policy["quarantine"]:
             expires = entry["expiresAt"]
             if type(expires) is not int:
                 return None
             absent = entry["absentObservedAtUtc"] is not None
-            if absent and (now >= expires or entry["reason"] == REMOVED_BEFORE_DISPATCH):
+            if absent and (now >= expires or entry["reason"] in {
+                REMOVED_BEFORE_DISPATCH, SKIPPED_BEFORE_ENROLLMENT
+            }):
                 continue
             if entry["reason"] not in LEAD_TIME_QUARANTINE_REASONS:
                 return None
-            if not absent and now < expires:
+            if absent:
+                waiting_for_previous = True
+            elif now < expires:
                 late.add(entry["creditIdSha256"])
+        if waiting_for_previous:
+            return WAITING_FOR_PREVIOUS
         if not late:
             return None
         try:
@@ -2882,7 +3020,8 @@ class Controller:
         reservation: str | None = None,
     ) -> dict[str, Any]:
         blocked = policy.get("blocked")
-        blocked_code = blocked.get("code") if isinstance(blocked, Mapping) else None
+        setup = self._installation_hold(policy)
+        blocked_code = blocked.get("code") if isinstance(blocked, Mapping) else setup
         if blocked_code:
             automation = "attention"
         elif policy["enabled"]:
@@ -2906,16 +3045,31 @@ class Controller:
         cli_status = "compatible" if isinstance(approved, Mapping) else "pending"
         if blocked_code and blocked_code.startswith(("CLI_", "GUARD_")):
             cli_status = "attention"
+        reason = self._reservation_reason(policy, current, blocked_code)
+        extra = {"setupRecovery": setup} if setup else {}
+        if reason == WAITING_FOR_PREVIOUS:
+            until = max(entry["expiresAt"] for entry in policy["quarantine"]
+                        if entry["reason"] in LEAD_TIME_QUARANTINE_REASONS
+                        and entry["absentObservedAtUtc"] is not None)
+            extra["reservationReasonExpiresAtUtc"] = _utc_text(until)
+            reservation = "waiting"
+        last_result = policy.get("lastResult")
+        if (not policy["enabled"] and isinstance(self.services, LinuxServices)
+                and current is not None and current.terminal):
+            # The reply may have arrived after pause returned. Read the guard's
+            # final result without running reconciliation or changing consent.
+            last_result = self._terminal_result(current)
         return {
+            **extra,
             "automation": automation,
             "enabled": bool(policy["enabled"]),
             "nextExpiresAtUtc": _utc_text(current.expires_at) if current and not current.terminal else None,
             "nextProcessAtUtc": _utc_text(current.process_at) if current and not current.terminal else None,
             "cliStatus": cli_status,
             "timeStatus": time_state,
-            "lastResult": policy.get("lastResult"),
+            "lastResult": last_result,
             "reservationStatus": reservation,
-            "reservationReason": self._reservation_reason(policy, current, blocked_code),
+            "reservationReason": reason,
             "blockedCode": blocked_code,
         }
 
@@ -2933,6 +3087,17 @@ ERROR_MESSAGES = {
     "CHILD_INSTALL_FAILED": "Could not register the one-shot job.",
     "CHILD_TARGET_MISMATCH": "The selected reset changed during registration.",
     "ENROLLMENT_PENDING": "An interrupted registration needs a check.",
+    "INSTALL_TASK_UNVERIFIED": (
+        "Automatic use is paused. Restore the systemd user session and run setup again "
+        "to verify the existing reservation before enabling it."
+    ),
+    "PYTHON_REPLACEMENT_PENDING": (
+        "Automatic use is paused. Run setup again with --pause-and-replace-python "
+        "to finish cancelling the original reservation."
+    ),
+    "INSTALL_ROLLBACK_INCOMPLETE": (
+        "The reservation changed during setup. Check the reservation and its history before enabling automatic use."
+    ),
     "RESERVATION_MISSING": "An expiring reset has no reservation.",
     "RESERVATION_INACTIVE": "The reservation is no longer active.",
     "CLI_VALIDATION_FAILED": "Codex CLI compatibility could not be verified.",
@@ -2992,6 +3157,10 @@ def _human_status(status: Mapping[str, Any]) -> str:
         if (status.get("automation") == "on"
                 and status.get("reservationReason") == INSUFFICIENT_LEAD_TIME):
             lines.append("Reason: The remaining reset expires too soon to schedule automatic use safely.")
+        elif (status.get("automation") == "on"
+              and status.get("reservationReason") == WAITING_FOR_PREVIOUS
+              and isinstance(until := status.get("reservationReasonExpiresAtUtc"), str)):
+            lines.append(f"Reason: Waiting for the previous reset to expire at {_local_time(_utc_epoch(until))}.")
     expires = status.get("nextExpiresAtUtc")
     process = status.get("nextProcessAtUtc")
     if isinstance(expires, str):
@@ -3025,7 +3194,10 @@ def _human_status(status: Mapping[str, Any]) -> str:
     lines.append(f"{_system_time_label()}: {time_text}")
     if status.get("blockedCode"):
         lines.append(ERROR_MESSAGES.get(str(status["blockedCode"]), "A safety check needs attention."))
-    if linux and status.get("automation") == "attention":
+    if linux and status.get("setupRecovery") in ERROR_MESSAGES:
+        if status["setupRecovery"] != status.get("blockedCode"):
+            lines.append(ERROR_MESSAGES[status["setupRecovery"]])
+    elif linux and status.get("automation") == "attention":
         lines.append("Run 'codex-reset-manager doctor' for details.")
     return "\n".join(lines)
 

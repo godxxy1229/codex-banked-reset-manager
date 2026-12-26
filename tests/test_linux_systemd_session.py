@@ -506,17 +506,36 @@ class SystemdUserSessionTests(unittest.TestCase):
         self._install_contract_service(manifest_path, probe=True)
         created = int(time.time())
         trigger = created + 8
+        manifest = self._armed_manifest(created, trigger)
         manifest_path.write_text(json.dumps({
             "timer": self.job_timer, "directory": str(self.unit_dir),
-            "manifest": self._armed_manifest(created, trigger),
+            "manifest": manifest,
         }), encoding="utf-8")
         self._install_unit(self.job_timer, installer._consume_timer(
             self.job_service, dt.datetime.fromtimestamp(trigger, dt.timezone.utc)
         ))
         installer._systemctl("daemon-reload")
         installer._systemctl("enable", "--now", self.job_timer)
-        self._wait_for(self.job_marker.exists, "service did not report its identity")
+
+        # Let the real timer fire between the manager's timer and service reads.
+        # The probe checks its own live identity before publishing the marker.
+        show = guard._systemd_show
+        states: list[str] = []
+
+        def overlap(unit: str, properties: set[str]) -> dict[str, str]:
+            row = show(unit, properties)
+            states.append(row["SubState" if unit == self.job_timer else "ActiveState"])
+            if len(states) == 1:
+                self.assertEqual(states, ["waiting"])
+                self._wait_for(self.job_marker.exists, "service did not report its identity")
+            return row
+
+        with (mock.patch.object(guard, "_systemd_show", overlap),
+              self.assertRaises(guard.SystemdTriggerInProgressError)):
+            guard._validate_scheduled_task_contract(self.job_timer, manifest_path, manifest)
+        self.assertEqual(states, ["waiting", "activating", "running", "activating"])
         result = self.job_marker.read_text(encoding="utf-8")
+        self.job_marker.unlink()
         self.assertRegex(result, r"^verified [1-9][0-9]*$")
         self.assertNotEqual(result, f"verified {os.getpid()}")
         self._wait_for(lambda: self._show(self.job_service, "ActiveState") == "inactive",

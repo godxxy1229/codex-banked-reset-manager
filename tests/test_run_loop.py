@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import json
 import tempfile
@@ -121,8 +122,10 @@ class FakeTransport:
         params: object = None,
         *,
         timeout: float | None = None,
+        write_guard=None,
     ) -> Any:
-        self.requests.append((method, copy.deepcopy(params), timeout))
+        with write_guard or contextlib.nullcontext():
+            self.requests.append((method, copy.deepcopy(params), timeout))
         if method == "account/read":
             return account_response()
         if method == "account/rateLimits/read":
@@ -148,6 +151,9 @@ class FakeTransport:
 
 class RunLoopTests(unittest.TestCase):
     def setUp(self) -> None:
+        disable = mock.patch.object(guard, "_disable_task_best_effort", return_value=True)
+        disable.start()
+        self.addCleanup(disable.stop)
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
@@ -475,12 +481,17 @@ class RunLoopTests(unittest.TestCase):
             fake, clock, live=True, sleeper=request_pause
         )
 
-        self.assertEqual(result.state, "DISARMED")
         self.assert_exact_consume_params(fake, 1, expected_key=None)
         stored = self.read_manifest()
-        self.assertEqual(stored["state"], "DISARMED")
+        self.assertEqual(stored["state"], result.state)
         self.assertFalse(stored["armed"])
-        self.assertEqual(stored["execution"]["failureCode"], "USER_CANCELLED")
+        self.assertEqual(stored["execution"]["phase"], "postDispatch")
+        if guard._is_linux():
+            self.assertEqual(result.state, "NO_ACTION")
+            self.assertEqual(stored["execution"]["failureCode"], "POST_DISPATCH_NOTHING_TO_RESET")
+        else:
+            self.assertEqual(result.state, "DISARMED")
+            self.assertEqual(stored["execution"]["failureCode"], "USER_CANCELLED")
 
     def test_unresolved_ambiguous_outcomes_are_indeterminate(self) -> None:
         scenarios = {

@@ -102,11 +102,11 @@ jobs:
       matrix:
         include:
           - { label: Windows x64, os: windows-latest, arch: x64, python: "3.13",
-              required: test_transport test_installer_admission test_manager_subprocess test_ci_release_candidate }
+              required: test_transport test_linux_pause test_installer_admission test_manager_subprocess test_ci_release_candidate }
           - { label: Ubuntu x64, os: ubuntu-24.04, arch: x64, python: "3.12",
-              required: test_transport test_linux_guard test_linux_installer test_linux_manager test_linux_logs test_linux_python_recovery test_linux_dispatch_retry test_linux_status_reason }
+              required: test_transport test_linux_guard test_linux_installer test_linux_manager test_linux_logs test_linux_python_recovery test_linux_dispatch_retry test_linux_pause test_linux_status_reason }
           - { label: Ubuntu ARM64, os: ubuntu-24.04-arm, arch: arm64, python: "3.12",
-              required: test_transport test_linux_guard test_linux_installer test_linux_manager test_linux_logs test_linux_python_recovery test_linux_dispatch_retry test_linux_status_reason test_linux_arm64 }
+              required: test_transport test_linux_guard test_linux_installer test_linux_manager test_linux_logs test_linux_python_recovery test_linux_dispatch_retry test_linux_pause test_linux_status_reason test_linux_arm64 }
     steps:
       - uses: actions/checkout@v5
         with: { persist-credentials: false }

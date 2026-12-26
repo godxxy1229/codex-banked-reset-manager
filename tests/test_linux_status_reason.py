@@ -125,13 +125,111 @@ class LinuxStatusReasonTests(unittest.TestCase):
         self.assertEqual(status["reservationStatus"], "scheduled")
         self.assert_no_reason(status)
 
-    def test_reason_ends_when_the_reset_disappears(self) -> None:
+    def test_absent_unenrolled_reset_does_not_cost_the_next_window(self) -> None:
+        first, second = credit("first", NOW + 600), credit("second", NOW + 1500)
+        self.services.rows = [first, second]
+        self.assertEqual(self.controller.enable()["reservationReason"], LATE)
+        self.clock[0] += 1
+        self.services.rows = [second]
+        status = self.controller.sync()
+        self.assertEqual(status["reservationStatus"], "scheduled")
+        self.assert_no_reason(status)
+        self.assertEqual(status["nextExpiresAtUtc"], manager._utc_text(NOW + 1500))
+        entry, = self.policy()["quarantine"]
+        self.assertEqual(entry["reason"], manager.SKIPPED_BEFORE_ENROLLMENT)
+        self.assertIsNotNone(entry["absentObservedAtUtc"])
+        self.assertEqual(self.controller.sync()["reservationStatus"], "scheduled")
+        self.assertEqual(self.services.created, 1)
+        self.services.rows = [first, second]
+        self.assertEqual(self.controller.sync()["blockedCode"], "QUARANTINED_CREDIT_REAPPEARED")
+        self.assertEqual(self.services.created, 1)
+        self.assertEqual(len(self.services.disarmed), 1)
+
+    def test_unfinished_setup_keeps_the_paused_reference_until_verified(self) -> None:
+        self.services.rows = [self.later]
+        self.controller.enable()
+        initial = self.policy()
+        task = Path(initial["currentJob"]["manifestPath"])
+        before = task.read_bytes()
+        for marker, blocked, reason in [
+            (None, "INSTALL_TASK_UNVERIFIED", "INSTALL_TASK_UNVERIFIED"),
+            ("install-verification.json", "TASK_CONTRACT_INVALID", "TASK_CONTRACT_INVALID"),
+            ("python-replacement.json", None, "PYTHON_REPLACEMENT_PENDING"),
+        ]:
+            with self.subTest(marker=marker, blocked=blocked):
+                self.edit_policy(enabled=False, blocked=(
+                    {"code": blocked, "atUtc": manager._utc_text(NOW)} if blocked else None
+                ))
+                if marker:
+                    (self.controller.state_dir / marker).write_bytes(b"{}")
+                paused = self.policy()
+                for operation in (self.controller.enable, self.controller.sync, self.controller.pause,
+                                  self.controller.bootstrap_status):
+                    status = operation()
+                    self.assertFalse(status["enabled"])
+                    self.assertEqual(status["blockedCode"], reason)
+                    self.assertEqual(manager._human_status(status).lower().count("run setup again"), 1)
+                    self.assertEqual(self.policy(), paused)
+                    self.assertEqual(task.read_bytes(), before)
+                if marker:
+                    (self.controller.state_dir / marker).unlink()
+        self.edit_policy(blocked=None)
+        self.assertEqual(self.controller.enable()["reservationStatus"], "scheduled")
+        self.assertEqual(self.policy()["currentJob"], initial["currentJob"])
+        self.assertEqual(self.services.created, 1)
+        self.assertEqual(self.services.disarmed, [])
+
+    def test_wait_has_a_deadline_when_a_prior_job_exists(self) -> None:
+        write_manifest(self.root, self.late, state="DISARMED", schema=2)
         self.controller.enable()
         self.services.rows = [self.later]
         status = self.controller.sync()
         self.assertEqual(status["reservationStatus"], "waiting")
-        self.assert_no_reason(status)
+        self.assertEqual(status["reservationReason"], manager.WAITING_FOR_PREVIOUS)
+        self.assertEqual(status["reservationReasonExpiresAtUtc"], manager._utc_text(self.late["expiresAt"]))
+        self.assertIn("Waiting for the previous reset to expire", manager._human_status(status))
+        self.assertEqual(self.services.created, 0)
+        self.clock[0] = self.late["expiresAt"]
         self.assert_no_reason(self.controller.bootstrap_status())
+        self.assertEqual(self.controller.sync()["reservationStatus"], "scheduled")
+        self.assertEqual(self.services.created, 1)
+
+    def test_skipped_earlier_candidate_can_release_the_original_job(self) -> None:
+        self.services.rows = [self.later]
+        self.controller.enable()
+        self.services.rows = [self.late, self.later]
+        self.assertEqual(self.controller.sync()["reservationReason"], LATE)
+        self.services.rows = [self.later]
+        self.assertEqual(self.controller.sync()["reservationStatus"], "scheduled")
+        self.assertEqual(self.services.created, 2)
+
+    def test_skipped_candidate_needs_valid_metadata_and_proof_of_absence(self) -> None:
+        self.controller.enable()
+        entry, = self.policy()["quarantine"]
+        self.services.rows = [self.later]
+        for key, value in (("grantedAt", True), ("firstSeenAtUtc", None),
+                           ("absentObservedAtUtc", "unknown"), ("resetType", "unknown")):
+            with self.subTest(key=key):
+                self.edit_policy(quarantine=[{**entry, key: value}])
+                self.assertEqual(self.controller.sync()["reservationStatus"], "waiting")
+                self.assertEqual(self.policy()["quarantine"][0]["reason"], LATE)
+        self.edit_policy(quarantine=[dict(entry, reason=manager.SKIPPED_BEFORE_ENROLLMENT)])
+        self.assertEqual(self.controller.sync()["blockedCode"], "POLICY_INVALID")
+        self.assertEqual(self.services.created, 0)
+
+    def test_unconfirmed_history_or_a_changed_pin_keeps_the_barrier(self) -> None:
+        self.controller.enable()
+        entry, = self.policy()["quarantine"]
+        self.services.rows = [self.later]
+        for reason, uncertain in [(LATE, True), ("CLI_CHANGED_TOO_LATE", False)]:
+            last = ({"state": "INDETERMINATE", "atUtc": manager._utc_text(NOW - 30),
+                     "expiresAtUtc": manager._utc_text(NOW + 180), "failureCode": "LOST"}
+                    if uncertain else None)
+            self.edit_policy(quarantine=[dict(entry, reason=reason)], lastResult=last)
+            status = self.controller.sync()
+            self.assertEqual(status["reservationStatus"], "waiting")
+            self.assertEqual(self.services.created, 0)
+            self.assertEqual(self.policy()["quarantine"][0]["reason"], reason)
 
     def test_earlier_reset_that_appears_too_late_has_the_same_reason(self) -> None:
         self.services.rows = [self.later]

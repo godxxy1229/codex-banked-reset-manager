@@ -14,8 +14,10 @@ struct Plan {
     policy: Value,
     job: Option<Job>,
     /// The state of the sync task when the backup was made.
-    sync: SyncTask,
+    sync: TaskState,
     repair: Option<Repair>,
+    /// Only new update snapshots pin a second, independently verified runner.
+    target: Option<PathBuf>,
     token: String,
 }
 
@@ -39,33 +41,50 @@ fn not_enrolling() -> R<()> {
     )
 }
 
-// A migration can replace a task with a new, hash-bound native runner.
-// Never disable, overwrite or delete an unrelated task just because its name matches.
-fn verify_runner(task: &Task, job: Option<(&Path, i64)>, repair: Option<&Repair>) -> R<()> {
-    let doc = roxmltree::Document::parse(&task.xml).map_err(|_| "RECOVERY_CHANGED")?;
-    let path = doc
-        .descendants()
-        .find(|n| n.has_tag_name("Command"))
-        .and_then(|n| n.text())
-        .map(Path::new)
-        .ok_or("RECOVERY_CHANGED")?;
-    let sha = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .and_then(|s| s.strip_prefix("CodexResetManager-"))
-        .and_then(|s| s.strip_suffix(".exe"))
-        .ok_or("RECOVERY_CHANGED")?;
-    check(
-        runtime(sha)? == path && (repair.is_some_and(|r| r.path() == path) || hash(path)? == sha),
-        "RECOVERY_CHANGED",
-    )?;
-    match job {
-        Some(args) => task.verify_installed(path, args),
-        None => task.switched_on()?.verify(path, None, None),
-    }
-}
-
 impl Plan {
+    fn runner_path(&self, sha: &str) -> R<PathBuf> {
+        let path = runtime(sha).map_err(|_| "RECOVERY_CHANGED")?;
+        if let Some(target) = &self.target {
+            // Plan::read validated both pins. Even another genuine version
+            // of the app is not part of this update.
+            check(
+                target == &path || runner::previous_sha(&self.policy) == Some(sha),
+                "RECOVERY_CHANGED",
+            )?;
+        } else {
+            // Older snapshots did not pin the target. Never infer a missing
+            // target from a live command or an adjacent checksum.
+            check(
+                self.repair.as_ref().is_some_and(|r| r.path() == path) || hash(&path)? == sha,
+                "RECOVERY_CHANGED",
+            )?;
+        }
+        Ok(path)
+    }
+
+    // Never disable, overwrite or delete another task just because its name matches.
+    fn verify_runner(&self, task: &Task, job: Option<(&Path, i64)>) -> R<()> {
+        let doc = roxmltree::Document::parse(&task.xml).map_err(|_| "RECOVERY_CHANGED")?;
+        let path = doc
+            .descendants()
+            .find(|n| n.has_tag_name("Command"))
+            .and_then(|n| n.text())
+            .map(Path::new)
+            .ok_or("RECOVERY_CHANGED")?;
+        let sha = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .and_then(|s| s.strip_prefix("CodexResetManager-"))
+            .and_then(|s| s.strip_suffix(".exe"))
+            .ok_or("RECOVERY_CHANGED")?;
+        let bin = self.runner_path(sha)?;
+        match job {
+            Some(args) if self.target.as_ref() == Some(&bin) => task.verify(&bin, Some(args), None),
+            Some(args) => task.verify_installed(&bin, args),
+            None => task.switched_on()?.verify(&bin, None, None),
+        }
+    }
+
     fn read() -> R<Self> {
         check(
             marker()?.try_exists().map_err(|_| "BACKUP")?,
@@ -79,7 +98,7 @@ impl Plan {
         // Earlier snapshots have no file hashes. Include the actual file hashes
         // in the approval token too, and always verify the job binding below.
         check(
-            snapshot.get("format").is_none() || snapshot["format"] == 2,
+            snapshot.get("format").is_none() || snapshot["format"] == 2 || snapshot["format"] == 3,
             "BACKUP",
         )?;
         let mut file = |i: usize, target: &Path| -> R<Option<PathBuf>> {
@@ -110,7 +129,7 @@ impl Plan {
         check(files.len() == 2 + n && entries.len() == 1 + n, "BACKUP")?;
         // Only exact, previously validated task contracts may be installed.
         let empty = saved.is_none() || p["uninstalled"] == true;
-        let mut sync = SyncTask::Missing;
+        let mut sync = TaskState::Missing;
         let mut repair = None;
         if empty {
             check(
@@ -123,7 +142,7 @@ impl Plan {
             let legacy = p["schemaVersion"] == 1;
             let bin = if legacy {
                 exe()?
-            } else if snapshot["format"] == 2 {
+            } else if snapshot.get("format").is_some() {
                 repair = runner::saved_runner(&p)?;
                 if repair.is_some() {
                     token.push_str("/restore-runner");
@@ -144,9 +163,9 @@ impl Plan {
                 let mut task = Task::stored(name, text(e, "xml").map_err(|_| "BACKUP")?);
                 if i == 0 {
                     sync = if task.enabled {
-                        SyncTask::Ready
+                        TaskState::Ready
                     } else {
-                        SyncTask::Disabled
+                        TaskState::Disabled
                     };
                     task = task.switched_on()?;
                 }
@@ -173,12 +192,18 @@ impl Plan {
                 .map_err(|_| "BACKUP")?;
             }
         }
+        let target = if snapshot["format"] == 3 {
+            Some(runner::update_target(&snapshot, &p, repair.as_ref())?)
+        } else {
+            None
+        };
         Ok(Self {
             snapshot,
             policy: p,
             job,
             sync,
             repair,
+            target,
             token: digest(token.as_bytes()),
         })
     }
@@ -189,9 +214,15 @@ impl Plan {
         check(!list.iter().any(|t| t.running), "BUSY")?;
         inventory_of(&list, self.job.as_ref())?;
         self.live_sync(&list)?;
-        self.same_policy(&previous()?)?;
-        if let Some(job) = &self.job {
-            self.same_job(job)?;
+        let current = previous()?;
+        let live = self
+            .job
+            .as_ref()
+            .map(|j| read(&j.path).map_err(|_| "RECOVERY_CHANGED"))
+            .transpose()?;
+        self.same_policy(&current, live.as_ref())?;
+        if let Some((job, data)) = self.job.as_ref().zip(live.as_ref()) {
+            self.same_job(job, data)?;
             // An interrupted switch can leave either version of this task
             // disabled. Never overwrite another command under the same name.
             if let Some(task) = find(&list, &job.name) {
@@ -207,7 +238,7 @@ impl Plan {
         if self.policy["schemaVersion"] == 1 && task.script().is_ok() {
             task.verify(&exe()?, args, Some(text(&self.policy, "runtimeGuard")?))
         } else {
-            verify_runner(&task, args, self.repair.as_ref())
+            self.verify_runner(&task, args)
         }
     }
 
@@ -220,12 +251,42 @@ impl Plan {
         if self.policy["schemaVersion"] == 1 && sync.xml == self.snapshot["tasks"][0]["xml"] {
             verify_sync(sync, None).map(|_| ())
         } else {
-            verify_runner(sync, None, self.repair.as_ref()).map_err(|_| "RECOVERY_CHANGED")
+            self.verify_runner(sync, None)
+                .map_err(|_| "RECOVERY_CHANGED")
         }
     }
 
-    fn same_policy(&self, current: &Value) -> R<()> {
+    fn same_policy(&self, current: &Value, live: Option<&Value>) -> R<()> {
         let old = &self.policy;
+        if let Some(target) = &self.target {
+            let original = [
+                "schemaVersion",
+                "nativeSha256",
+                "approvedCli",
+                "jobBinding",
+                "uninstalled",
+            ]
+            .iter()
+            .all(|key| current.get(*key) == old.get(*key));
+            if !original {
+                check(
+                    pinned_runner(current).as_ref() == Ok(target)
+                        && current["uninstalled"] == false,
+                    "RECOVERY_CHANGED",
+                )?;
+                // Only an exact, already retired job in settings recovery can
+                // be absent here while the new policy still has a binding.
+                Job::from_source(current, |_| {
+                    if let Some(data) = live {
+                        return Ok(data.clone());
+                    }
+                    let mut data = self.job.as_ref().ok_or("JOB")?.data.clone();
+                    migrate_job(&mut data, current);
+                    Ok(data)
+                })
+                .map_err(|_| "RECOVERY_CHANGED")?;
+            }
+        }
         if self.snapshot["files"][0]["existed"] == true {
             check(policy()?.is_file(), "RECOVERY_CHANGED")?;
             for key in ["currentJob", "accountEmailSha256", "enabled", "lastResult"] {
@@ -265,13 +326,12 @@ impl Plan {
         )
     }
 
-    fn same_job(&self, job: &Job) -> R<()> {
+    fn same_job(&self, job: &Job, live: &Value) -> R<()> {
         self.unsent(job)?;
-        let live = read(&job.path).map_err(|_| "RECOVERY_CHANGED")?;
         check(live.is_object(), "RECOVERY_CHANGED")?;
         // A migration can change the runner and CLI metadata, never the
         // dispatch history, account, selected target, ID or schedule.
-        if live == job.data {
+        if *live == job.data {
             return Ok(());
         }
         // Reject changed dispatch evidence before touching any runner. The
@@ -298,10 +358,10 @@ impl Plan {
                 "RECOVERY_CHANGED",
             )?;
         }
-        let sha = text(&live, "nativeSha256").map_err(|_| "RECOVERY_CHANGED")?;
-        let path = runtime(sha)?;
+        let sha = text(live, "nativeSha256").map_err(|_| "RECOVERY_CHANGED")?;
+        let path = self.runner_path(sha)?;
         check(
-            self.repair.as_ref().is_some_and(|r| r.path() == path) || hash(&path)? == sha,
+            self.target.as_ref().is_none_or(|target| *target == path),
             "RECOVERY_CHANGED",
         )
     }
@@ -636,7 +696,7 @@ mod tests {
             });
         });
         // A sync task that Windows itself reports as disabled or missing.
-        for state in [SyncTask::Disabled, SyncTask::Missing] {
+        for state in [TaskState::Disabled, TaskState::Missing] {
             isolated(|| Tasks::isolated(|tasks| update_tests::windows_repair(tasks, state)));
         }
     }

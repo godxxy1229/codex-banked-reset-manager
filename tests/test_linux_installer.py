@@ -29,12 +29,18 @@ class LinuxInstallerUnitTests(unittest.TestCase):
             timer = "codex-reset-consume-aaaaaaaaaaaa-bbbbbbbb.timer"
             service = root / timer.replace(".timer", ".service")
             manifest = root / "job.json"
-            manifest.write_text(json.dumps({"state": "ARMED", "task": {"name": timer}}))
-            (root / timer).write_text("timer")
+            trigger = datetime(2031, 2, 3, 4, 5, 6, tzinfo=UTC)
+            manifest.write_text(json.dumps({
+                "jobId": str(uuid.UUID("b" * 32)), "state": "ARMED", "task": {"name": timer},
+                "target": {"creditIdSha256": "a" * 64},
+                "schedule": {"triggerAtUtc": "2031-02-03T04:05:06Z"},
+            }))
+            (root / timer).write_bytes(installer._consume_timer(service.name, trigger))
             layout = types.SimpleNamespace(root=root, manifests=root, unit_dir=root)
-            runtime = types.SimpleNamespace(python=root / "python", guard=root / "new.py")
-            old = types.SimpleNamespace(python=runtime.python, guard=root / "old.py")
+            runtime = installer.RuntimeFiles(root / "python", root, root, root / "new.py", None, root)
+            old = installer.RuntimeFiles(runtime.python, root, root, root / "old.py", None, root)
             with (mock.patch.object(installer, "_unit_scalar_path", return_value="/test"),
+                  mock.patch.object(installer, "_validate_loaded_unit"),
                   mock.patch.object(installer, "_unit_state", return_value=installer.UnitState(True, True))):
                 service.write_bytes(installer._consume_service(old, layout, manifest.resolve()))
                 before = service.read_bytes()
@@ -812,7 +818,7 @@ class LinuxInstallerUnitTests(unittest.TestCase):
             with mock.patch.object(
                 installer,
                 "_assert_snapshots_unchanged",
-                side_effect=installer.InstallError("changed"),
+                side_effect=installer._ReservationChanged("changed"),
             ), mock.patch.object(
                 installer,
                 "_restore",
@@ -901,8 +907,10 @@ class InstallRollbackTests(recovery.PythonRecoveryCase):
                 self.change_policy(enabled=True)
                 saved = []
 
-                def fail(*args):
+                def fail(name, *args):
                     self.assertTrue(self.locked)
+                    if name != installer.MANAGER_SERVICE:
+                        return
                     self.change_policy(enabled=False, lastSyncAtUtc="2031-02-03T04:05:06Z")
                     saved.append(self.policy_path.read_bytes())
                     if active:
@@ -984,6 +992,236 @@ class InstallRollbackTests(recovery.PythonRecoveryCase):
         self.assertEqual(before, self.observed())
         self.assertFalse(self.manager_calls)
         self.assertTrue(all(call[0] in {"show", "is-active"} for call in self.systemd.calls))
+
+    def test_lost_final_timer_query_rechecks_before_restoring_consent(self) -> None:
+        existing = {"code": "TASK_CONTRACT_INVALID", "atUtc": "2026-01-01T00:00:00Z"}
+        for failures, block in ((1, None), (2, None), (2, existing)):
+            with self.subTest(failures=failures, block=block):
+                self.setUp()
+                self.install_with_old_python()
+                self.reserve()
+                self.change_policy(blocked=block)
+                before = self.observed()
+                original = self.policy()
+                data = self.manifest.read_bytes()
+                state = installer._unit_state
+                queries = 0
+
+                def query(name):
+                    nonlocal queries
+                    if name == self.timer:
+                        queries += 1
+                        if 3 <= queries < 3 + failures:
+                            raise installer.InstallError("systemd timed out")
+                    return state(name)
+
+                with (mock.patch.object(installer, "_unit_state", query),
+                      self.assertRaises(installer.InstallError)):
+                    self.setup(python=self.old_python)
+                self.assertEqual(queries, 4)
+                self.assertEqual(self.manifest.read_bytes(), data)
+                self.assertEqual(self.policy()["currentJob"], original["currentJob"])
+                self.assertIn(self.timer, self.systemd.enabled & self.systemd.active)
+                if failures == 1:
+                    self.assertEqual(self.observed(), before)
+                    continue
+                self.assertIs(self.policy()["enabled"], False)
+                self.assertEqual(self.policy()["blocked"]["code"],
+                                 block["code"] if block else "INSTALL_TASK_UNVERIFIED")
+                paused = self.observed()
+                for service in (("activating", "123"), ("inactive", "123")):
+                    self.systemd.services[self.service] = service
+                    with self.assertRaisesRegex(installer.InstallError, "has not stopped"):
+                        self.setup(python=self.old_python)
+                    self.assertEqual(self.observed(), paused)
+                self.systemd.services.clear()
+                self.manifest.write_bytes(data + b"\n")
+                with self.assertRaisesRegex(installer.InstallError, "original reservation"):
+                    self.setup(python=self.old_python)
+                self.manifest.write_bytes(data)
+                self.systemd.active.discard(self.timer)
+                with self.assertRaisesRegex(installer.InstallError, "expected state"):
+                    self.setup(python=self.old_python)
+                self.systemd.active.add(self.timer)
+                self.assertEqual(self.observed(), paused)
+                self.assertEqual(self.setup(python=self.old_python)["automaticUse"], "paused")
+                self.assertEqual(self.policy()["blocked"], block)
+                self.assertEqual(self.policy()["currentJob"], original["currentJob"])
+                self.assertEqual(self.manifest.read_bytes(), data)
+
+    def test_interruption_after_atomic_replace_restores_every_published_file(self) -> None:
+        self.install_with_old_python(older_release=True)
+        self.change_policy(enabled=True)
+        before = self.observed()
+        write = installer._atomic_write
+        for target in (self.policy_path, self.layout.unit_dir / installer.MANAGER_SERVICE,
+                       self.layout.unit_dir / installer.MANAGER_TIMER, self.layout.wrapper):
+            with self.subTest(target=target.name):
+                interrupted = False
+
+                def interrupt(path, data, mode):
+                    nonlocal interrupted
+                    write(path, data, mode)
+                    if path == target and not interrupted:
+                        interrupted = True
+                        raise KeyboardInterrupt
+
+                with (mock.patch.object(installer, "_atomic_write", interrupt),
+                      self.assertRaises(KeyboardInterrupt)):
+                    self.setup()
+                self.assertEqual(self.observed(), before)
+        self.assertEqual(self.setup()["automaticUse"], "enabled")
+
+    def test_confirmed_timer_change_is_not_a_query_failure(self) -> None:
+        self.install_with_old_python()
+        self.reserve()
+        original = self.policy()
+        state = installer._unit_state
+        queries = 0
+
+        def stop(name):
+            nonlocal queries
+            if name == self.timer:
+                queries += 1
+                if queries == 3:
+                    self.systemd.active.discard(name)
+            return state(name)
+
+        with (mock.patch.object(installer, "_unit_state", stop),
+              self.assertRaisesRegex(installer.InstallError, "changed.*paused and blocked")):
+            self.setup(python=self.old_python)
+        self.assertIs(self.policy()["enabled"], False)
+        self.assertEqual(self.policy()["blocked"]["code"], "INSTALL_ROLLBACK_INCOMPLETE")
+        self.assertEqual(self.policy()["currentJob"], original["currentJob"])
+        self.assertNotIn(self.timer, self.systemd.active)
+        self.assertFalse((self.layout.state / "install-verification.json").exists())
+
+    def test_disarm_retirement_is_rechecked_after_bootstrap(self) -> None:
+        self.install_with_old_python()
+        self.reserve()
+        self.remove_old_python()
+
+        def start(runtime, layout, arguments):
+            self.run_manager(runtime, layout, arguments)
+            self.systemd.services[self.service] = ("activating", "32")
+
+        with (mock.patch.object(installer, "_invoke_manager", start),
+              self.assertRaisesRegex(installer.InstallError, "has not stopped")):
+            self.setup(recovery.FLAG)
+        self.assertIs(self.policy()["enabled"], False)
+        self.assertEqual(json.loads(self.manifest.read_bytes())["state"], "DISARMED")
+        self.assert_uses_python(self.old_python)
+        self.assertNotIn(self.timer, self.systemd.enabled | self.systemd.active)
+
+    def test_disarm_never_releases_the_controller_or_dispatch_locks(self) -> None:
+        self.install_with_old_python()
+        self.reserve()
+        self.remove_old_python()
+
+        def cancel(*args, **kwargs):
+            self.assertTrue(self.locked)
+            self.assertIs(self.policy()["enabled"], False)
+            self.run_guard(*args, **kwargs)
+
+        with (mock.patch.object(installer, "_installer_locks", self.locks),
+              mock.patch.object(installer, "_invoke_guard_cli", cancel)):
+            self.assertEqual(self.setup(recovery.FLAG)["automaticUse"], "paused")
+        self.assertEqual(len(self.guard_calls), 1)
+
+    def test_dispatch_evidence_appearing_during_update_survives_rollback_and_retry(self) -> None:
+        self.install_with_old_python()
+        self.reserve()
+        reference = self.policy()["currentJob"]
+
+        state = installer._unit_state
+        queries = 0
+
+        def publish(name):
+            nonlocal queries
+            result = state(name)
+            if name == self.timer:
+                queries += 1
+            if name == self.timer and queries == 3:
+                self.change_manifest("INDETERMINATE", phase="postDispatch", result="INDETERMINATE",
+                                     failureCode="POST_DISPATCH_UNCONFIRMED",
+                                     terminalAt="2026-01-01T00:00:00Z")
+            return result
+
+        with (mock.patch.object(installer, "_unit_state", publish),
+              self.assertRaisesRegex(installer.InstallError, "paused and blocked")):
+            self.setup(python=self.old_python)
+        evidence = self.manifest.read_bytes()
+        self.remove_old_python()
+        self.assertEqual(self.setup(recovery.FLAG)["automaticUse"], "paused")
+        self.assertEqual(self.manifest.read_bytes(), evidence)
+        self.assertEqual(self.policy()["currentJob"], reference)
+        self.assertEqual(self.policy()["blocked"]["code"], "INSTALL_ROLLBACK_INCOMPLETE")
+        self.assertFalse(self.guard_calls)
+
+    def test_interrupt_before_service_keeps_legacy_policy_then_retries_migration(self) -> None:
+        self.install_with_old_python()
+        self.reserve()
+        self.change_manifest("FAILED", phase="preDispatch", result="FAILED",
+                             failureCode="PRE_DISPATCH_CLI_VALIDATION",
+                             terminalAt="2026-01-01T00:00:00Z")
+        job = json.loads(self.manifest.read_bytes())
+        self.manifest.write_text(json.dumps(dict(job, armed=False)), encoding="utf-8")
+        self.systemd.enabled.discard(self.timer)
+        self.systemd.active.discard(self.timer)
+        before = self.observed()
+        write = installer._atomic_write
+        service = self.layout.unit_dir / installer.MANAGER_SERVICE
+
+        def interrupt(path, data, mode):
+            if path == service and data != service.read_bytes():
+                self.assertIn("retiredPythonSha256", self.policy()["currentJob"])
+                raise KeyboardInterrupt
+            write(path, data, mode)
+
+        with (mock.patch.object(installer, "_atomic_write", interrupt),
+              self.assertRaises(KeyboardInterrupt)):
+            self.setup()
+        self.assertEqual(self.observed(), before)
+        self.assertEqual(set(self.policy()["currentJob"]), {"jobId", "manifestPath"})
+        self.assertEqual(self.setup()["automaticUse"], "enabled")
+        self.assertIn("retiredPythonSha256", self.policy()["currentJob"])
+        self.assert_uses_python(self.new_python)
+
+    def test_process_exit_before_daemon_reload_checks_hashes_before_resuming(self) -> None:
+        self.install_with_old_python(older_release=True)
+        self.change_policy(enabled=True)
+        service = self.layout.unit_dir / installer.MANAGER_SERVICE
+        write = installer._atomic_write
+
+        def exit_after_service(path, data, mode):
+            write(path, data, mode)
+            if path == service:
+                self.systemd.reload_needed.add(path.name)
+                raise SystemExit
+
+        # Simulate process death: no Python cleanup code got to run.
+        with (mock.patch.object(installer, "_rollback_normal_install"),
+              mock.patch.object(installer, "_atomic_write", exit_after_service),
+              self.assertRaises(SystemExit)):
+            self.setup()
+        staged = service.read_bytes()
+        self.assertNotIn(installer.MANAGER_TIMER, self.systemd.active)
+        self.systemd.calls.clear()
+        service.write_bytes(staged + b"# changed\n")
+        with self.assertRaisesRegex(installer.InstallError, "Refusing to reload"):
+            self.setup()
+        self.assertNotIn(("daemon-reload",), self.systemd.calls)
+        service.write_bytes(staged)
+
+        def discover(layout, requested):
+            installer._validate_loaded_unit(service.name, service, staged)
+            return self.npm
+
+        with mock.patch.object(installer, "_select_npm", discover):
+            self.assertEqual(self.setup()["automaticUse"], "enabled")
+        self.assertIn(installer.MANAGER_TIMER, self.systemd.active)
+        self.assertFalse((self.layout.state / "install-reload.json").exists())
+        self.assert_uses_python(self.new_python)
 
 
 if __name__ == "__main__":

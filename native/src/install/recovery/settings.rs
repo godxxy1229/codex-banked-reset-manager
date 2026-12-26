@@ -27,19 +27,9 @@ impl Plan {
         let job = self.reservation()?;
         let list = exclusive(tasks, Some(job))?;
         self.live_sync(&list)?;
-        if self.repair.is_some()
-            && let Some(task) = list.iter().find(|t| t.name == job.name && !t.enabled)
-        {
+        if let Some(task) = find(&list, &job.name) {
             self.live_job(job, task).map_err(|_| "RECOVERY_CHANGED")?;
-        }
-        if let Some(task) = list.iter().find(|t| t.name == job.name && t.enabled) {
-            let arg = Some((job.path.as_path(), job.t));
-            if self.policy["schemaVersion"] == 1 && task.xml == self.snapshot["tasks"][1]["xml"] {
-                task.verify(&exe()?, arg, Some(text(&self.policy, "runtimeGuard")?))?;
-            } else {
-                verify_runner(task, arg, self.repair.as_ref()).map_err(|_| "RECOVERY_CHANGED")?;
-            }
-            return Ok(true);
+            return Ok(task.enabled);
         }
         Ok(false)
     }
@@ -97,15 +87,15 @@ impl Plan {
         let current = previous()?;
         let live = read(&job.path).map_err(|_| "RECOVERY_CHANGED")?;
         if live != self.retired(&live["execution"]["terminalAt"])? {
-            self.same_policy(&current)?;
-            return self.same_job(job);
+            self.same_policy(&current, Some(&live))?;
+            return self.same_job(job, &live);
         }
         // An earlier attempt retired the job. It may have paused the policy too.
         self.unsent(job)?;
         if current == self.paused(&current["updatedAtUtc"])? {
             return Ok(());
         }
-        self.same_policy(&current)
+        self.same_policy(&current, None)
     }
 
     /// Read-only account, CLI and clock checks, made after the local expiry.
@@ -237,7 +227,12 @@ mod tests {
             let fake = Fake::default();
             let action = |bin: &Path| xml(bin, Some((&job.path, job.t))).unwrap();
             fake.set(SYNC, &xml(&bin, None).unwrap(), true, false);
-            fake.set(&job.name, &action(&bin), steps == 0, false);
+            let original = action(&bin);
+            if steps == 0 {
+                fake.set(&job.name, &original, true, false);
+            } else {
+                fake.set(&job.name, &switched_off(&original), false, false);
+            }
             let next = digest(b"updated placeholder");
             let newbin = runtime(&next).unwrap();
             fs::write(&newbin, b"updated placeholder").unwrap();
@@ -252,6 +247,7 @@ mod tests {
             if steps >= 4 {
                 let mut updated = policy.clone();
                 updated["nativeSha256"] = json!(next);
+                updated["uninstalled"] = json!(false);
                 switched.bind(&mut updated);
                 store(&mut updated).unwrap();
                 fake.set(SYNC, &xml(&newbin, None).unwrap(), true, false);
@@ -348,6 +344,37 @@ mod tests {
     }
 
     #[test]
+    fn missing_runners_allow_expired_recovery_to_resume_after_retirement() {
+        for retired in [false, true] {
+            isolated(|| {
+                let mut c = Case::new(now() - 60, 4);
+                let live = previous().unwrap();
+                let old = binding(&c.policy).unwrap();
+                let next = binding(&live).unwrap();
+                let sha = text(&live, "nativeSha256").unwrap();
+                runner::preserve_previous(&c.policy, sha).unwrap();
+                runner::preserve_current(sha).unwrap();
+                c.snap["format"] = json!(3);
+                c.snap["previousNativeSha256"] = c.policy["nativeSha256"].clone();
+                c.snap["targetNativeSha256"] = json!(sha);
+                publish(&c.dir, &c.snap);
+                fs::remove_file(&old).unwrap();
+                fs::remove_file(&next).unwrap();
+                let plan = Plan::read().unwrap();
+                if retired {
+                    (&c.fake).disable(&c.job.name).unwrap();
+                    save(&c.job.path, &plan.retired(&json!(utc(now()))).unwrap()).unwrap();
+                }
+                assert_eq!(c.preview().unwrap()["settingsOnly"], true);
+                assert!(!old.exists() && !next.exists());
+                c.run().unwrap();
+                c.assert_restored();
+                assert!(!next.exists());
+            });
+        }
+    }
+
+    #[test]
     fn every_interrupted_step_restores_paused_settings() {
         for steps in 0..=4 {
             isolated(|| {
@@ -424,7 +451,10 @@ mod tests {
             assert_eq!(load(), Err("MIGRATION"));
             // The other recovery cannot re-arm what this one has retired.
             let plan = Plan::read().unwrap();
-            assert_eq!(plan.same_job(&c.job), Err("RECOVERY_CHANGED"));
+            assert_eq!(
+                plan.same_job(&c.job, &read(&c.job.path).unwrap()),
+                Err("RECOVERY_CHANGED")
+            );
             c.fake.broken.set("");
             assert_eq!(c.preview().unwrap()["token"], token);
             c.run().unwrap();

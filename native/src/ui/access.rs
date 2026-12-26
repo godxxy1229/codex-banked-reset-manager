@@ -5,11 +5,13 @@ use super::*;
 mod tests;
 
 /// Top of the part of Details that scrolls, just below its divider.
-pub(super) const TOP: i32 = COMPACT - 3;
+const TOP: i32 = COMPACT - 3;
 /// One text row, also the step for a scroll arrow.
 const ROW: i32 = 25;
-/// Keep at least one whole button row visible on very small work areas.
-const MIN_ROOM: i32 = COMPACT + 64;
+/// Leave two units below the main buttons (191 + 43), then one whole
+/// Details button. Its top and height round separately at fractional DPI.
+const MIN_TOP: i32 = 236;
+const MIN_ROOM: i32 = MIN_TOP + DETAIL_H + 1;
 
 impl View {
     pub(super) fn detail_rows(&self) -> [(&'static str, String); 4] {
@@ -23,10 +25,26 @@ impl View {
             ("Codex CLI", val(d, "cli").replace("codex-cli ", "")),
         ]
     }
-    /// How far Details can scroll, in logical units.
+    /// Only borrow the gap under the main buttons on very short displays.
+    pub(super) fn detail_top(&self) -> i32 {
+        if self.room > 0 {
+            (self.room - DETAIL_H - 1).clamp(MIN_TOP, TOP)
+        } else {
+            TOP
+        }
+    }
+    pub(super) fn detail_offset(&self) -> i32 {
+        self.scroll + TOP - self.detail_top()
+    }
+    fn detail_viewport(&self, mut client: RECT) -> RECT {
+        client.top = client.top.max(self.px(self.detail_top()));
+        client.bottom = client.bottom.min(self.px(self.target()));
+        client
+    }
+    /// Stop at the last whole row if there is no room for the bottom margin.
     pub(super) fn overflow(&self) -> i32 {
-        if self.details {
-            EXPANDED - self.target()
+        if self.details && !self.setup {
+            (EXPANDED - self.target()).min(MORE_Y - TOP)
         } else {
             0
         }
@@ -111,8 +129,8 @@ pub(super) unsafe fn remember(h: HWND) {
 /// Return focus only while this window has it and the user has not moved on.
 /// An inactive window keeps the note until it is activated again.
 pub(super) unsafe fn restore(h: HWND) {
-    let s = view();
-    if s.focus == 0 {
+    let (saved, busy) = UI.with_borrow(|s| (s.focus, s.busy));
+    if saved == 0 {
         return;
     }
     let current = GetFocus();
@@ -122,7 +140,7 @@ pub(super) unsafe fn restore(h: HWND) {
         }
         return;
     }
-    let target = landing(s.focus, s.busy, |id| usable(h, GetDlgItem(h, id)));
+    let target = landing(saved, busy, |id| usable(h, GetDlgItem(h, id)));
     if let Some(id) = target {
         edit(|v| v.focus = 0);
         SetFocus(GetDlgItem(h, id));
@@ -130,24 +148,43 @@ pub(super) unsafe fn restore(h: HWND) {
 }
 /// Fall back to Details or Refresh. Never move focus onto Start or Pause.
 fn landing(saved: i32, busy: bool, usable: impl Fn(i32) -> bool) -> Option<i32> {
-    if busy {
-        return usable(saved).then_some(saved);
+    if usable(saved) {
+        Some(saved)
+    } else if busy {
+        None
+    } else {
+        fallback(usable)
     }
-    [saved, 3, 1].into_iter().find(|id| usable(*id))
+}
+fn fallback(usable: impl Fn(i32) -> bool) -> Option<i32> {
+    [3, 1].into_iter().find(|id| usable(*id))
 }
 
-// WS_VISIBLE stays set even for a button clipped entirely by the divider or
-// the client edge. Keep those buttons in the Tab order, but never activate one.
-fn in_view(s: &View, id: i32, r: RECT, client: RECT) -> bool {
-    let mut top = client.top;
+// WS_VISIBLE also covers partially clipped controls. Keep them in the Tab
+// order so reveal can scroll to them, but require the whole button to act.
+fn in_view(s: &View, id: i32, r: RECT, mut client: RECT) -> bool {
     if !s.setup && id >= 4 {
         if !s.details || s.slide.is_some() {
             return false;
         }
-        top = top.max(s.px(TOP));
+        client = s.detail_viewport(client);
     }
-    r.left.max(client.left) < r.right.min(client.right)
-        && r.top.max(top) < r.bottom.min(client.bottom)
+    r.left < r.right
+        && r.top < r.bottom
+        && r.left >= client.left
+        && r.top >= client.top
+        && r.right <= client.right
+        && r.bottom <= client.bottom
+}
+
+unsafe fn button_bounds(h: HWND, ctl: HWND) -> Option<(RECT, RECT)> {
+    let mut r: RECT = std::mem::zeroed();
+    let mut client: RECT = std::mem::zeroed();
+    if GetWindowRect(ctl, &mut r) == 0 || GetClientRect(h, &mut client) == 0 {
+        return None;
+    }
+    MapWindowPoints(null_mut(), h, (&mut r as *mut RECT).cast(), 2);
+    Some((r, client))
 }
 
 pub(super) unsafe fn usable(h: HWND, ctl: HWND) -> bool {
@@ -159,16 +196,9 @@ pub(super) unsafe fn usable(h: HWND, ctl: HWND) -> bool {
         return false;
     }
     let id = GetDlgCtrlID(ctl);
-    let mut r: RECT = std::mem::zeroed();
-    let mut client: RECT = std::mem::zeroed();
-    if !(1..=LAST_BUTTON).contains(&id)
-        || GetWindowRect(ctl, &mut r) == 0
-        || GetClientRect(h, &mut client) == 0
-    {
-        return false;
-    }
-    MapWindowPoints(null_mut(), h, (&mut r as *mut RECT).cast(), 2);
-    UI.with_borrow(|s| in_view(s, id, r, client))
+    (1..=LAST_BUTTON).contains(&id)
+        && button_bounds(h, ctl)
+            .is_some_and(|(r, client)| UI.with_borrow(|s| in_view(s, id, r, client)))
 }
 
 unsafe fn keep_focus_visible(h: HWND) {
@@ -181,12 +211,9 @@ unsafe fn keep_focus_visible(h: HWND) {
         return;
     }
     // The user deliberately scrolled. Moving focus must not undo that scroll.
-    let target = [3, 1]
-        .into_iter()
-        .map(|id| GetDlgItem(h, id))
-        .find(|&c| usable(h, c));
+    let target = fallback(|id| usable(h, GetDlgItem(h, id)));
     edit(|s| s.focus = 0);
-    SetFocus(target.unwrap_or(h));
+    SetFocus(target.map_or(h, |id| GetDlgItem(h, id)));
 }
 
 // Work area. Text keeps the size chosen in Windows and Details scrolls.
@@ -198,6 +225,11 @@ unsafe fn monitor_work(monitor: HMONITOR) -> Option<RECT> {
     let mut info: MONITORINFO = std::mem::zeroed();
     info.cbSize = size_of_val(&info) as _;
     (GetMonitorInfoW(monitor, &mut info) != 0).then_some(info.rcWork)
+}
+
+/// Fit the outer frame to this monitor without changing the horizontal position.
+pub(super) fn fit_top(top: i32, height: i32, work: RECT) -> i32 {
+    top.min(work.bottom - height).max(work.top)
 }
 
 // A window can straddle two displays or sit in a gap in the virtual desktop.
@@ -221,7 +253,7 @@ fn recovery_position(
     let width = bounds.right - bounds.left;
     let height = bounds.bottom - bounds.top;
     let x = bounds.left.min(nearest.right - width).max(nearest.left);
-    let y = bounds.top.min(nearest.bottom - height).max(nearest.top);
+    let y = fit_top(bounds.top, height, nearest);
     ((x, y) != (bounds.left, bounds.top)).then_some((x, y))
 }
 
@@ -296,78 +328,104 @@ pub(super) unsafe fn ensure_reachable(h: HWND) {
 }
 /// Logical client height available on the current monitor, or 0 if unknown.
 pub(super) unsafe fn room(h: HWND, scale: i32) -> i32 {
-    let Some(work) = work_area(h) else { return 0 };
+    work_area(h).map_or(0, |area| room_in(area, scale))
+}
+pub(super) unsafe fn room_in(work: RECT, scale: i32) -> i32 {
     let mut frame: RECT = std::mem::zeroed();
     AdjustWindowRectExForDpi(&mut frame, STYLE, 0, 0, scale as _);
     logical_room(work.bottom - work.top - (frame.bottom - frame.top), scale)
 }
-/// The largest value that View::px still maps inside `pixels`.
 fn logical_room(pixels: i32, scale: i32) -> i32 {
-    ((pixels * 96 + 47) / scale.max(1)).max(MIN_ROOM)
+    units(pixels, scale).max(MIN_ROOM)
+}
+/// The largest value that View::px still maps inside `pixels`.
+fn units(pixels: i32, scale: i32) -> i32 {
+    (pixels * 96 + 47) / scale.max(1)
 }
 /// Moved to a monitor of another size, or the resolution changed.
 pub(super) unsafe fn refit(h: HWND) {
     ensure_reachable(h);
-    let s = view();
-    if room(h, s.scale) != s.room {
+    let (scale, previous) = UI.with_borrow(|s| (s.scale, s.room));
+    if room(h, scale) != previous {
         stop_slide(h);
-        layout(h);
+        layout_controls(h, Layout::Fit);
         reveal(h);
     }
 }
 pub(super) unsafe fn scroll_to(h: HWND, y: i32) {
-    let s = view();
-    let y = y.clamp(0, s.overflow());
-    if s.slide.is_none() && y != s.scroll {
-        edit(|v| v.scroll = y);
-        layout_controls(h, true);
-        keep_focus_visible(h);
+    let (sliding, scroll, limit) = UI.with_borrow(|s| (s.slide.is_some(), s.scroll, s.overflow()));
+    if sliding {
+        return;
     }
+    let y = y.clamp(0, limit);
+    if y != scroll {
+        edit(|v| v.scroll = y);
+        layout_controls(h, Layout::Scroll);
+    }
+    keep_focus_visible(h);
 }
 /// Bring a focused Details button into view.
 pub(super) unsafe fn reveal(h: HWND) {
-    let s = view();
     let ctl = GetFocus();
-    if s.overflow() == 0 || ctl.is_null() || GetParent(ctl) != h || GetDlgCtrlID(ctl) < 4 {
+    if ctl.is_null() || GetParent(ctl) != h {
         return;
     }
-    let mut r: RECT = std::mem::zeroed();
-    GetWindowRect(ctl, &mut r);
-    MapWindowPoints(null_mut(), h, (&mut r as *mut RECT).cast(), 2);
-    let step = nudge(r.top, r.bottom, s.px(TOP), s.px(s.target()), s.scale);
-    scroll_to(h, s.scroll + step);
+    let id = GetDlgCtrlID(ctl);
+    if !(4..=LAST_BUTTON).contains(&id) {
+        return;
+    }
+    let Some((r, client)) = button_bounds(h, ctl) else {
+        return;
+    };
+    let next = UI.with_borrow(|s| reveal_target(s, id, r, client));
+    if let Some(y) = next {
+        scroll_to(h, y);
+    }
+}
+fn reveal_target(s: &View, id: i32, r: RECT, client: RECT) -> Option<i32> {
+    if s.setup || !s.details || s.slide.is_some() || in_view(s, id, r, client) {
+        return None;
+    }
+    let area = s.detail_viewport(client);
+    Some(s.scroll + nudge(r.top, r.bottom, area.top, area.bottom, s.scale))
 }
 /// Logical distance that brings top..bottom inside from..to, plus a margin.
 fn nudge(top: i32, bottom: i32, from: i32, to: i32, scale: i32) -> i32 {
-    let logical = |pixels: i32| (pixels * 96 + scale - 1) / scale + 4;
-    if top < from {
-        -logical(from - top)
-    } else if bottom > to {
-        logical(bottom - to)
-    } else {
-        0
+    if top >= from && bottom <= to {
+        return 0;
     }
+    // Invert the rounded positions separately. Rounding a delta can hide a
+    // pixel at the opposite edge when the viewport is only one button tall.
+    let first = units(from, scale);
+    let last = units(to - (bottom - top), scale).max(first);
+    let margin = ((last - first) / 2).min(4);
+    units(top, scale)
+        - if top < from {
+            first + margin
+        } else {
+            last - margin
+        }
 }
 /// Page Up and Page Down. False when there is nothing to scroll.
 pub(super) unsafe fn page(h: HWND, down: bool) -> bool {
-    let s = view();
-    if s.overflow() == 0 {
+    let next = UI.with_borrow(|s| (s.overflow() > 0).then(|| page_target(s, down)));
+    let Some(y) = next else {
         return false;
-    }
-    let step = page_step(&s);
-    scroll_to(h, s.scroll + if down { step } else { -step });
+    };
+    scroll_to(h, y);
     true
 }
-fn page_step(s: &View) -> i32 {
-    (s.target() - TOP - ROW).max(ROW)
+fn page_target(s: &View, down: bool) -> i32 {
+    let step = (s.target() - s.detail_top() - ROW).max(ROW);
+    s.scroll + if down { step } else { -step }
 }
 pub(super) unsafe fn on_scroll(h: HWND, w: WPARAM) {
     let s = view();
     let to = match (w & 0xffff) as i32 {
         SB_LINEUP => s.scroll - ROW,
         SB_LINEDOWN => s.scroll + ROW,
-        SB_PAGEUP => s.scroll - page_step(&s),
-        SB_PAGEDOWN => s.scroll + page_step(&s),
+        SB_PAGEUP => page_target(&s, false),
+        SB_PAGEDOWN => page_target(&s, true),
         SB_TOP => 0,
         SB_BOTTOM => s.overflow(),
         SB_THUMBTRACK | SB_THUMBPOSITION => {
@@ -384,7 +442,8 @@ pub(super) unsafe fn on_scroll(h: HWND, w: WPARAM) {
     scroll_to(h, to);
 }
 pub(super) unsafe fn on_wheel(h: HWND, w: WPARAM) {
-    scroll_to(h, view().scroll - wheel_step((w >> 16) as u16 as i16));
+    let scroll = UI.with_borrow(|s| s.scroll);
+    scroll_to(h, scroll - wheel_step((w >> 16) as u16 as i16));
 }
 /// Three rows per notch. Precision touchpads send small deltas.
 fn wheel_step(delta: i16) -> i32 {
@@ -404,20 +463,21 @@ pub(super) unsafe fn scrollbar(h: HWND, s: &View) {
     let mut info: SCROLLINFO = std::mem::zeroed();
     info.cbSize = size_of_val(&info) as _;
     info.fMask = SIF_RANGE | SIF_PAGE | SIF_POS;
-    info.nMax = EXPANDED - TOP - 1;
-    info.nPage = (s.target() - TOP) as _;
+    let page = s.target() - s.detail_top();
+    info.nMax = page + s.overflow() - 1;
+    info.nPage = page as _;
     info.nPos = s.scroll;
     SetScrollInfo(bar, SB_CTL, &info, 1);
     // The bar fits in the empty margin right of the buttons.
     let width = GetSystemMetricsForDpi(SM_CXVSCROLL, s.scale as _);
-    let top = s.px(TOP);
+    let top = s.px(s.detail_top());
     MoveWindow(bar, s.px(W) - width, top, width, s.px(s.target()) - top, 0);
     ShowWindow(bar, SW_SHOWNA);
 }
 /// Cut the part of a Details button that scrolled above the divider. The
 /// button stays visible to Windows, so Tab can still reach it.
 pub(super) unsafe fn clip(ctl: HWND, s: &View, y: i32, w: i32, height: i32) {
-    let cut = s.px(TOP) - s.px(y);
+    let cut = s.px(s.detail_top()) - s.px(y);
     let mut old: RECT = std::mem::zeroed();
     if cut > 0 {
         let bottom = s.px(height);

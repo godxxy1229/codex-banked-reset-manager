@@ -411,6 +411,96 @@ unsafe fn guide_pages(h: HWND) {
     }
     edit(|v| v.l = language);
 }
+// Opt-in preview only. Send the callback to our own window without a tray icon.
+unsafe fn check_details_opening(h: HWND) {
+    let initial = view();
+    assert!(initial.preview && !initial.details && initial.slide.is_none());
+    let bounds = |ctl| {
+        let mut r: RECT = std::mem::zeroed();
+        assert_ne!(GetWindowRect(ctl, &mut r), 0);
+        r
+    };
+    let original = bounds(h);
+    let work = access::work_area(h).unwrap();
+    let left = work.left + ((work.right - work.left - (original.right - original.left)) / 2).max(0);
+    let top = work.bottom - (original.bottom - original.top) - 3;
+    let place = |x, y| {
+        assert_ne!(
+            SetWindowPos(
+                h,
+                null_mut(),
+                x,
+                y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE
+            ),
+            0
+        );
+    };
+
+    place(left, top);
+    toggle(h);
+    if view().slide.is_some() {
+        stop_slide(h);
+        layout_controls(h, Layout::Toggle);
+    }
+    let expanded = bounds(h);
+    assert!(expanded.top >= work.top);
+    assert_eq!((expanded.left, expanded.bottom), (left, work.bottom));
+    edit(|v| v.details = false);
+    layout(h);
+    place(left, top);
+    assert_eq!(bounds(h).bottom, work.bottom - 3);
+    ShowWindow(h, SW_HIDE);
+    for already_open in [false, true] {
+        if already_open {
+            // Same requested size, only the position needs correcting.
+            place(left, expanded.top + 8);
+        }
+        SendMessageW(h, ICON, 1, NIN_BALLOONUSERCLICK as _);
+        let r = bounds(h);
+        assert!(view().details && view().slide.is_none());
+        assert_eq!(
+            (r.left, r.top, r.right, r.bottom),
+            (expanded.left, expanded.top, expanded.right, expanded.bottom)
+        );
+        let remove = GetDlgItem(h, 7);
+        SetFocus(remove);
+        access::reveal(h);
+        assert_eq!(GetFocus(), remove);
+        assert!(access::usable(h, remove));
+        assert!(bounds(remove).bottom <= work.bottom);
+    }
+    SetFocus(h);
+    edit(|v| *v = initial);
+    layout(h);
+    place(original.left, original.top);
+}
+
+unsafe fn check_tab_cycle(h: HWND) {
+    let count = BUTTON_ORDER.len();
+    SetFocus(GetDlgItem(h, BUTTON_ORDER[0]));
+    for backwards in [false, true] {
+        for i in 1..=count {
+            let id = BUTTON_ORDER[if backwards { count - i } else { i % count }];
+            let ctl = GetNextDlgTabItem(h, GetFocus(), backwards as _);
+            assert_eq!(ctl, GetDlgItem(h, id));
+            SetFocus(ctl);
+            access::reveal(h);
+            assert_eq!(GetFocus(), ctl);
+            assert!(access::usable(h, ctl));
+            if id >= 4 {
+                let mut r: RECT = std::mem::zeroed();
+                assert_ne!(GetWindowRect(ctl, &mut r), 0);
+                MapWindowPoints(null_mut(), h, (&mut r as *mut RECT).cast(), 2);
+                let s = view();
+                assert!(r.top >= s.px(s.detail_top()) && r.bottom <= s.px(s.target()));
+            }
+        }
+    }
+}
+
 unsafe fn check_keyboard(h: HWND) {
     let initial = view();
     edit(|s| {
@@ -432,22 +522,7 @@ unsafe fn check_keyboard(h: HWND) {
     }
     // Verify real tab order and button visibility, including when the
     // monitor is too short for expanded Details at this scale.
-    for (i, id) in BUTTON_ORDER.iter().enumerate() {
-        let ctl = GetDlgItem(h, *id);
-        SetFocus(ctl);
-        access::reveal(h);
-        assert_eq!(
-            GetNextDlgTabItem(h, ctl, 0),
-            GetDlgItem(h, BUTTON_ORDER[(i + 1) % BUTTON_ORDER.len()])
-        );
-        if *id >= 4 {
-            let mut r: RECT = std::mem::zeroed();
-            GetWindowRect(ctl, &mut r);
-            MapWindowPoints(null_mut(), h, (&mut r as *mut RECT).cast(), 2);
-            let s = view();
-            assert!(r.top >= s.px(access::TOP) && r.bottom <= s.px(s.target()));
-        }
-    }
+    check_tab_cycle(h);
     assert_eq!(
         IsWindowVisible(GetDlgItem(h, SCROLL)) != 0,
         view().overflow() > 0
@@ -462,6 +537,16 @@ unsafe fn check_keyboard(h: HWND) {
     let scale = (access::room(h, 96) * 96 / 340).max(192);
     edit(|s| s.scale = scale);
     layout(h);
+    check_tab_cycle(h);
+    // Page Down cuts through the upper row. Do not scroll back to that row.
+    access::scroll_to(h, 0);
+    let tools = GetDlgItem(h, 4);
+    SetFocus(tools);
+    access::reveal(h);
+    assert!(access::usable(h, tools));
+    assert!(access::page(h, true));
+    assert!(!access::usable(h, tools));
+    assert_eq!(GetFocus(), GetDlgItem(h, 3));
     let remove = GetDlgItem(h, 7);
     for wheel in [false, true] {
         SetFocus(remove);
@@ -476,10 +561,17 @@ unsafe fn check_keyboard(h: HWND) {
             } else {
                 assert!(access::page(h, false));
             }
+            assert!(access::usable(h, GetFocus()));
         }
         assert_eq!(view().scroll, 0);
         assert!(!access::usable(h, remove));
         assert_eq!(GetFocus(), GetDlgItem(h, 3));
+        while view().scroll < view().overflow() {
+            let before = view().scroll;
+            assert!(access::page(h, true));
+            assert!(view().scroll > before && access::usable(h, GetFocus()));
+        }
+        assert!(access::usable(h, remove));
     }
     SetFocus(h);
     edit(|s| *s = initial);
@@ -527,6 +619,7 @@ pub(super) unsafe fn exercise(h: HWND) {
     assert_eq!(hit, HTCAPTION as isize);
     guide_pages(h);
     measure(h);
+    check_details_opening(h);
     check_keyboard(h);
     toggle(h);
     if view().slide.is_some() {
@@ -629,6 +722,26 @@ pub(super) unsafe fn exercise(h: HWND) {
             json!({"enabled":true,"lastSync":utc(now()-7200)}),
         ),
         (
+            "waiting-previous",
+            json!({"enabled":true,"reservationReason":controller::WAITING_FOR_PREVIOUS,
+            "reservationReasonExpiresAtUtc":"2030-01-01T01:00:00Z"}),
+        ),
+        (
+            "consume-missing",
+            json!({"enabled":true, "schedule":original["schedule"],
+            "consumeState":"missing","blocked":"CONSUME_MISSING"}),
+        ),
+        (
+            "consume-disabled",
+            json!({"enabled":true, "schedule":original["schedule"],
+            "consumeState":"disabled","blocked":"CONSUME_DISABLED"}),
+        ),
+        (
+            "delayed-failure",
+            json!({"enabled":true,"lastSync":utc(now()-7200),"lastResult":"FAILED",
+            "lastResultExpiresAtUtc":"2030-03-21T08:00:00Z","lastFailureCode":"CLI_CHANGED"}),
+        ),
+        (
             "short-lead",
             json!({"enabled":true, "reservationReason":controller::TOO_LATE,
             "reservationReasonExpiresAtUtc":"2030-01-01T01:00:00Z"}),
@@ -655,9 +768,9 @@ pub(super) unsafe fn exercise(h: HWND) {
         // synchronously without pumping the message loop or refreshing.
         edit(|v| {
             v.data = data;
-            v.preview = name != "delayed";
+            v.preview = !name.starts_with("delayed");
         });
-        if name == "delayed" {
+        if name.starts_with("delayed") {
             assert_eq!(view().effective(), "delayed");
         }
         layout(h);
@@ -1439,7 +1552,7 @@ fn delay_preserves_scheduled_times_and_yields_to_actionable_status() {
             json!({"lastResult":"INDETERMINATE","state":"INDETERMINATE"}),
             "pending",
         ),
-        (json!({"lastResult":"FAILED"}), "waiting"),
+        (json!({"lastResult":"MISSED"}), "MISSED"),
         (json!({"lastSync":null}), "waiting"),
         (json!({"lastSync":"invalid"}), "waiting"),
     ] {
@@ -1451,6 +1564,12 @@ fn delay_preserves_scheduled_times_and_yields_to_actionable_status() {
         assert_eq!(s.effective(), key);
         assert_eq!(s.delay_at(), None);
     }
+    // A previous failure is history. Its presence cannot hide a stale sync.
+    s.data = json!({"enabled":true,"lastSync":utc(last),"lastResult":"FAILED"});
+    assert_eq!(s.delay_at(), Some(last + 3600));
+    assert_eq!(s.message().0, s.t("waiting"));
+    assert!(s.message().1.contains(s.t("FAILED")));
+    assert!(s.status_line().contains(s.t("delayed")));
 }
 
 #[test]
@@ -1476,6 +1595,41 @@ fn manual_hint_is_quiet_and_never_offered_for_uncertain_use() {
         assert!(s.message().1.contains(s.t("manualCheck")));
         s.data["state"] = json!("INDETERMINATE");
         assert!(!s.message().1.contains(s.t("manualCheck")));
+    }
+}
+
+#[test]
+fn a_healthy_check_while_paused_invites_explicit_start() {
+    for l in 0..5 {
+        let mut s = View {
+            l,
+            data: json!({"enabled":false,"blocked":"TIME"}),
+            ..View::default()
+        };
+        s.complete_command("check", None, json!({"enabled":false,"blocked":null}));
+        assert_eq!(s.message().0, s.t("ok"));
+        assert!(s.emphasized(2) && !s.on() && !s.warning());
+        assert_eq!(s.status_line(), s.t("pausedTitle"));
+    }
+}
+
+#[test]
+fn waiting_for_a_previous_reservation_is_quiet_without_manual_advice() {
+    for l in 0..5 {
+        let initial = View {
+            l,
+            data: json!({"enabled":true}),
+            ..View::default()
+        };
+        let mut s = initial.clone();
+        s.data["reservationReason"] = json!(controller::WAITING_FOR_PREVIOUS);
+        s.data["reservationReasonExpiresAtUtc"] = json!(utc(now() + 60));
+        s.msg = "ok";
+        assert_eq!(s.message().0, s.t(controller::WAITING_FOR_PREVIOUS));
+        assert!(s.message().1.contains(s.t("auto")));
+        assert!(!s.message().1.contains(s.t("manualCheck")));
+        assert!(s.tooltip().contains(&s.message().1));
+        assert!(s.notice(&initial).is_none() && !s.warning());
     }
 }
 
@@ -1737,6 +1891,19 @@ fn error_texts_fit_at_common_dpi() {
                         428,
                     ),
                     (tr(l, "onHold").into(), 14, true, 157),
+                    (tr(l, "pausedHint").into(), 14, false, 428),
+                    (
+                        format!("{} · {}", tr(l, "onHold"), tr(l, "accountCheck")),
+                        14,
+                        true,
+                        280,
+                    ),
+                    (
+                        format!("{} · {}", tr(l, "delayed"), tr(l, "check")),
+                        14,
+                        true,
+                        280,
+                    ),
                     (tr(l, "kept").into(), 14, false, 157),
                     (tr(l, "finishPause").into(), 14, true, 185),
                     (tr(l, "PAUSE_PENDING").into(), 22, true, 428),

@@ -6,10 +6,14 @@ real Codex binary and never contact an account or consume a reset credit.
 
 from __future__ import annotations
 
+import io
+import json
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
+import codex_reset_guard as guard
 from codex_reset_guard import (
     AppServerTransport,
     CONSUME_METHOD,
@@ -64,6 +68,32 @@ class AppServerTransportTests(unittest.TestCase):
 
         with self.assertRaises(ProtocolError):
             transport.start()
+
+    def test_only_the_exact_timeout_reply_is_replayable(self) -> None:
+        timeout = {"code": -32603, "message": "rate limit reset consume timed out"}
+        for method, reply, expected in (
+            (CONSUME_METHOD, {"id": 1, "error": timeout}, True),
+            (CONSUME_METHOD, {"id": 1, "error": dict(timeout, data={})}, False),
+            ("initialize", {"id": 1, "error": timeout}, False),
+            ("account/read", {"id": 1, "error": dict(timeout, data={})}, None),
+            (CONSUME_METHOD, {"id": 1, "error": timeout, "result": None}, None),
+            (CONSUME_METHOD, {"id": 1, "error": timeout, "requestId": "future"}, None),
+            (CONSUME_METHOD, {"id": 1, "result": {"outcome": "reset"}, "extra": 1}, None),
+            (CONSUME_METHOD, {"method": "notice", "error": timeout}, None),
+        ):
+            with self.subTest(method=method, reply=reply):
+                # Deliver one JSONL frame synchronously at flush, without a child process.
+                transport = self.transport()
+                process = mock.Mock(stdout=io.StringIO(json.dumps(reply) + "\n"))
+                transport.process = process
+                process.stdin.flush.side_effect = lambda: transport._stdout_loop(process)
+                if expected is None:
+                    with self.assertRaises(ProtocolError):
+                        transport.request(method)
+                else:
+                    with self.assertRaises(RpcError) as raised:
+                        transport.request(method)
+                    self.assertIs(guard._is_ambiguous_consume_timeout(raised.exception), expected)
 
     def test_unsolicited_or_invalid_response_id_is_a_protocol_error(self) -> None:
         transport = self.transport(env={"FAKE_UNSOLICITED_ID": "999"})

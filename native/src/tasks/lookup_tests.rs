@@ -162,6 +162,27 @@ fn inventory_reads_hidden_tasks_and_refreshes_definitions() {
         std::fs::write(history.join("old.json"), b"{").unwrap();
         let items = tasks.inventory_list(None).unwrap();
         assert_eq!(inventory_of(&items, None), Err("JSON"));
+        assert_eq!(crate::model::inventory(tasks, None), Err("JSON"));
+        std::fs::write(
+            history.join("old.json"),
+            br#"{"armed":false,"state":"DISARMED"}"#,
+        )
+        .unwrap();
+        // Exercise the long-history path, including changes between checks.
+        for i in 0..64 {
+            tasks.register(&format!("Old-{i}"), &dummy(false)).unwrap();
+        }
+        crate::model::inventory(tasks, None).unwrap();
+        std::fs::write(
+            history.join("old.json"),
+            br#"{"armed":true,"state":"ARMED"}"#,
+        )
+        .unwrap();
+        assert_eq!(crate::model::inventory(tasks, None), Err("EXTRA_JOB"));
+        std::fs::write(history.join("old.json"), b"{").unwrap();
+        assert_eq!(crate::model::inventory(tasks, None), Err("JSON"));
+        tasks.register("Unexpected", &dummy(true)).unwrap();
+        assert_eq!(crate::model::inventory(tasks, None), Err("EXTRA_TASK"));
     });
     TEST_ROOT.with_borrow_mut(|path| *path = None);
 }
@@ -179,12 +200,22 @@ fn measure(tasks: &Tasks, dir: &Path, current: Option<&Job>, old: usize) {
         }
     };
     let mut com_times = [Vec::new(), Vec::new()];
-    let mut locked_times = [Vec::new(), Vec::new()];
+    let mut locked_times = [Vec::new(), Vec::new(), Vec::new()];
     for round in 0..23 {
-        for mode in [round % 2, 1 - round % 2] {
+        for mode in [round % 3, (round + 1) % 3, (round + 2) % 3] {
             let _controller = lock(&dir.join("controller.lock")).unwrap();
             let _dispatch = lock(&dir.join("dispatch.lock")).unwrap();
             let start = Instant::now();
+            if mode == 2 {
+                crate::model::inventory(tasks, current).unwrap();
+                if current.is_some() {
+                    check_active(&scan(false), current).unwrap();
+                }
+                if round >= 2 {
+                    locked_times[mode].push(start.elapsed());
+                }
+                continue;
+            }
             let first = scan(mode == 0);
             let elapsed = start.elapsed();
             inventory_of(&first, current).unwrap();
@@ -210,9 +241,9 @@ fn measure(tasks: &Tasks, dir: &Path, current: Option<&Job>, old: usize) {
         format!("{:.3}/{:.3}", ms(10), ms(19)) // median and nearest-rank p95 of 21
     }
     let [full, inventory] = com_times.map(stats);
-    let [locked_full, locked_inventory] = locked_times.map(stats);
+    let [locked_full, locked_inventory, checked] = locked_times.map(stats);
     println!(
-        "disabled={old} mixed={} ms p50/p95: COM {full} -> {inventory}, locked scans {locked_full} -> {locked_inventory}",
+        "disabled={old} mixed={} ms p50/p95: COM {full} -> {inventory}, locked scans {locked_full} -> {locked_inventory} -> {checked}",
         current.is_some()
     );
 }
@@ -236,7 +267,7 @@ fn benchmark_inventory() {
     TEST_ROOT.with_borrow_mut(|path| *path = Some(dir.into()));
     Tasks::isolated(|tasks| {
         let mut previous = 0;
-        for old in [0, 10, 25, 100] {
+        for old in [0, 26, 100, 500, 1000] {
             for i in previous..old {
                 tasks
                     .register(&format!("Consume-Old-{i}"), &dummy(false))

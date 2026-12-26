@@ -1,4 +1,4 @@
-# Windows native manager · v3.0.0-beta.11
+# Windows native manager · v3.0.0-beta.12
 
 The same x64 executable is the installer, manager, tray and scheduled guard.
 The window is optional. There is no UI startup task, permanent Codex process,
@@ -54,6 +54,19 @@ for review, and a delayed sync. Removal alone cannot establish usage. The
 delay hint appears after two missed 30-minute intervals with a known last
 success. Login and resume allow another interval. Delays do not trigger a
 notification. A current reservation keeps its scheduled time visible.
+The status command and window check the named sync and reset tasks for an
+active reservation. The optional `syncState` and `consumeState` fields report
+`ready`, `disabled`, `missing` or `unknown`. A missing or disabled reset task
+shows **Check reservation**. Pause automatic use and check setup before
+starting it again. A file-only restore leaves the scheduler unchanged.
+
+A pending write and a final unconfirmed result share the same durable safety
+rule. `lastResultProvisional` distinguishes them for display. A new result
+can be associated with its reservation through `lastResultJobId`. Check the
+account history after a final unconfirmed result. The manager requests a
+silent notice only when hidden or minimized. A successful **Check status**
+can clear a transient error from a failed first start and leaves the app
+paused. The command-line `doctor` only reads state.
 
 Pause waits up to 10 seconds for a concurrent controller. Sync releases this
 lock during remote inspection and checks for intervening changes on return.
@@ -70,13 +83,20 @@ requires the recorded SHA-256 and restores only the missing file. Local
 backups retain the current and previous builds. Existing enabled tasks may
 run again as soon as the file is restored. This operation does not create,
 enable or repair any task. Reopen setup for a separate update or task repair.
+New update backups record both executable digests before switching tasks.
+Restoration requires matching copies, policy, task actions and reservation
+history. Older backups cannot identify a missing target by its digest.
 
 ## Timing and recovery
 
 When an available reset was seen too late to schedule, the compact view and
 tray explain the timing issue without a new notification. JSON preserves
-`reservationStatus` and adds `reservationReason` (`INSUFFICIENT_LEAD_TIME` or
-null). Windows also reports `reservationReasonExpiresAtUtc`. The display uses
+`reservationStatus` and reports `INSUFFICIENT_LEAD_TIME` in `reservationReason`.
+If a skipped item disappears before expiry, a verified sync can reserve its
+successor only when no prior job or unresolved request prevents it. Its
+record is kept so a returning item still stops automatic use. If a previous
+item must expire first, `WAITING_FOR_PREVIOUS` and
+`reservationReasonExpiresAtUtc` explain the wait. The display uses
 the last observed inventory. Check the usage history first if the result is
 unconfirmed. A new reservation needs 18 min 45 s on Windows or 15 min 45 s
 on Linux before expiry.
@@ -114,6 +134,19 @@ cannot establish whether a timer is missing. If Python changed after a
 pre-dispatch failure, only a stopped, verifiable job can retain a digest
 of its old command. The manager checks the previous service and wrapper
 before replacement and never runs the retired interpreter for this check.
+If both verification and rollback lose contact with systemd, setup keeps the
+reservation reference and pauses automatic use. Reconnect the user bus and
+rerun setup. An automatic sync or `enable` cannot clear the recovery record.
+After verification, run `enable` only when ready. If Python replacement was
+interrupted, rerun setup with the original options and
+`--pause-and-replace-python` to finish cancelling that same reservation.
+
+Linux serializes pause with the final consent check and the request write
+through `state/consume.lock`. A server reply can arrive after pause. The
+next status check includes the actual result. A timer that fires between
+two unit queries is checked once more before deciding whether it changed.
+The two short user-bus retries have their own counter within the original
+deadline.
 
 - A Windows task can start every minute from 8 min 45 s to 45 s before expiry,
   up to nine starts. Windows ignores overlapping starts. Reopening a task
@@ -128,13 +161,19 @@ before replacement and never runs the retired interpreter for this check.
   690 seconds from launch, including up to 180 seconds of clock correction.
   A retry cannot extend that deadline. After an explicit nothingToReset, one
   adjacent slot may reuse the connection for up to 20 seconds from opening.
-  Each slot rechecks account, target, executable, consent and time.
+  Each slot rechecks account, target, executable, consent and time. The
+  connection must still be younger than 20 seconds at the final write check.
+  Before the first verified reading, a fast system clock may extend the
+  wait for verification. The verified send window remains unchanged.
   Clock diagnostics contain bounded reason codes without raw command output.
 - The guard saves an unconfirmed state before sending. A new process cannot
   retry a recorded send. Only the same run may reuse its request key after
   a lost response, with at most two replays. If all replies explicitly say
   there is nothing to reset, a later read failure does not imply a lost send.
-  Details retains the reason when further checks stopped early.
+  Details retains the reason when further checks stopped early. On both
+  platforms, only the exact supported timeout error can authorize a replay
+  after an RPC error. Any additional error field or unknown result stops
+  replay. Linux checks the approved executable again before reconnecting.
 - Linux waits for a busy dispatch lock and checks the reservation again
   after acquiring it. A transient failure before the first request retries
   with delays of 1, 2, 4, 8 and up to 15 seconds. The cutoff and a monotonic
@@ -199,6 +238,9 @@ To compare scheduler reads, run
 The benchmark uses triggerless tasks in a temporary folder. It reports
 median and p95 timings for full and selective XML reads, with and without
 active tasks. The locked scan includes manifest reads and excludes CLI time.
+It compares the original full scan, the selective XML scan and the current
+active-task check. With at least 64 scheduler entries the latter can inspect
+manifest history concurrently. Every check reads current data.
 
 The Python implementation remains available for systemd Linux and legacy
 Windows installations. Run the platform-aware suite with
@@ -297,7 +339,9 @@ Do not share local state files or backups.
   to `logs/native.jsonl`. Each write prunes events older than 90 days, then
   removes the oldest records above a shared 2 MB (2,000,000 bytes) limit.
   This covers native, legacy manager and per-job JSONL logs in the Windows log
-  folder. Policy, reservations and installation backups are separate.
+  folder. If a file is locked, maintenance still limits the other logs.
+  The next successful write after unlock reapplies the combined cap.
+  Policy, reservations and installation backups are separate.
   Time or connection failures may clear on the next check. A lost response
   is never retried by a new process.
 
@@ -329,4 +373,5 @@ CLI와 시간도 확인합니다. **복구**를 누른 뒤 확인창에서 기�
 바로가기를 제거하며, 기록과 설치 파일은 보존합니다. **로그 폴더 열기**에서 확인할 수
 있는 `logs/native.jsonl`과 이전 Windows 관리 앱의 로그는 새 기록을 쓸 때마다
 최근 90일분만 보관합니다. 합계가 2MB(2,000,000바이트)를 넘으면 오래된 기록부터
-정리합니다. 설정, 예약 정보 및 설치 백업은 정리하지 않습니다.
+정리합니다. 잠긴 로그가 있으면 접근할 수 있는 파일부터 정리하고, 잠금이 풀린 뒤
+다음 기록 때 전체 한도를 다시 적용합니다. 설정, 예약 정보 및 설치 백업은 유지합니다.

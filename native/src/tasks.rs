@@ -20,6 +20,7 @@ mod lookup_tests;
 #[cfg(test)]
 mod repeat_probe;
 pub const PREFIX: &str = r"\CodexResetCredit\";
+#[cfg_attr(test, derive(Clone))]
 pub struct Tasks(ITaskFolder);
 pub struct Task {
     pub name: String,
@@ -159,6 +160,43 @@ impl Tasks {
     /// Pass the current task's leaf name, without the scheduler folder.
     pub fn inventory_list(&self, current: Option<&str>) -> R<Vec<Task>> {
         self.read_list(Listing::Inventory(current))
+    }
+    // The guard and the controller validate the current task and ManagerSync
+    // separately. This check needs only the names of other active tasks.
+    pub fn check_inventory(
+        &self,
+        current: Option<&str>,
+        history: impl Fn() -> R<()> + Sync,
+    ) -> R<()> {
+        let items = unsafe { com(self.0.GetTasks(TASK_ENUM_HIDDEN.0))? };
+        let count = unsafe { com(items.Count())? };
+        let active = || unsafe {
+            for i in 1..=count {
+                let t = com(items.get_Item(&VARIANT::from(i)))?;
+                let state = com(t.State())?;
+                let enabled = com(t.Enabled())?.0 != 0;
+                if enabled || running(state) {
+                    let name = com(t.Name())?.to_string();
+                    check(name == SYNC || current == Some(&name), "EXTRA_TASK")?;
+                }
+            }
+            Ok(())
+        };
+        // No persistent worker or cached evidence. With long histories the
+        // file scan can run alongside COM, which stays on this thread.
+        if count < 64 {
+            active()?;
+            return history();
+        }
+        std::thread::scope(|scope| {
+            let scan = std::thread::Builder::new().spawn_scoped(scope, &history);
+            let result = active();
+            let files = match scan {
+                Ok(thread) => thread.join().map_err(|_| "READ")?,
+                Err(_) => history(),
+            };
+            result.and(files)
+        })
     }
     fn read_list(&self, listing: Listing<'_>) -> R<Vec<Task>> {
         unsafe {

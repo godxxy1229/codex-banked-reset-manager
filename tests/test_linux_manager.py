@@ -1309,6 +1309,59 @@ class LinuxQueryTimeoutTests(unittest.TestCase):
         self.assertEqual(self.path.read_bytes(), self.original)
         self.assertEqual(self.policy()["currentJob"], self.reference)
 
+    def test_service_starts_between_timer_and_service_reads(self) -> None:
+        job = manager._read_job(self.path)
+        self.now = job.trigger_at
+        self.services._guard = guard_module
+        timer = self.root / self.TASK
+        service = timer.with_suffix(".service")
+        waiting = dict(UnitFileState="enabled", SubState="waiting", LastTriggerUSec="",
+                       NextElapseUSecRealtime=guard_module._systemd_utc_timestamp(self.now),
+                       NextElapseUSecMonotonic="0")
+        running = dict(waiting, SubState="running", LastTriggerUSec=waiting["NextElapseUSecRealtime"],
+                       NextElapseUSecRealtime="", NextElapseUSecMonotonic="infinity")
+        inactive = dict(UnitFileState="static", ActiveState="inactive", MainPID="0", InvocationID="")
+        starting = dict(inactive, ActiveState="activating", MainPID="9901", InvocationID="c" * 32)
+
+        def sync(*answers):
+            with (mock.patch.object(ScriptedLinuxServices, "validate_task", manager.LinuxServices.validate_task),
+                  mock.patch.object(guard_module, "_is_linux", return_value=True),
+                  mock.patch.object(guard_module, "_validate_systemd_task_files",
+                                    return_value=(timer, service, None)),
+                  mock.patch.object(guard_module, "_validate_linux_unit_loaded",
+                                    side_effect=answers) as read):
+                status = self.controller.sync()
+            self.assertEqual([call.args[0] for call in read.call_args_list],
+                             [timer.name, service.name] * (len(answers) // 2))
+            return status["reservationStatus"], status["blockedCode"]
+
+        timeout = guard_module.SystemdQueryTimeoutError()
+        self.assertEqual(sync(waiting, starting, running, timeout), ("verifying", self.TIMEOUT))
+        self.assert_kept()
+        for answers in ((waiting, inactive), (running, starting),
+                        (waiting, starting, running, starting)):
+            with self.subTest(answers=answers):
+                self.assertEqual(sync(*answers), ("scheduled", None))
+                self.assert_kept()
+        with mock.patch.object(manager.time, "sleep") as sleep:
+            bus = guard_module.SystemdBusUnavailableError()
+            self.assertEqual(sync(waiting, starting, running, bus, running, starting),
+                             ("scheduled", None))
+            sleep.assert_called_once_with(0.25)
+            self.assert_kept()
+        # A restarted Persistent timer also has a separate stamp read. It can
+        # fire between the inactive service observation and that last read.
+        restarted = dict(waiting, LastTriggerUSec=guard_module._systemd_utc_timestamp(self.NOW))
+        fired = dict(running, LastTriggerUSecMonotonic="5min")
+        with (mock.patch.object(guard_module.time, "time", return_value=self.now),
+              mock.patch.object(guard_module, "_systemd_show", return_value=fired)):
+            self.assertEqual(sync(restarted, inactive, running, starting), ("scheduled", None))
+            self.assert_kept()
+        self.assertEqual(sync(waiting, starting, waiting, starting),
+                         ("attention", "TASK_CONTRACT_INVALID"))
+        self.assertEqual(self.services.disarmed, [job.job_id])
+        self.assertEqual(self.services.children, 0)
+
     def test_timeouts_keep_the_same_reservation_until_systemd_answers(self) -> None:
         for name, inventory, contract in (("list", 2, 0), ("unit", 0, 2), ("both", 2, 2)):
             with self.subTest(name=name):

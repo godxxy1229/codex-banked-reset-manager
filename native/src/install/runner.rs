@@ -57,28 +57,37 @@ impl Repair {
         inventory_of(list, job)?;
         let sync = match find(list, SYNC) {
             Some(task) => verify_sync(task, Some(self.path()))?,
-            None => SyncTask::Missing,
+            None => TaskState::Missing,
         };
-        if let Some(j) = job
-            && let Some(task) = find(list, &j.name)
-        {
-            check(!task.running, "BUSY")?;
-            task.switched_on()?
-                .verify_installed(self.path(), (&j.path, j.t))?;
-        }
+        let consume = match job {
+            None => None,
+            Some(j) => {
+                let task = find(list, &j.name);
+                check(task.is_none_or(|t| !t.running), "BUSY")?;
+                Some(consume_state(task, self.path(), j)?)
+            }
+        };
         if apply {
             self.publish()?;
         }
-        let state = match sync {
-            SyncTask::Ready => "ready",
-            SyncTask::Disabled => "disabled",
-            SyncTask::Missing => "missing",
-        };
         Ok(
             json!({"ready":true,"migration":false,"repairRunner":true,"runnerOnly":true,
-            "repair":null,"schedule":null,"syncState":state}),
+            "repair":null,"schedule":null,"syncState":sync.label(),"consumeState":consume.map(TaskState::label)}),
         )
     }
+}
+
+fn consume_state(task: Option<&Task>, bin: &Path, job: &Job) -> R<TaskState> {
+    let Some(task) = task else {
+        return Ok(TaskState::Missing);
+    };
+    task.switched_on()?
+        .verify_installed(bin, (&job.path, job.t))?;
+    Ok(if task.enabled {
+        TaskState::Ready
+    } else {
+        TaskState::Disabled
+    })
 }
 
 // Keep a usable installer even if a release disappears. The two slots are
@@ -99,12 +108,16 @@ fn preserve(slot: &str, sha: &str) -> R<()> {
     atomic(&dst.with_extension("exe.sha256"), sha.as_bytes())
 }
 
+pub(super) fn previous_sha(p: &Value) -> Option<&str> {
+    if p["schemaVersion"] == 2 && p["uninstalled"] != true {
+        p["nativeSha256"].as_str()
+    } else {
+        None
+    }
+}
+
 pub(super) fn preserve_previous(p: &Value, next: &str) -> R<()> {
-    if p["schemaVersion"] == 2
-        && p["uninstalled"] != true
-        && let Some(old) = p["nativeSha256"].as_str()
-        && old != next
-    {
+    if let Some(old) = previous_sha(p).filter(|&old| old != next) {
         preserve(PREVIOUS, old)?;
     }
     Ok(())
@@ -112,6 +125,19 @@ pub(super) fn preserve_previous(p: &Value, next: &str) -> R<()> {
 
 pub(super) fn preserve_current(sha: &str) -> R<()> {
     preserve(CURRENT, sha)
+}
+
+fn verified_copy(slot: &str, sha: &str) -> R<Option<PathBuf>> {
+    let src = root()?.join("backups").join(slot);
+    let record = src.with_extension("exe.sha256");
+    if !present(&src)?
+        || !present(&record)?
+        || fs::read(record).map_err(|_| "BACKUP")? != sha.as_bytes()
+    {
+        return Ok(None);
+    }
+    check(hash(&src)? == sha, "RUNNER_MISMATCH")?;
+    Ok(Some(src))
 }
 
 /// Only an already validated migration snapshot can select a recovery copy.
@@ -124,17 +150,44 @@ pub(super) fn saved_runner(p: &Value) -> R<Option<Repair>> {
     }
     let sha = text(p, "nativeSha256")?;
     for slot in [PREVIOUS, CURRENT] {
-        let src = root()?.join("backups").join(slot);
-        let record = src.with_extension("exe.sha256");
-        if present(&src)?
-            && present(&record)?
-            && fs::read(&record).is_ok_and(|s| s == sha.as_bytes())
-        {
-            check(hash(&src)? == sha, "RUNNER_MISMATCH")?;
+        if let Some(src) = verified_copy(slot, sha)? {
             return Ok(Some(Repair { bin, src }));
         }
     }
     Err("BACKUP")
+}
+
+/// Validate the target once per snapshot read, including the final read
+/// before applying. The target is evidence only. Never publish it on rollback.
+pub(super) fn update_target(snapshot: &Value, p: &Value, repair: Option<&Repair>) -> R<PathBuf> {
+    let old = previous_sha(p);
+    check(
+        snapshot.get("previousNativeSha256") == Some(&json!(old)),
+        "BACKUP",
+    )?;
+    let sha = text(snapshot, "targetNativeSha256").map_err(|_| "BACKUP")?;
+    let bin = runtime(sha).map_err(|_| "BACKUP")?;
+    if old == Some(sha) {
+        // saved_runner has already verified this identical version.
+        return Ok(bin);
+    }
+    if present(&bin)? {
+        check(hash(&bin)? == sha, "RECOVERY_CHANGED")?;
+    } else {
+        verified_copy(CURRENT, sha)?.ok_or("BACKUP")?;
+        if let Some(old) = old {
+            // When A is also absent, saved_runner already read and hashed A.
+            if let Some(repair) = repair {
+                check(
+                    repair.src == root()?.join("backups").join(PREVIOUS),
+                    "BACKUP",
+                )?;
+            } else {
+                verified_copy(PREVIOUS, old)?.ok_or("BACKUP")?;
+            }
+        }
+    }
+    Ok(bin)
 }
 
 /// Publish a complete, verified file only if the destination is still absent.

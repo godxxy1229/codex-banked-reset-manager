@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import sys
+import time
 
 
 def verify() -> None:
@@ -46,3 +47,7 @@ if __name__ == "__main__":
     temp = marker.with_suffix(".tmp")
     temp.write_text(outcome, encoding="utf-8")
     temp.replace(marker)
+    # Keep the oneshot service activating until the parent checks both units.
+    deadline = time.monotonic() + 30
+    while marker.exists() and time.monotonic() < deadline:
+        time.sleep(0.1)

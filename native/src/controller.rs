@@ -23,6 +23,8 @@ pub(crate) use repin::refresh_live;
 
 pub const REMOVED: &str = "REMOVED_BEFORE_DISPATCH";
 pub const TOO_LATE: &str = "INSUFFICIENT_LEAD_TIME";
+pub const WAITING_FOR_PREVIOUS: &str = "WAITING_FOR_PREVIOUS";
+const NEVER_ENROLLED: &str = "SKIPPED_BEFORE_ENROLLMENT";
 // Only local state transitions and writing a request need to exclude pause.
 const PAUSE_WAIT: Duration = Duration::from_secs(10);
 const PAUSE_POLL: Duration = Duration::from_millis(100);
@@ -45,10 +47,75 @@ fn quarantine(p: &mut Value, target: &Value, reason: &str) -> R<()> {
     }
     Ok(())
 }
+fn valid_skipped_target(entry: &Value) -> bool {
+    let date = |key: &str| entry[key].as_str().is_some_and(|s| epoch(s).is_ok());
+    entry["resetType"] == "codexRateLimits"
+        && entry["creditIdSha256"].as_str().is_some_and(valid_hash)
+        && matches!((entry["grantedAt"].as_i64(), entry["expiresAt"].as_i64()),
+            (Some(start), Some(end)) if 0 < start && start < end && end < 253402300800)
+        && date("firstSeenAtUtc")
+        && (entry.get("absentObservedAtUtc") == Some(&Value::Null) || date("absentObservedAtUtc"))
+}
+// Only a full sync with a freshly verified inventory can make this transition.
+// Preserve the absent hash so that reappearing credits always stop a successor.
+fn release_unenrolled(p: &mut Value, rows: &[Credit], at: i64) -> R<()> {
+    if !p["currentJob"].is_null() || unresolved_previous(p, &p["lastResult"], at) {
+        return Ok(());
+    }
+    let pending = |e: &Value| {
+        e["reason"] == TOO_LATE
+            && valid_skipped_target(e)
+            && e["expiresAt"].as_i64().is_some_and(|t| t > at)
+            && !rows
+                .iter()
+                .any(|r| r.target["creditIdSha256"] == e["creditIdSha256"])
+    };
+    let entries = p["quarantine"].as_array_mut().ok_or("POLICY")?;
+    if !entries.iter().any(pending) {
+        return Ok(());
+    }
+    let mut candidates: std::collections::HashSet<_> = entries
+        .iter()
+        .filter(|e| pending(e))
+        .filter_map(|e| e["creditIdSha256"].as_str().map(str::to_owned))
+        .collect();
+    inspect_other_jobs(None, |data| {
+        let target = &data["target"];
+        let Some(id) = target["creditIdSha256"].as_str().filter(|v| valid_hash(v)) else {
+            candidates.clear();
+            return;
+        };
+        candidates.remove(id);
+        if !matches!(
+            data["state"].as_str(),
+            Some("DISARMED" | "FAILED" | "NO_ACTION" | "INDETERMINATE" | "SUCCEEDED")
+        ) || (data["state"] != "SUCCEEDED"
+            && (data["state"] == "INDETERMINATE" || data["execution"]["phase"] != "preDispatch")
+            && target["expiresAt"].as_i64().is_none_or(|t| t > at))
+        {
+            candidates.clear();
+        }
+    })?;
+    for entry in entries.iter_mut().filter(|e| pending(e)) {
+        if candidates.contains(text(entry, "creditIdSha256")?) {
+            entry["reason"] = json!(NEVER_ENROLLED);
+            if entry["absentObservedAtUtc"].is_null() {
+                entry["absentObservedAtUtc"] = json!(utc(at));
+            }
+        }
+    }
+    Ok(())
+}
 pub fn barrier(p: &mut Value, rows: &[Credit], at: i64) -> R<bool> {
     let mut wait = false;
     for e in p["quarantine"].as_array_mut().ok_or("POLICY")? {
         check(valid_hash(text(e, "creditIdSha256")?), "QUARANTINE")?;
+        if e["reason"] == NEVER_ENROLLED {
+            check(
+                valid_skipped_target(e) && !e["absentObservedAtUtc"].is_null(),
+                "QUARANTINE",
+            )?;
+        }
         let expiry = e["expiresAt"].as_i64().ok_or("QUARANTINE")?;
         if let Some(c) = rows
             .iter()
@@ -66,7 +133,11 @@ pub fn barrier(p: &mut Value, rows: &[Credit], at: i64) -> R<bool> {
             if e["absentObservedAtUtc"].is_null() {
                 e["absentObservedAtUtc"] = json!(utc(now()))
             }
-            if e["reason"] != "SUCCEEDED" && e["reason"] != REMOVED && at < expiry {
+            if !matches!(
+                e["reason"].as_str(),
+                Some("SUCCEEDED" | REMOVED | NEVER_ENROLLED)
+            ) && at < expiry
+            {
                 wait = true
             }
         }
@@ -103,7 +174,25 @@ fn inspect_session(p: &Value) -> R<(server::Server, Inspection)> {
     earliest(&rows)?;
     Ok((session, (pin, account, rows, clock)))
 }
-pub fn doctor() -> R<Value> {
+// A paused status check can clear a failed first start after fresh validation.
+// Neither the read-only doctor nor this path may opt the user in.
+fn checked_pause(p: &Value, waiting: bool) -> R<bool> {
+    if p["blocked"].is_null() {
+        return Ok(false);
+    }
+    check(
+        !waiting
+            && p["enabled"] == false
+            && p["currentJob"].is_null()
+            && p["lastResult"]["state"] != "INDETERMINATE"
+            && p["blocked"]["code"]
+                .as_str()
+                .is_some_and(crate::guard::transient_sync_error),
+        "BLOCKED",
+    )?;
+    Ok(true)
+}
+pub fn diagnose(refresh_paused: bool) -> R<Value> {
     let mut p = load()?;
     let job = Job::from(&p)?;
     check(p["enabled"] != false || job.is_none(), "PAUSE_PENDING")?;
@@ -111,7 +200,8 @@ pub fn doctor() -> R<Value> {
     inventory(&tasks, job.as_ref())?;
     tasks.get(SYNC)?.verify(&exe()?, None, None)?;
     let (pin, _, rows, c) = inspect(&p)?;
-    let waiting = barrier(&mut p, &rows, c.current()?)?;
+    // Discovery of an absent credit here is not a sync.
+    let waiting = barrier(&mut p.clone(), &rows, c.current()?)?;
     if let Some(j) = job {
         check(
             j.armed()
@@ -126,13 +216,40 @@ pub fn doctor() -> R<Value> {
     } else if p["enabled"] == true && !waiting && earliest(&rows)?.is_some() {
         return Err("NOT_SCHEDULED");
     }
-    check(p["blocked"].is_null(), "BLOCKED")?;
+    if checked_pause(&p, waiting)? && refresh_paused {
+        let _controller = SyncLock::acquire()?;
+        let _dispatch = lock(&state("dispatch.lock")?)?;
+        check(load()? == p, "BUSY")?;
+        p["blocked"] = Value::Null;
+        p["time"] = json!(c.state);
+        store(&mut p)?;
+    }
     Ok(json!({"status":"ok","time":c.state,"waiting":waiting,"cli":pin["codexVersion"]}))
+}
+#[test]
+fn paused_check_resolves_only_a_transient_first_start_failure() {
+    let p = json!({"enabled":false,"currentJob":null,"blocked":{"code":"TIME"}});
+    assert_eq!(checked_pause(&p, false), Ok(true));
+    assert_eq!(checked_pause(&p, true), Err("BLOCKED"));
+    for (key, value) in [
+        ("enabled", json!(true)),
+        ("currentJob", json!({"jobId":"pending"})),
+        ("lastResult", json!({"state":"INDETERMINATE"})),
+        ("blocked", json!({"code":"ACCOUNT"})),
+        ("blocked", json!({"code":"CLI_CHANGED"})),
+    ] {
+        let mut changed = p.clone();
+        changed[key] = value;
+        assert_eq!(checked_pause(&changed, false), Err("BLOCKED"));
+    }
 }
 pub fn status() -> R<Value> {
     let p = load()?;
     let j = Job::from(&p)?;
-    Ok(status_at(&p, j.as_ref(), now()))
+    Ok(crate::install::with_task_status(
+        status_at(&p, j.as_ref(), now()),
+        j.as_ref(),
+    ))
 }
 
 fn outcome(j: &Job) -> Value {
@@ -151,17 +268,17 @@ fn outcome(j: &Job) -> Value {
         (Some(state), _) => (state, code),
         _ => ("INDETERMINATE", code),
     };
-    json!({"state": result, "atUtc": exec["terminalAt"],
+    json!({"state": result, "jobId": j.data["jobId"], "atUtc": exec["terminalAt"],
         "expiresAtUtc": utc(j.t), "failureCode": code})
 }
 
-// Only explain a credit we last saw available. This does not authorize use
-// or remove a quarantine entry. An unresolved outcome takes priority.
-fn late_expiry(p: &Value, at: i64) -> Option<i64> {
+// Keep waiting for a previous reservation distinct from a manual-use hint.
+fn lead_reason(p: &Value, at: i64) -> Option<(&'static str, i64)> {
     if p["enabled"] != true || !p["blocked"].is_null() {
         return None;
     }
     let mut expiry = None;
+    let mut waiting = None;
     for item in p["quarantine"].as_array()? {
         let t = item["expiresAt"].as_i64()?;
         if t <= at {
@@ -174,11 +291,19 @@ fn late_expiry(p: &Value, at: i64) -> Option<i64> {
                 }
                 expiry = Some(expiry.map_or(t, |previous: i64| previous.min(t)));
             }
-            TOO_LATE | REMOVED | "SUCCEEDED" => {}
+            TOO_LATE => {
+                if !valid_hash(item["creditIdSha256"].as_str()?) {
+                    return None;
+                }
+                waiting = Some(waiting.map_or(t, |previous: i64| previous.max(t)));
+            }
+            NEVER_ENROLLED | REMOVED | "SUCCEEDED" => {}
             _ => return None,
         }
     }
-    expiry
+    waiting
+        .map(|t| (WAITING_FOR_PREVIOUS, t))
+        .or_else(|| expiry.map(|t| (TOO_LATE, t)))
 }
 
 // Local time is a display hint only. The guard and reconciliation use their
@@ -191,7 +316,7 @@ fn status_at(p: &Value, j: Option<&Job>, at: i64) -> Value {
         .map(outcome);
     let result = current.as_ref().unwrap_or(&p["lastResult"]);
     let late = if j.is_none() {
-        late_expiry(p, at).filter(|_| !unresolved_previous(p, result, at))
+        lead_reason(p, at).filter(|_| !unresolved_previous(p, result, at))
     } else {
         None
     };
@@ -199,13 +324,18 @@ fn status_at(p: &Value, j: Option<&Job>, at: i64) -> Value {
         "version": env!("CARGO_PKG_VERSION"), "enabled": p["enabled"],
         "blocked": p["blocked"]["code"], "lastSync": p["lastSyncAtUtc"],
         "lastResult": result["state"], "lastResultExpiresAtUtc": result["expiresAtUtc"],
+        "lastResultJobId": result["jobId"],
         "lastFailureCode": result["failureCode"], "cli": p["approvedCli"]["codexVersion"],
         "time": p["time"], "schedule": active.map(|x| &x.data["schedule"]),
         "windowClosed": closed, "state": j.map(|x| &x.data["state"]),
         "pausePending": p["enabled"] == false && j.is_some(),
-        "reservationReason": late.map(|_| TOO_LATE),
-        "reservationReasonExpiresAtUtc": late.map(utc)
+        "reservationReason": late.map(|(reason, _)| reason),
+        "reservationReasonExpiresAtUtc": late.map(|(_, t)| utc(t))
     });
+    status["lastResultProvisional"] = json!(
+        j.and_then(|x| x.data["execution"]["provisional"].as_bool())
+            .unwrap_or_else(|| provisional(&status))
+    );
     status["reservationStatus"] = json!(reservation_status(&status));
     status
 }
@@ -248,6 +378,16 @@ fn unresolved_previous(p: &Value, result: &Value, at: i64) -> bool {
     !identified
 }
 
+// Older jobs had no flag. Only UNCONFIRMED could be written before dispatch.
+// After reconciliation the result belongs to history, even after a crash.
+pub(crate) fn provisional(s: &Value) -> bool {
+    s["state"] == "INDETERMINATE"
+        && s["lastResult"] == "INDETERMINATE"
+        && s["lastResultProvisional"]
+            .as_bool()
+            .unwrap_or_else(|| matches!(s["lastFailureCode"].as_str(), None | Some("UNCONFIRMED")))
+}
+
 // The previous outcome may belong to another credit. Never infer the current
 // reservation from that outcome or promise execution before the live checks.
 pub(crate) fn reservation_status(s: &Value) -> &'static str {
@@ -259,7 +399,7 @@ pub(crate) fn reservation_status(s: &Value) -> &'static str {
         "UNKNOWN"
     } else if s["windowClosed"] == true {
         "WINDOW_CLOSED"
-    } else if s["state"] == "INDETERMINATE" {
+    } else if provisional(s) {
         "PENDING"
     } else if !s["schedule"].is_object() {
         "NONE"
@@ -690,6 +830,7 @@ fn update(sync: &mut SyncLock, p: &mut Value, enable: bool, notify: &dyn Fn(Stag
         return Ok(());
     }
     p["approvedCli"] = pin;
+    release_unenrolled(p, &rows, c.current()?)?;
     if !barrier(p, &rows, c.current()?)?
         && let Some(next) = earliest(&rows)?
     {
@@ -804,9 +945,115 @@ fn short_lead_is_a_display_reason_not_an_execution_result() {
         assert!(status_at(&other, None, 1000)["reservationReason"].is_null());
     }
     assert!(barrier(&mut p, &[], 1100).unwrap());
-    assert!(status_at(&p, None, 1100)["reservationReason"].is_null());
+    assert_eq!(
+        status_at(&p, None, 1100)["reservationReason"],
+        WAITING_FOR_PREVIOUS
+    );
     assert!(available(2125, 1000, 1000));
     assert!(!available(2124, 1000, 1000));
+}
+
+#[test]
+fn only_a_never_enrolled_absent_credit_can_release_the_next_window() {
+    let temp = tempfile::tempdir().unwrap();
+    TEST_ROOT.with_borrow_mut(|r| *r = Some(temp.path().into()));
+    let dir = temp.path().join("manifests");
+    std::fs::create_dir(&dir).unwrap();
+    let at = now();
+    let row = |id: &str, seconds: i64| json!({"id":id,"expiresAt":at+seconds,"grantedAt":at-1,"status":"available","resetType":"codexRateLimits"});
+    let both = server::parse(
+        &json!({"availableCount":2,"credits":[row("first",600), row("second",1500)]}),
+    )
+    .unwrap();
+    let second = &both[1..];
+    let mut original = json!({"enabled":true,"currentJob":null,"quarantine":[],"blocked":null});
+    quarantine(&mut original, &both[0].target, TOO_LATE).unwrap();
+    let mut p = original.clone();
+    release_unenrolled(&mut p, &both, at).unwrap();
+    assert_eq!(p, original);
+    assert!(barrier(&mut p, &both, at).unwrap());
+    release_unenrolled(&mut p, second, at + 1).unwrap();
+    assert!(!barrier(&mut p, second, at + 1).unwrap());
+    assert_eq!(p["quarantine"][0]["reason"], NEVER_ENROLLED);
+    assert!(status_at(&p, None, at + 1)["reservationReason"].is_null());
+    assert!(available(at + 1500, at + 1, at + 1));
+    assert!(!available(at + 1500, at + 600, at + 600));
+    assert_eq!(barrier(&mut p, &both, at + 2), Err("QUARANTINE"));
+    p["quarantine"][0]["absentObservedAtUtc"] = Value::Null;
+    assert_eq!(barrier(&mut p, second, at + 2), Err("QUARANTINE"));
+    for (key, value) in [
+        ("firstSeenAtUtc", Value::Null),
+        ("absentObservedAtUtc", json!("unverified")),
+        ("grantedAt", json!(at + 700)),
+        ("resetType", json!("unknown")),
+    ] {
+        let mut p = original.clone();
+        p["quarantine"][0][key] = value;
+        release_unenrolled(&mut p, second, at + 1).unwrap();
+        assert!(barrier(&mut p, second, at + 1).unwrap());
+    }
+    for (field, value) in [
+        ("currentJob", json!({"jobId":"another"})),
+        (
+            "lastResult",
+            json!({"state":"INDETERMINATE","expiresAtUtc":utc(at+10)}),
+        ),
+    ] {
+        let mut p = original.clone();
+        p[field] = value;
+        release_unenrolled(&mut p, second, at + 1).unwrap();
+        assert!(barrier(&mut p, second, at + 1).unwrap());
+    }
+    for (idx, phase) in [(0, "preDispatch"), (0, "postDispatch"), (1, "postDispatch")] {
+        let evidence = json!({"state":"DISARMED","armed":false,"target":both[idx].target,"execution":{"phase":phase}});
+        save(&dir.join("old.json"), &evidence).unwrap();
+        let mut p = original.clone();
+        release_unenrolled(&mut p, second, at + 1).unwrap();
+        assert!(barrier(&mut p, second, at + 1).unwrap());
+        let held = status_at(&p, None, at + 1);
+        assert_eq!(held["reservationReason"], WAITING_FOR_PREVIOUS);
+        assert_eq!(held["reservationReasonExpiresAtUtc"], utc(at + 600));
+        assert!(status_at(&p, None, at + 600)["reservationReason"].is_null());
+    }
+    TEST_ROOT.with_borrow_mut(|r| *r = None);
+}
+
+#[test]
+fn uncertain_status_survives_the_dispatch_and_retirement_writes() {
+    for final_code in [Some("LOST"), Some("UNCONFIRMED"), None] {
+        let _fixture = pause_tests::Fixture::new();
+        let mut p = pause_tests::stored().unwrap();
+        let mut j = Job::from(&p).unwrap().unwrap();
+        let at = j.t - 300;
+        j.finish("INDETERMINATE", DISPATCH_PENDING, true).unwrap();
+        let pending = status_at(&p, Some(&j), at);
+        assert_eq!(pending["lastFailureCode"], "UNCONFIRMED");
+        assert_eq!(pending["reservationStatus"], "PENDING");
+        assert_eq!(pending["lastResultProvisional"], true);
+        assert_eq!(pending["lastResultJobId"], p["currentJob"]["jobId"]);
+        if let Some(code) = final_code {
+            j.finish("INDETERMINATE", code, true).unwrap();
+            let reread = Job::from(&p).unwrap().unwrap();
+            assert!(!reread.armed());
+            let finished = status_at(&p, Some(&reread), at);
+            assert_eq!(finished["reservationStatus"], "NONE");
+            assert_eq!(finished["lastResultProvisional"], false);
+            assert_eq!(finished["lastFailureCode"], code);
+            assert_eq!(finished["lastResultJobId"], pending["lastResultJobId"]);
+        }
+        // A crash leaves only the provisional record. Retiring it still
+        // requires a history check, with no claim of success or new request.
+        retire_sent(&mut p, &j).unwrap();
+        clear(&mut p);
+        let retired = status_at(&p, None, at);
+        assert_eq!(retired["lastResult"], "INDETERMINATE");
+        assert_eq!(retired["lastResultProvisional"], false);
+        assert_eq!(retired["lastResultJobId"], pending["lastResultJobId"]);
+        assert_eq!(
+            retired["lastFailureCode"],
+            final_code.unwrap_or("UNCONFIRMED")
+        );
+    }
 }
 
 #[test]

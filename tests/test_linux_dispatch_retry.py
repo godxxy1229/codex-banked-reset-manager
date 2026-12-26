@@ -7,6 +7,7 @@ reporting Linux to the guard.
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import json
 import subprocess
@@ -148,9 +149,10 @@ class Server:
     def close(self) -> None:
         self.closed += 1
 
-    def request(self, method, params=None, *, timeout=None):
+    def request(self, method, params=None, *, timeout=None, write_guard=None):
         if method == guard.CONSUME_METHOD:
-            self.consumed.append(dict(params))
+            with write_guard or contextlib.nullcontext():
+                self.consumed.append(dict(params))
         return self._next(method)
 
 
@@ -335,6 +337,19 @@ class DispatchLockWaitTests(LinuxRunCase):
 
 
 class TransientRetryTests(LinuxRunCase):
+    def test_unknown_read_errors_do_not_authorize_a_retry(self) -> None:
+        error = {"code": -32603, "message": "upstream error"}
+        for payload in (dict(error, data={}), dict(error, code=-32603.0), {"code": -32603},
+                        dict(error, message=[]), dict(error, message="not logged in")):
+            with self.subTest(payload=payload):
+                self.path = write_job(self.root)
+                server = Server(rates=[guard.RpcError("account/rateLimits/read", payload)])
+                clock = Clock(PROCESS)
+                with self.assertRaises(guard.RpcError):
+                    self.run_live(server, clock)
+                self.assertEqual((clock.sleeps, server.consumed), ([], []))
+        self.assertFalse(guard._is_transient_pre_dispatch_failure(guard.RpcError("initialize", error)))
+
     def test_transient_failures_recover_with_fresh_checks_and_one_request(self) -> None:
         cases = {
             "clock": ([unsynchronized(), unsynchronized()], {}),
@@ -476,6 +491,48 @@ class TaskQueryTimeoutTests(LinuxRunCase):
         self.assertEqual(self.server.connections, 0)
         self.assertEqual(self.outcome(), ("FAILED", "preDispatch", "PRE_DISPATCH_TASK_QUERY_TIMEOUT"))
         self.assertIn(self.outcome()[2], manager.TRANSIENT_PRE_DISPATCH_FAILURES)
+
+    def test_timeouts_leave_both_bus_retries_under_the_same_lock(self) -> None:
+        def check_lock(_count: int) -> None:
+            with self.assertRaises(guard.DispatchLockBusyError), guard.DispatchLock(self.path):
+                pass
+
+        self.clock.on_sleep = check_lock
+        self.answers = [self.timeout(), self.timeout(),
+                        guard.SystemdBusUnavailableError(), guard.SystemdBusUnavailableError()]
+        self.assertEqual(self.run_live(self.server, self.clock).state, "SUCCEEDED")
+        self.assertEqual(self.clock.sleeps, [1, 1, 1, 0.25, 0.5])
+        retries = [(row["attempt"], row["delaySeconds"]) for row in self.events()
+                   if row["event"] == "pre-dispatch-retry"]
+        self.assertEqual(retries, [(1, 1), (2, 2), (1, 0.25), (2, 0.5)])
+        self.assertEqual(self.checks[:10], ["cli", "task"] * 5)
+        self.assertEqual((self.server.connections, len(self.server.consumed)), (1, 1))
+
+    def test_interleaved_timeouts_do_not_reset_or_spend_bus_retries(self) -> None:
+        self.answers = [guard.SystemdBusUnavailableError(), self.timeout(),
+                        guard.SystemdBusUnavailableError(), self.timeout(),
+                        guard.SystemdBusUnavailableError()]
+        with self.assertRaises(guard.SafetyCheckError):
+            self.run_live(self.server, self.clock)
+        self.assertEqual(self.clock.sleeps, [0.25, 1, 0.5, 1, 1])
+        self.assertEqual(self.outcome()[2], "PRE_DISPATCH_TASK_QUERY_BUS_UNAVAILABLE")
+        self.assertEqual((self.server.connections, self.server.consumed), (0, []))
+
+    def test_mixed_retries_stop_at_the_original_cutoff_or_cancellation(self) -> None:
+        self.answers = [self.timeout(), guard.SystemdBusUnavailableError(),
+                        guard.SystemdBusUnavailableError()]
+        self.clock = Clock(CUTOFF - 1.375)
+        with self.assertRaises(guard.SafetyCheckError):
+            self.run_live(self.server, self.clock)
+        self.assertEqual(self.clock.sleeps, [1, 0.25, 0.125])
+        self.assertEqual(self.clock.now(), CUTOFF)
+
+        self.path = write_job(self.root)
+        self.answers = [self.timeout(), guard.SystemdBusUnavailableError()]
+        self.clock = Clock(PROCESS, lambda count: count == 2 and guard._disarm(self.path))
+        self.assertEqual(self.run_live(self.server, self.clock).state, "DISARMED")
+        self.assertEqual(self.clock.sleeps, [1, 0.25])
+        self.assertEqual((self.server.connections, self.server.consumed), (0, []))
 
     def test_bus_outage_requires_fresh_inventory_and_live_identity_before_dispatch(self) -> None:
         self.block("TASK_QUERY_BUS_UNAVAILABLE")
@@ -685,6 +742,88 @@ class ClockCorrectionTests(LinuxRunCase):
 
 
 class AfterFirstRequestTests(LinuxRunCase):
+    def test_recheck_the_original_pin_immediately_before_each_reconnect(self) -> None:
+        for attempt in (1, 2):
+            for field, value in (("sha256", "b" * 64), ("version", "codex-cli 0.145.0"),
+                                 ("path", str(self.root / "other")), ("unreadable", OSError()),
+                                 ("unapproved", guard.GuardError("pin unavailable"))):
+                with self.subTest(attempt=attempt, field=field):
+                    self.path = write_job(self.root)
+                    events = []
+                    server = Server([network_down() for _ in range(attempt)] + [RESET])
+                    server.restart = lambda: events.append("restart")
+                    clock = Clock(PROCESS, lambda n: events.append("changed" if n == attempt else "wait"))
+
+                    def observe_pin(manifest):
+                        events.append("check")
+                        pin = observe(manifest)
+                        if "changed" in events:
+                            if isinstance(value, Exception):
+                                raise value
+                            pin[field] = value
+                        return pin
+
+                    result = self.run_live(server, clock, binary_observer=observe_pin)
+                    self.assertEqual(result.state, "INDETERMINATE")
+                    self.assertEqual(self.outcome(), ("INDETERMINATE", "postDispatch",
+                                                      guard.FAILURE_POST_DISPATCH_TRANSPORT))
+                    self.assertFalse(self.manifest()["armed"])
+                    self.assertEqual(events, ["check"] + ["wait", "check", "restart"] * (attempt - 1)
+                                     + ["changed", "check"])
+                    self.assertEqual(len(server.consumed), attempt)
+                    self.assertTrue(all(p == server.consumed[0] for p in server.consumed))
+
+    def test_reusing_a_connection_does_not_repeat_cli_checks(self) -> None:
+        server = Server([{"outcome": "nothingToReset"}, RESET])
+        self.assertEqual(self.run_live(server, Clock(PROCESS)).state, "SUCCEEDED")
+        self.assertEqual(self.checks.count("cli"), 1)
+        self.assertEqual(server.consumed[0], server.consumed[1])
+
+    def test_only_exact_consume_timeout_replays_with_the_same_key(self) -> None:
+        timeout = {"code": -32603, "message": "rate limit reset consume timed out"}
+        server = Server([guard.RpcError(guard.CONSUME_METHOD, timeout), RESET])
+        self.assertEqual(self.run_live(server, Clock(PROCESS)).state, "SUCCEEDED")
+        self.assertEqual(self.checks.count("cli"), 2)
+        self.assertEqual(len(server.consumed), 2)
+        self.assertEqual(server.consumed[0], server.consumed[1])
+        for payload in (dict(timeout, data={"requestId": "future"}), dict(timeout, data=None),
+                        dict(timeout, code=-32603.0), dict(timeout, code=-32602),
+                        dict(timeout, message=timeout["message"] + " "), [], None):
+            with self.subTest(payload=payload):
+                self.path = write_job(self.root)
+                server = Server([guard.RpcError(guard.CONSUME_METHOD, payload), RESET])
+                clock = Clock(PROCESS)
+                self.assertEqual(self.run_live(server, clock).state, "INDETERMINATE")
+                self.assertEqual((len(server.consumed), clock.sleeps), (1, []))
+                self.assertEqual(self.outcome()[:2], ("INDETERMINATE", "postDispatch"))
+
+    def test_malformed_first_or_replayed_result_is_terminal(self) -> None:
+        for prior in ([], [network_down()]):
+            for response in (dict(RESET, requestId="future"), {"outcome": ["reset"]},
+                             {"outcome": {"name": "reset"}}, {"outcome": None},
+                             {"outcome": "future"}):
+                with self.subTest(response=response, replay=bool(prior)):
+                    self.path = write_job(self.root)
+                    server = Server([*prior, response, RESET])
+                    result = self.run_live(server, Clock(PROCESS))
+                    self.assertEqual(result.state, "INDETERMINATE")
+                    self.assertEqual(self.outcome(), ("INDETERMINATE", "postDispatch",
+                                                      guard.FAILURE_POST_DISPATCH_RESPONSE))
+                    self.assertEqual(len(server.consumed), len(prior) + 1)
+                    self.assertTrue(all(p == server.consumed[0] for p in server.consumed))
+
+    def test_only_success_resolves_a_lost_response(self) -> None:
+        for response in ({"outcome": "nothingToReset"}, {"outcome": "noCredit"},
+                         guard.RpcError(guard.CONSUME_METHOD, {"code": -32603,
+                             "message": "rate limit reset consume timed out", "data": {}})):
+            with self.subTest(response=response):
+                self.path = write_job(self.root)
+                server = Server([network_down(), response, RESET])
+                self.assertEqual(self.run_live(server, Clock(PROCESS)).state, "INDETERMINATE")
+                self.assertEqual(self.outcome()[:2], ("INDETERMINATE", "postDispatch"))
+                self.assertEqual(len(server.consumed), 2)
+                self.assertEqual(server.consumed[0], server.consumed[1])
+
     def test_no_new_attempt_follows_a_request(self) -> None:
         cases = {
             "write not started": Server([network_down(False)]),
@@ -750,9 +889,9 @@ def child_run(path: str, record: str) -> None:
     expiry = guard._load_json(Path(path))["target"]["expiresAt"]
 
     class Recorder(Server):
-        def request(self, method, params=None, *, timeout=None):
+        def request(self, method, params=None, *, timeout=None, write_guard=None):
             if method == guard.CONSUME_METHOD:
-                with open(record, "a", encoding="ascii") as stream:
+                with write_guard, open(record, "a", encoding="ascii") as stream:
                     stream.write("consume\n")
                 time.sleep(1.0)  # Keep the second guard waiting on a real lock.
             return super().request(method, params, timeout=timeout)

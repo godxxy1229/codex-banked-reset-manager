@@ -9,6 +9,8 @@ mod tests;
 
 // Seconds before a w32tm process is stopped.
 const LIMIT: u64 = 6;
+// Largest accepted clock correction in seconds, in either direction.
+pub(crate) const MAX_SKEW: i64 = 180;
 // Different reasons one process may log. Repeats of a reason are never logged.
 const REASONS: usize = 8;
 static LOGGED: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -77,7 +79,7 @@ fn measure(path: &Path, host: &str) -> R<(f64, f64)> {
 }
 fn usable((delay, skew): (f64, f64)) -> R<f64> {
     check((0.0..=1.0).contains(&delay), "DELAY")?;
-    check(skew.abs() <= 180.0, "SKEW")?;
+    check(skew.abs() <= MAX_SKEW as f64, "SKEW")?;
     Ok(skew)
 }
 /// Needs both sources, each usable and in agreement. The error names every failed source.

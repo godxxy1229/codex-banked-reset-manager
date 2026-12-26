@@ -3,7 +3,7 @@
 //! ignored interrupted_updates test calls, uses an isolated Windows folder.
 use super::tests::{fixture_at, isolated};
 use super::*;
-use SyncTask::{Disabled, Missing, Ready};
+use TaskState::{Disabled, Missing, Ready};
 use std::{
     cell::{Cell, RefCell},
     panic::{AssertUnwindSafe, catch_unwind},
@@ -106,10 +106,10 @@ struct Host {
 /// Every file and task that an installation can change.
 type World = (Vec<Option<Vec<u8>>>, Vec<(String, String, bool)>);
 impl Host {
-    fn new(state: SyncTask) -> Self {
+    fn new(state: TaskState) -> Self {
         Self::at(state, now() + 7200)
     }
-    fn at(state: SyncTask, expiry: i64) -> Self {
+    fn at(state: TaskState, expiry: i64) -> Self {
         let (_, job, old) = fixture_at(expiry);
         fs::write(shortcut().unwrap(), "original link").unwrap();
         let bytes = b"updated placeholder";
@@ -159,14 +159,27 @@ impl Host {
         fs::rename(&self.old, &src).unwrap();
         src
     }
+    // Crash after the new shortcut and both runner copies, before finish().
+    fn interrupt_after_backup(&self) {
+        self.fake.ends.set(Some((4, true)));
+        assert!(catch_unwind(AssertUnwindSafe(|| self.update())).is_err());
+        self.fake.ends.set(None);
+        self.fake.calls.borrow_mut().clear();
+        let sha = hash(&self.next).unwrap();
+        assert_eq!(previous().unwrap()["nativeSha256"], sha);
+        assert_eq!(
+            hash(&root().unwrap().join("backups/runner-current.exe")).unwrap(),
+            sha
+        );
+    }
     /// check_install after its account, CLI and clock checks have passed.
-    fn update(&self) -> R<SyncTask> {
+    fn update(&self) -> R<TaskState> {
         self.update_in_time(true)
     }
-    fn update_in_time(&self, in_time: bool) -> R<SyncTask> {
+    fn update_in_time(&self, in_time: bool) -> R<TaskState> {
         self.install_from(&self.next, in_time, true)
     }
-    fn install_from(&self, src: &Path, in_time: bool, apply: bool) -> R<SyncTask> {
+    fn install_from(&self, src: &Path, in_time: bool, apply: bool) -> R<TaskState> {
         let tasks = &self.fake;
         let mut p = previous()?;
         let job = Job::from(&p)?;
@@ -796,6 +809,348 @@ fn an_interrupted_update_is_recovered_exactly() {
 }
 
 #[test]
+fn both_copies_are_ready_before_the_first_scheduler_change() {
+    for step in 1..=4 {
+        isolated(|| {
+            let host = Host::new(Ready);
+            let before = host.world();
+            host.fake.ends.set(Some((step, false)));
+            assert!(catch_unwind(AssertUnwindSafe(|| host.update())).is_err());
+            host.fake.ends.set(None);
+            fs::remove_file(&host.next).unwrap();
+            fs::remove_file(&host.old).unwrap();
+            Plan::read()
+                .unwrap()
+                .apply(&&host.fake, |_| Ok(now()))
+                .unwrap();
+            assert_eq!(host.world(), before);
+            assert_eq!(binding(&previous().unwrap()).unwrap(), host.old);
+            assert!(!host.next.exists() && !marker().unwrap().exists());
+        });
+    }
+}
+
+#[test]
+fn recovery_accepts_verified_missing_update_runners() {
+    for absent in [0, 1, 2, 3] {
+        isolated(|| {
+            let host = Host::new(Ready);
+            let before = host.world();
+            host.interrupt_after_backup();
+            let snap = read(&marker().unwrap()).unwrap();
+            assert_eq!(snap["format"], 3);
+            assert_eq!(snap["previousNativeSha256"], hash(&host.old).unwrap());
+            assert_eq!(snap["targetNativeSha256"], hash(&host.next).unwrap());
+            if absent & 1 != 0 {
+                fs::remove_file(&host.old).unwrap();
+            }
+            if absent & 2 != 0 {
+                fs::remove_file(&host.next).unwrap();
+            }
+            let interrupted = host.world();
+            let plan = Plan::read().unwrap();
+            plan.validate(&&host.fake).unwrap();
+            assert_eq!(host.world(), interrupted);
+            assert_eq!(host.old.exists(), absent & 1 == 0);
+            assert_eq!(host.next.exists(), absent & 2 == 0);
+            plan.apply(&&host.fake, |_| Ok(now())).unwrap();
+            assert_eq!(host.world(), before);
+            assert_eq!(binding(&previous().unwrap()).unwrap(), host.old);
+            assert_eq!(host.next.exists(), absent & 2 == 0);
+            assert!(!marker().unwrap().exists());
+        });
+    }
+}
+
+#[test]
+fn missing_target_requires_both_exact_copies_through_confirmation() {
+    for slot in ["runner-current.exe", "runner-previous.exe"] {
+        isolated(|| {
+            let host = Host::new(Ready);
+            host.interrupt_after_backup();
+            fs::remove_file(&host.next).unwrap();
+            let before = host.world();
+            let plan = Plan::read().unwrap();
+            let copy = root().unwrap().join("backups").join(slot);
+            let record = copy.with_extension("exe.sha256");
+            let sha = hash(&copy).unwrap();
+            // Even a matching replacement digest cannot supply a new pin.
+            assert_eq!(
+                plan.apply(&&host.fake, |_| {
+                    fs::write(&record, digest(b"other")).unwrap();
+                    fs::write(&copy, b"other").unwrap();
+                    Ok(now())
+                }),
+                Err("BACKUP")
+            );
+            fs::write(&record, sha).unwrap();
+            assert_eq!(Plan::read().err(), Some("RUNNER_MISMATCH"));
+            fs::remove_file(&record).unwrap();
+            assert_eq!(Plan::read().err(), Some("BACKUP"));
+            assert_eq!(host.world(), before);
+            assert!(!host.next.exists() && marker().unwrap().exists());
+            assert!(host.fake.calls.borrow().is_empty());
+        });
+    }
+}
+
+#[test]
+fn update_pins_never_authorize_a_third_runner_or_changed_dispatch() {
+    isolated(|| {
+        let host = Host::new(Ready);
+        host.interrupt_after_backup();
+        fs::remove_file(&host.old).unwrap();
+        fs::remove_file(&host.next).unwrap();
+        let plan = Plan::read().unwrap();
+        let other = runtime(&digest(b"unrelated version")).unwrap();
+        fs::write(&other, b"unrelated version").unwrap();
+        let wrong_dir = root().unwrap().join(host.next.file_name().unwrap());
+        let refuse = || {
+            let before = host.world();
+            assert_eq!(
+                plan.apply(&&host.fake, |_| Ok(now())),
+                Err("RECOVERY_CHANGED")
+            );
+            assert_eq!(host.world(), before);
+            assert!(!host.next.exists() && !host.old.exists());
+            assert!(host.fake.calls.borrow().is_empty() && marker().unwrap().exists());
+        };
+        for name in [SYNC, &host.job.name] {
+            let original = (&host.fake).get(name).unwrap().xml;
+            for altered in [
+                original.replace(string(&host.next).unwrap(), string(&other).unwrap()),
+                original.replace(string(&host.next).unwrap(), string(&wrong_dir).unwrap()),
+                original.replace("<Arguments>", "<Arguments>extra "),
+            ] {
+                assert_ne!(altered, original);
+                host.fake.set(name, &altered, true, false);
+                refuse();
+                host.fake.set(name, &switched_off(&altered), false, false);
+                refuse();
+            }
+            host.fake.set(name, &original, true, false);
+        }
+        let action = (&host.fake).get(&host.job.name).unwrap().xml;
+        let single = crate::tasks::beta7_xml(&host.next, (&host.job.path, host.job.t)).unwrap();
+        host.fake.set(&host.job.name, &single, true, false);
+        refuse();
+        host.fake.set(&host.job.name, &action, true, false);
+        let live = previous().unwrap();
+        for key in ["nativeSha256", "jobBinding"] {
+            host.edit(key, json!(hash(&other).unwrap()));
+            refuse();
+            save(&policy().unwrap(), &live).unwrap();
+        }
+        let mut job = Job::from(&live).unwrap().unwrap();
+        let original = job.data.clone();
+        assert_eq!(
+            plan.apply(&&host.fake, |_| {
+                job.finish("INDETERMINATE", "LOST", true)?;
+                Ok(now())
+            }),
+            Err("RECOVERY_CHANGED")
+        );
+        refuse();
+        save(&job.path, &original).unwrap();
+        job.cancel().unwrap();
+        refuse();
+    });
+}
+
+#[test]
+fn update_rejects_changed_pins_or_present_but_replaced_target() {
+    isolated(|| {
+        let host = Host::new(Ready);
+        host.interrupt_after_backup();
+        let before = host.world();
+        let snap = read(&marker().unwrap()).unwrap();
+        let dir = PathBuf::from(text(&snap, "dir").unwrap());
+        for key in ["previousNativeSha256", "targetNativeSha256"] {
+            let mut broken = snap.clone();
+            broken.as_object_mut().unwrap().remove(key);
+            super::tests::publish(&dir, &broken);
+            assert_eq!(Plan::read().err(), Some("BACKUP"));
+            broken[key] = json!(digest(b"wrong version"));
+            super::tests::publish(&dir, &broken);
+            assert_eq!(Plan::read().err(), Some("BACKUP"));
+        }
+        super::tests::publish(&dir, &snap);
+        let plan = Plan::read().unwrap();
+        assert_eq!(
+            plan.apply(&&host.fake, |_| {
+                fs::write(&host.next, b"replaced").unwrap();
+                Ok(now())
+            }),
+            Err("RECOVERY_CHANGED")
+        );
+        assert_eq!(fs::read(&host.next).unwrap(), b"replaced");
+        assert_eq!(host.world(), before);
+        assert!(host.fake.calls.borrow().is_empty() && marker().unwrap().exists());
+    });
+}
+
+#[test]
+fn older_snapshot_and_single_start_trigger_keep_their_original_contract() {
+    isolated(|| {
+        let host = Host::new(Ready);
+        let single = crate::tasks::beta7_xml(&host.old, (&host.job.path, host.job.t)).unwrap();
+        host.fake.set(&host.job.name, &single, true, false);
+        let before = host.world();
+        host.interrupt_after_backup();
+        let mut snap = read(&marker().unwrap()).unwrap();
+        let dir = PathBuf::from(text(&snap, "dir").unwrap());
+        snap["format"] = json!(2);
+        for k in ["previousNativeSha256", "targetNativeSha256"] {
+            snap.as_object_mut().unwrap().remove(k);
+        }
+        super::tests::publish(&dir, &snap);
+        let bytes = fs::read(&host.next).unwrap();
+        fs::remove_file(&host.next).unwrap();
+        // No target pin in a pre-beta.12 backup. The task alone cannot vouch for it.
+        assert_eq!(
+            Plan::read().unwrap().validate(&&host.fake),
+            Err("RECOVERY_CHANGED")
+        );
+        fs::write(&host.next, bytes).unwrap();
+        fs::remove_file(&host.old).unwrap();
+        Plan::read()
+            .unwrap()
+            .apply(&&host.fake, |_| Ok(now()))
+            .unwrap();
+        assert_eq!(host.world(), before);
+        assert_eq!(binding(&previous().unwrap()).unwrap(), host.old);
+        assert!(!marker().unwrap().exists());
+    });
+}
+
+#[test]
+fn file_only_repair_reports_consume_separately() {
+    for state in ["ready", "missing", "disabled"] {
+        isolated(|| {
+            let host = Host::new(Ready);
+            let src = host.missing_runner();
+            if state == "missing" {
+                host.fake.tasks.borrow_mut().retain(|t| t.name == SYNC);
+            } else if state == "disabled" {
+                (&host.fake).disable(&host.job.name).unwrap();
+                host.fake.calls.borrow_mut().clear();
+            }
+            let before = host.world();
+            let p = previous().unwrap();
+            let repair = Repair::check_source(&p, &src).unwrap().unwrap();
+            for apply in [false, true] {
+                let list = checked_list(&&host.fake, Some(&host.job)).unwrap();
+                let r = repair.restore(&list, Some(&host.job), apply).unwrap();
+                assert_eq!(r["syncState"], "ready");
+                assert_eq!(r["consumeState"], state);
+                assert_eq!(host.old.exists(), apply);
+                assert_eq!(host.world(), before);
+                assert!(host.fake.calls.borrow().is_empty());
+            }
+            let s = json!({"enabled":true,"state":"ARMED","schedule":host.job.data["schedule"],
+                "reservationStatus":"SCHEDULED","blocked":null});
+            let check = || status::observe(s.clone(), Some(&host.job), || Ok(&host.fake));
+            let observed = check();
+            assert_eq!(observed["syncState"], "ready");
+            assert_eq!(observed["consumeState"], state);
+            let (expected, reason) = match state {
+                "missing" => ("BLOCKED", json!("CONSUME_MISSING")),
+                "disabled" => ("BLOCKED", json!("CONSUME_DISABLED")),
+                _ => ("SCHEDULED", Value::Null),
+            };
+            assert_eq!(observed["reservationStatus"], expected);
+            assert_eq!(observed["blocked"], reason);
+            assert_eq!(host.world(), before);
+            assert!(host.fake.calls.borrow().is_empty());
+            // A later, external repair is visible without changing the policy.
+            let action = xml(&host.old, Some((&host.job.path, host.job.t))).unwrap();
+            host.fake.set(&host.job.name, &action, true, false);
+            assert_eq!(check()["reservationStatus"], "SCHEDULED");
+        });
+    }
+}
+
+#[test]
+fn status_checks_only_an_active_reservation_and_distinguishes_read_failures() {
+    isolated(|| {
+        let host = Host::new(Ready);
+        let s = json!({"enabled":true,"state":"ARMED","schedule":host.job.data["schedule"],
+            "reservationStatus":"SCHEDULED","blocked":"TIME"});
+        let observe = |open| status::observe(s.clone(), Some(&host.job), || open);
+        for (error, state, reason) in [
+            ("NOT_INSTALLED", "missing", "CONSUME_MISSING"),
+            ("SCHEDULER", "unknown", "SCHEDULER"),
+        ] {
+            let observed = observe(Err(error));
+            assert_eq!(observed["consumeState"], state);
+            assert_eq!(observed["blocked"], reason);
+            assert_eq!(observed["reservationStatus"], "BLOCKED");
+        }
+        host.fake.broken.set("get");
+        let failed = observe(Ok(&host.fake));
+        assert_eq!(failed["consumeState"], "unknown");
+        assert_eq!(failed["blocked"], "TASK");
+        host.fake.broken.set("");
+        let action = xml(&host.next, Some((&host.job.path, host.job.t))).unwrap();
+        host.fake.set(&host.job.name, &action, true, false);
+        let changed = observe(Ok(&host.fake));
+        assert_eq!(changed["blocked"], "TASK_COMMAND");
+        assert_eq!(changed["reservationStatus"], "BLOCKED");
+        host.fake.tasks.borrow_mut().retain(|t| t.name == SYNC);
+        host.fake.set(SYNC, "<Task/>", true, false);
+        let mixed = observe(Ok(&host.fake));
+        assert_eq!(mixed["consumeState"], "missing");
+        assert_eq!(mixed["syncState"], "unknown");
+        assert_eq!(mixed["blocked"], "CONSUME_MISSING");
+        for data in [
+            changed,
+            json!({"enabled":true,"state":"INDETERMINATE","reservationStatus":"PENDING"}),
+            json!({"enabled":false,"schedule":s["schedule"]}),
+            json!({"enabled":true,"windowClosed":true,"schedule":s["schedule"]}),
+            json!({"enabled":true,"schedule":null}),
+        ] {
+            assert_eq!(
+                status::observe::<&Fake>(data.clone(), None, || panic!("unexpected lookup")),
+                data
+            );
+        }
+        assert!(host.fake.calls.borrow().is_empty());
+    });
+}
+
+#[test]
+fn file_only_repair_of_missing_folder_and_no_job_does_not_create_tasks() {
+    for paused in [false, true] {
+        isolated(|| {
+            let host = Host::new(Missing);
+            if paused {
+                host.pause();
+            }
+            host.fake.tasks.borrow_mut().clear();
+            let src = host.missing_runner();
+            let before = host.world();
+            let p = previous().unwrap();
+            let job = Job::from(&p).unwrap();
+            let (_, list) = setup_tasks::<&Fake>(Err("NOT_INSTALLED"), job.as_ref()).unwrap();
+            let repair = Repair::check_source(&p, &src).unwrap().unwrap();
+            let r = repair.restore(&list, job.as_ref(), true).unwrap();
+            assert_eq!(r["syncState"], "missing");
+            assert_eq!(
+                r["consumeState"],
+                if paused {
+                    Value::Null
+                } else {
+                    json!("missing")
+                }
+            );
+            assert_eq!(binding(&p).unwrap(), host.old);
+            assert_eq!(host.world(), before);
+            assert!(host.fake.calls.borrow().is_empty());
+        });
+    }
+}
+
+#[test]
 fn installer_copies_match_only_their_pinned_version() {
     isolated(|| {
         let host = Host::new(Ready);
@@ -983,6 +1338,30 @@ fn windows_file_only_repair() {
                     assert_eq!(actual.xml, original.xml);
                     assert_eq!(actual.enabled, original.enabled);
                 }
+                if !paused && left > 0 {
+                    // File recovery must not mask scheduler changes in the next status.
+                    let observe = || {
+                        let data = json!({"enabled":true,"schedule":job.data["schedule"],
+                            "state":"ARMED","reservationStatus":"SCHEDULED","blocked":null});
+                        status::observe(data, Some(job), || Ok(tasks.clone()))
+                    };
+                    let current = observe();
+                    assert_eq!(current["consumeState"], "ready");
+                    assert_eq!(current["syncState"], "disabled");
+                    tasks.disable(&job.name).unwrap();
+                    let disabled = observe();
+                    assert_eq!(disabled["consumeState"], "disabled");
+                    assert_eq!(disabled["blocked"], "CONSUME_DISABLED");
+                    assert_eq!(disabled["reservationStatus"], "BLOCKED");
+                    tasks.delete(&job.name).unwrap();
+                    let missing = observe();
+                    assert_eq!(missing["consumeState"], "missing");
+                    assert_eq!(missing["blocked"], "CONSUME_MISSING");
+                    assert_eq!(missing["reservationStatus"], "BLOCKED");
+                    assert_eq!(tasks.list().unwrap().len(), 1);
+                    assert_eq!(previous().unwrap(), p);
+                    assert_eq!(read(&job.path).unwrap(), job.data);
+                }
             })
         });
     }
@@ -990,7 +1369,7 @@ fn windows_file_only_repair() {
 
 /// The same states as Windows stores and returns them. Called with a temporary
 /// scheduler folder. The runners are placeholders without executable code.
-pub(super) fn windows_repair(tasks: &Tasks, state: SyncTask) {
+pub(super) fn windows_repair(tasks: &Tasks, state: TaskState) {
     let host = Host::new(state);
     let action = xml(&host.old, Some((&host.job.path, host.job.t))).unwrap();
     tasks.register(&host.job.name, &action).unwrap();

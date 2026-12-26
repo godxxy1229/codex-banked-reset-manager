@@ -37,7 +37,7 @@ from typing import Any, Callable, Iterable, Mapping, Sequence
 
 
 UTC = timezone.utc
-APP_VERSION = "3.0.0-beta.11"
+APP_VERSION = "3.0.0-beta.12"
 LEGACY_MANIFEST_SCHEMA_VERSION = 1
 MANIFEST_SCHEMA_VERSION = 2
 WINDOWS_MANIFEST_VERSION = 3
@@ -56,6 +56,12 @@ NOTHING_RETRY_SECONDS = 15
 MAX_AMBIGUOUS_REPLAYS = 2
 DEFAULT_REQUEST_TIMEOUT_SECONDS = 15.0
 CONSUME_METHOD = "account/rateLimitResetCredit/consume"
+CONSUME_OUTCOMES = {
+    "reset": "success",
+    "alreadyRedeemed": "success",
+    "nothingToReset": "retry",
+    "noCredit": "abort",
+}
 OFFICIAL_NPM_REGISTRY = "https://registry.npmjs.org/"
 OFFICIAL_CODEX_REPOSITORY = "https://github.com/openai/codex"
 OFFICIAL_CODEX_WORKFLOW = ".github/workflows/rust-release.yml"
@@ -72,9 +78,10 @@ DISPATCH_LOCK_POLL_SECONDS = 0.5
 DISPATCH_LOCK_CANCEL_POLLS = 10
 PRE_DISPATCH_RETRY_MAX_SECONDS = 15.0
 # Codex app-server codes for an internal or upstream failure and for overload.
+READ_RPC_METHODS = ("account/read", "account/rateLimits/read")
 TRANSIENT_READ_RPC_CODES = {-32603, -32001}
 AUTHENTICATION_ERROR_RE = re.compile(
-    r"\b40[13]\b|unauthori[sz]ed|forbidden|authenticat|log ?in\b|token", re.I
+    r"40[13]|unauthori[sz]|forbidden|authenticat|log ?in|logged in|sign in|token", re.I | re.ASCII
 )
 SENSITIVE_KEYS = {
     "authorization",
@@ -202,6 +209,14 @@ class DispatchLockBusyError(GuardError):
     """Another process of this installation holds dispatch.lock."""
 
 
+class _SystemdTimerAdvanced(GuardError):
+    """A restarted timer fired between the service and stamp reads."""
+
+
+class _ConsumeCancelled(GuardError):
+    """This job was cancelled before the next consume write started."""
+
+
 class SystemdTriggerInProgressError(GuardError):
     """The one-shot timer fired and its service is still starting or running."""
 
@@ -232,17 +247,21 @@ class RpcError(GuardError):
         self.after_write = after_write
 
 
+def _exact_rpc_error(payload: object) -> tuple[int, str] | None:
+    if not isinstance(payload, Mapping) or set(payload) != {"code", "message"}:
+        return None
+    code, message = payload["code"], payload["message"]
+    if type(code) is not int or not isinstance(message, str):
+        return None
+    return code, message
+
+
 def _is_ambiguous_consume_timeout(error: RpcError) -> bool:
     """Recognize only the exact Codex 0.144.1 consume timeout contract."""
-    payload = error.error
     return (
         error.method == CONSUME_METHOD
         and error.after_write
-        and isinstance(payload, Mapping)
-        and set(payload) == {"code", "message"}
-        and type(payload.get("code")) is int
-        and payload.get("code") == -32603
-        and payload.get("message") == "rate limit reset consume timed out"
+        and _exact_rpc_error(error.error) == (-32603, "rate limit reset consume timed out")
     )
 
 
@@ -537,15 +556,18 @@ def _account_identity(account_response: Mapping[str, Any]) -> AccountIdentity:
 
 def validate_binary_pin(expected: Mapping[str, Any], observed: Mapping[str, Any]) -> None:
     required = {"path", "version", "sha256"}
-    if not required.issubset(expected) or not required.issubset(observed):
-        raise GuardError("binary pin is incomplete")
-    expected_path = os.path.normcase(os.path.normpath(str(expected["path"])))
-    observed_path = os.path.normcase(os.path.normpath(str(observed["path"])))
+    for pin in (expected, observed):
+        if not isinstance(pin, Mapping) or not all(
+            isinstance(pin.get(k), str) and pin[k] for k in required
+        ):
+            raise GuardError("binary pin is incomplete")
+    expected_path = os.path.normcase(os.path.normpath(expected["path"]))
+    observed_path = os.path.normcase(os.path.normpath(observed["path"]))
     if expected_path != observed_path:
         raise GuardError("Codex executable path changed")
     if expected["version"] != observed["version"]:
         raise GuardError("Codex CLI version changed")
-    if str(expected["sha256"]).casefold() != str(observed["sha256"]).casefold():
+    if expected["sha256"].casefold() != observed["sha256"].casefold():
         raise GuardError("Codex executable hash changed")
 
 
@@ -568,16 +590,15 @@ def classify_consume_result(
 ) -> str:
     if not isinstance(result, Mapping) or set(result) != {"outcome"}:
         raise GuardError("consume response shape changed")
-    outcome = result.get("outcome")
-    if outcome in {"reset", "alreadyRedeemed"}:
-        return "success"
-    if outcome == "nothingToReset":
-        return "retry"
-    if outcome == "noCredit":
-        return "indeterminate" if had_ambiguous_transport else "abort"
-    if had_ambiguous_transport:
+    outcome = result["outcome"]
+    if not isinstance(outcome, str):
+        raise GuardError("consume outcome must be a string")
+    action = CONSUME_OUTCOMES.get(outcome)
+    if had_ambiguous_transport and action != "success":
         return "indeterminate"
-    raise GuardError("consume returned an unknown outcome")
+    if action is None:
+        raise GuardError("consume returned an unknown outcome")
+    return action
 
 
 def next_retry_at(now: datetime, expires_at: datetime) -> datetime | None:
@@ -812,20 +833,34 @@ def _cancel_path(manifest_path: Path) -> Path:
 
 
 def _request_cancellation(manifest_path: Path, manifest: Mapping[str, Any]) -> None:
-    _atomic_write_json(
-        _cancel_path(manifest_path),
-        {
-            "schemaVersion": 1,
-            "jobId": manifest.get("jobId"),
-            "requestedAtUtc": _iso_utc(int(time.time())),
-        },
-    )
+    # Direct disarm and cleanup share the manager's pause/write boundary.
+    with _ConsumeWriteLock(manifest_path) if _is_linux() else contextlib.nullcontext():
+        if _is_linux() and _cancellation_requested(manifest_path, manifest):
+            return  # Controller.pause already published the marker.
+        _atomic_write_json(
+            _cancel_path(manifest_path),
+            {
+                "schemaVersion": 1,
+                "jobId": manifest.get("jobId"),
+                "requestedAtUtc": _iso_utc(int(time.time())),
+            },
+        )
 
 
 def _cancellation_requested(manifest_path: Path, manifest: Mapping[str, Any]) -> bool:
     path = _cancel_path(manifest_path)
+    if _is_linux() and path.is_symlink():
+        raise GuardError("invalid cancellation marker")
     if not path.exists():
         return False
+    if _is_linux():
+        marker = _load_json(path)
+        if (set(marker) != {"schemaVersion", "jobId", "requestedAtUtc"}
+                or type(marker["schemaVersion"]) is not int or marker["schemaVersion"] != 1
+                or marker["jobId"] != manifest["jobId"]):
+            raise GuardError("invalid cancellation marker")
+        _parse_iso_utc(marker["requestedAtUtc"])
+        return True
     try:
         marker = _load_json(path)
     except GuardError:
@@ -1087,6 +1122,8 @@ def dispatch_lock_path(manifest_path: Path) -> Path:
 class DispatchLock:
     """Cross-process lock shared by every manifest in one installation."""
 
+    blocking = False
+
     def __init__(self, manifest_path: Path) -> None:
         self.path = dispatch_lock_path(manifest_path)
         self.stream: Any = None
@@ -1103,15 +1140,17 @@ class DispatchLock:
             if os.name == "nt":
                 import msvcrt
 
-                msvcrt.locking(self.stream.fileno(), msvcrt.LK_NBLCK, 1)
+                mode = msvcrt.LK_LOCK if self.blocking else msvcrt.LK_NBLCK
+                msvcrt.locking(self.stream.fileno(), mode, 1)
             else:
                 import fcntl
 
-                fcntl.flock(self.stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                flags = fcntl.LOCK_EX if self.blocking else fcntl.LOCK_EX | fcntl.LOCK_NB
+                fcntl.flock(self.stream.fileno(), flags)
         except OSError as error:
             self.stream.close()
             self.stream = None
-            if os.name != "nt" and not isinstance(error, BlockingIOError):
+            if self.blocking or (os.name != "nt" and not isinstance(error, BlockingIOError)):
                 raise GuardError("could not acquire dispatch lock") from error
             raise DispatchLockBusyError(
                 "another live guard is already dispatching"
@@ -1133,6 +1172,16 @@ class DispatchLock:
                 fcntl.flock(self.stream.fileno(), fcntl.LOCK_UN)
         self.stream.close()
         self.stream = None
+
+
+class _ConsumeWriteLock(DispatchLock):
+    """Leaf lock shared with Controller.pause. Never wait for a reply under it."""
+
+    blocking = True
+
+    def __init__(self, manifest_path: Path) -> None:
+        super().__init__(manifest_path)
+        self.path = self.path.with_name("consume.lock")
 
 
 class AppServerTransport:
@@ -1239,7 +1288,8 @@ class AppServerTransport:
                         self._set_fatal(ProtocolError("app-server returned an unsolicited response"))
                         return
                     response_queue.put(message)
-                elif "method" in message and "id" not in message:
+                elif (isinstance(message.get("method"), str) and "id" not in message
+                      and "result" not in message and "error" not in message):
                     self.notifications_seen += 1
                 else:
                     self._set_fatal(ProtocolError("unexpected app-server message shape"))
@@ -1277,6 +1327,7 @@ class AppServerTransport:
         params: Mapping[str, Any] | None | _Omit = OMIT,
         *,
         timeout: float | None = None,
+        write_guard: contextlib.AbstractContextManager | None = None,
     ) -> Any:
         if self.process is None or self.process.stdin is None:
             raise TransportError("app-server is not running", after_write=False)
@@ -1293,17 +1344,13 @@ class AppServerTransport:
         if not isinstance(params, _Omit):
             message["params"] = params
         encoded = json.dumps(message, ensure_ascii=False, separators=(",", ":"))
-        write_started = False
         try:
-            with self._write_lock:
-                write_started = True
-                self.process.stdin.write(encoded + "\n")
-                self.process.stdin.flush()
-        except (BrokenPipeError, OSError) as error:
-            with self._pending_lock:
-                self._pending.pop(request_id, None)
-            raise TransportError("app-server request write failed", after_write=write_started) from error
-        try:
+            with self._write_lock, write_guard or contextlib.nullcontext():
+                try:
+                    self.process.stdin.write(encoded + "\n")
+                    self.process.stdin.flush()
+                except OSError as error:
+                    raise TransportError("app-server request write failed", after_write=True) from error
             response = response_queue.get(timeout=timeout or self.request_timeout)
         except queue.Empty as error:
             with self._pending_lock:
@@ -1320,9 +1367,11 @@ class AppServerTransport:
         if not isinstance(response, Mapping):
             raise ProtocolError("app-server response must be an object")
         if "error" in response:
-            if set(response) != {"id", "error"}:
+            if set(response) != {"id", "error"} or (
+                method in READ_RPC_METHODS and _exact_rpc_error(response["error"]) is None
+            ):
                 raise ProtocolError("app-server RPC error response shape changed")
-            raise RpcError(method, response.get("error"), after_write=True)
+            raise RpcError(method, response["error"], after_write=True)
         if set(response) != {"id", "result"}:
             raise ProtocolError("app-server response shape changed")
         return response["result"]
@@ -1397,10 +1446,12 @@ def _read_rate_limits(transport: AppServerTransport) -> Mapping[str, Any]:
 
 
 def _consume_exact(
-    transport: AppServerTransport, raw_credit_id: str, idempotency_key: str
+    transport: AppServerTransport, raw_credit_id: str, idempotency_key: str,
+    *, write_guard: contextlib.AbstractContextManager | None = None,
 ) -> Mapping[str, Any]:
     params = build_consume_params(raw_credit_id, idempotency_key)
-    result = transport.request(CONSUME_METHOD, params, timeout=DEFAULT_REQUEST_TIMEOUT_SECONDS)
+    options = {"write_guard": write_guard} if write_guard is not None else {}
+    result = transport.request(CONSUME_METHOD, params, timeout=DEFAULT_REQUEST_TIMEOUT_SECONDS, **options)
     if not isinstance(result, Mapping):
         raise ProtocolError("consume result must be an object")
     return result
@@ -1771,7 +1822,7 @@ def _npm_package_version_for_native(exe: Path) -> str:
         raise GuardError("Codex executable is not the npm package native binary")
     try:
         package = json.loads((package_root / "package.json").read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as error:
+    except (OSError, ValueError, RecursionError) as error:
         raise GuardError("Codex npm package metadata could not be read") from error
     version = package.get("version") if isinstance(package, Mapping) else None
     if not isinstance(version, str) or re.fullmatch(r"\d+\.\d+\.\d+", version) is None:
@@ -1990,7 +2041,19 @@ def observe_cli_pin(codex_path: str | None = None) -> dict[str, str]:
     }
 
 
-def observe_pinned_cli_pin(exact_path: str | Path) -> dict[str, str]:
+def _linux_binary_stamp(exe: Path) -> tuple[int, ...]:
+    try:
+        info = exe.stat(follow_symlinks=False)
+    except OSError as error:
+        raise GuardError("pinned Codex executable could not be inspected") from error
+    if not stat.S_ISREG(info.st_mode):
+        raise GuardError("pinned Codex executable is not a regular file")
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def observe_pinned_cli_pin(
+    exact_path: str | Path, *, approved_runtime: Mapping[str, Any] | None = None
+) -> dict[str, str]:
     """Observe one approved Linux npm binary without following the current global root."""
     _assert_supported_linux_host()
     unresolved = Path(exact_path).expanduser()
@@ -1998,16 +2061,28 @@ def observe_pinned_cli_pin(exact_path: str | Path) -> dict[str, str]:
         raise GuardError("pinned Codex native executable must not be a symbolic link")
     exe = unresolved.resolve()
     package_version = _linux_local_package_version(exe, require_global=False)
-    version = _codex_version(exe)
+    version = f"codex-cli {package_version}"
     _stable_codex_version(version)
-    if version != f"codex-cli {package_version}":
-        raise GuardError("pinned Codex binary and npm package versions differ")
-    return {
+    stamp = _linux_binary_stamp(exe)
+    observed = {
         "path": str(exe),
         "version": version,
         "sha256": _sha256_file(exe),
         "packageVersion": package_version,
     }
+    # The job owns its approval even if npm now points to a different root.
+    # Never execute a replacement just to ask it for its version.
+    if approved_runtime is not None:
+        if observed["path"] != approved_runtime.get("codexExe"):
+            raise GuardError("Codex executable path changed")
+        _validated_linux_observation(observed, approved_runtime)
+    if _linux_binary_stamp(exe) != stamp:
+        raise GuardError("pinned Codex executable changed during hashing")
+    if _codex_version(exe) != version:
+        raise GuardError("pinned Codex binary and npm package versions differ")
+    if _linux_binary_stamp(exe) != stamp:
+        raise GuardError("pinned Codex executable changed during the version check")
+    return observed
 
 
 def validate_linux_cli_trust(codex_path: Path) -> dict[str, str]:
@@ -2159,16 +2234,19 @@ def _binary_info(exe: Path, *, verify_signature: bool = True) -> BinaryInfo:
 
 def _validate_cli_schema(exe: Path) -> None:
     with tempfile.TemporaryDirectory(prefix="codex-reset-guard-schema-") as directory:
-        completed = subprocess.run(
-            [str(exe), "app-server", "generate-json-schema", "--out", directory],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=60,
-            check=False,
-            creationflags=_subprocess_creationflags(),
-        )
+        try:
+            completed = subprocess.run(
+                [str(exe), "app-server", "generate-json-schema", "--out", directory],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=60,
+                check=False,
+                creationflags=_subprocess_creationflags(),
+            )
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise GuardError("Codex app-server schema generation failed") from error
         if completed.returncode != 0:
             raise GuardError("Codex app-server schema generation failed")
         base = Path(directory) / "v2"
@@ -2182,9 +2260,44 @@ def _validate_cli_schema(exe: Path) -> None:
             rate_response = json.loads(
                 (base / "GetAccountRateLimitsResponse.json").read_text(encoding="utf-8")
             )
-        except (OSError, json.JSONDecodeError) as error:
+        except (OSError, ValueError, RecursionError) as error:
             raise GuardError("Codex app-server schema bundle is incomplete") from error
         _check_rpc_contract(consume_params, consume_response, rate_response)
+
+
+def _check_consume_schema(response: Mapping) -> None:
+    # Keep this contract in sync with native/src/trust.rs and the live decoder.
+    properties = response.get("properties")
+    if (response.get("type") != "object" or response.get("required") != ["outcome"]
+            or response.get("additionalProperties", False) is not False
+            or any(k in response for k in ("patternProperties", "$ref", "allOf", "anyOf", "oneOf", "if"))
+            or not isinstance(properties, Mapping) or set(properties) != {"outcome"}):
+        raise GuardError("Codex consume response shape changed")
+
+    outcome = properties["outcome"]
+    if "$ref" in outcome:
+        reference = outcome["$ref"]
+        if (not isinstance(reference, str) or not reference.startswith("#/")
+                or outcome.get("type", "string") != "string"
+                or "enum" in outcome or "oneOf" in outcome):
+            raise GuardError("Codex consume outcome reference changed")
+        outcome = response
+        for part in reference[2:].split("/"):
+            outcome = outcome[part.replace("~1", "/").replace("~0", "~")]
+
+    variants = outcome.get("oneOf", [outcome])
+    if (outcome.get("type", "string") != "string" or not isinstance(variants, list)
+            or ("oneOf" in outcome and "enum" in outcome)):
+        raise GuardError("Codex consume outcome schema changed")
+    values = []
+    for variant in variants:
+        names = variant["enum"]
+        if (variant.get("type", "string") != "string" or not isinstance(names, list)
+                or not names or not all(isinstance(name, str) for name in names)):
+            raise GuardError("Codex consume outcome enum changed")
+        values.extend(names)
+    if sorted(values) != sorted(CONSUME_OUTCOMES):
+        raise GuardError("Codex consume outcomes changed")
 
 
 def _check_rpc_contract(params: Mapping, response: Mapping, rates: Mapping) -> None:
@@ -2195,12 +2308,7 @@ def _check_rpc_contract(params: Mapping, response: Mapping, rates: Mapping) -> N
                 or props["idempotencyKey"]["type"] != "string"
                 or not {"idempotencyKey"} <= set(params["required"]) <= {"idempotencyKey", "creditId"}):
             raise GuardError("Codex exact-ID contract changed")
-        outcome = response["properties"]["outcome"]
-        if "$ref" in outcome:
-            outcome = response["definitions"][outcome["$ref"].split("/")[-1]]
-        values = [value for variant in outcome.get("oneOf", [outcome]) for value in variant["enum"]]
-        if sorted(values) != ["alreadyRedeemed", "noCredit", "nothingToReset", "reset"]:
-            raise GuardError("Codex consume outcomes changed")
+        _check_consume_schema(response)
         defs = rates["definitions"]
         summary = defs["RateLimitResetCreditsSummary"]["properties"]
         row = defs["RateLimitResetCredit"]["properties"]
@@ -2408,7 +2516,10 @@ def _observe_pinned_binary(manifest: Mapping[str, Any]) -> dict[str, str]:
     runtime = manifest["runtime"]
     exe = Path(runtime["codexExe"])
     if _is_linux():
-        observed = observe_pinned_cli_pin(exe)
+        try:
+            observed = observe_pinned_cli_pin(exe, approved_runtime=runtime)
+        except (OSError, ValueError, RuntimeError) as error:
+            raise GuardError("unable to verify the pinned Codex executable") from error
         return {
             "path": observed["path"],
             "version": observed["version"],
@@ -2831,6 +2942,14 @@ def _validate_restarted_timer_stamp(
     stamp = _parse_systemd_utc_timestamp(timer["LastTriggerUSec"])
     now = time.time()
     if (
+        timer["SubState"] in {"running", "elapsed"}
+        and created <= trigger <= stamp <= now
+        and not timer["NextElapseUSecRealtime"]
+        and timer["NextElapseUSecMonotonic"] == "infinity"
+        and timer["LastTriggerUSecMonotonic"] not in {"", "0", "infinity"}
+    ):
+        raise _SystemdTimerAdvanced("systemd consume timer schedule state changed")
+    if (
         timer["SubState"] != "waiting"
         or timer["LastTriggerUSecMonotonic"] != "0"
         or timer["NextElapseUSecMonotonic"] != "0"
@@ -2988,6 +3107,9 @@ _RETIRED_GUARD_DIGESTS = {
     # beta.10 (17bd248)
     "b8afc1b9efccb53a356ca58719c550c2a20f16b4bfbd79f97ab8e21f3f50420e",
     "c109cb73dd4f1d3550b08947b6a7a3528650cc1178cf123b8a89ecee2106c6ad",
+    # beta.11 (920c9893)
+    "5b671a91af04c1cbcf3fd72239ee8e8fb9551176a12547f54fb87d8aa74d151e",
+    "172cae60fb3aae6ab94826800b9a57648d16ad918927e6f581c865c556645abe",
 }
 
 
@@ -3232,13 +3354,12 @@ def _validate_retired_systemd_task_contract(
     return digest
 
 
-def _validate_systemd_task_contract(
+def _read_systemd_task_state(
     task_name: str,
     manifest_path: Path,
     manifest: Mapping[str, Any],
-    *,
-    require_live_identity: bool,
-) -> None:
+) -> tuple[dict[str, str], dict[str, str]]:
+    """Check both unit files and the loaded units on every read."""
     timer_path, service_path, _ = _validate_systemd_task_files(task_name, manifest_path, manifest)
     timer_name, service_name = timer_path.name, service_path.name
     timer_properties = _validate_linux_unit_loaded(
@@ -3273,53 +3394,64 @@ def _validate_systemd_task_contract(
             raise GuardError("systemd consume timer elapsed state changed")
     else:
         raise GuardError("systemd consume timer substate changed")
-    if require_live_identity:
-        if manifest.get("armed") is not True or manifest.get("state") != "ARMED":
-            raise GuardError("systemd live validation requires an armed manifest")
-        if (
-            timer_sub_state != "running"
-            or
-            service_properties["ActiveState"] not in {"activating", "active"}
-            or service_properties["MainPID"] != str(os.getpid())
-            or re.fullmatch(r"[0-9a-f]{32}", service_properties["InvocationID"])
-            is None
-        ):
-            raise GuardError("systemd live consume service identity changed")
-    elif (
-        (manifest.get("state"), manifest.get("armed"))
-        in {("UNARMED", False), ("ARMED", True)}
-    ):
-        active_state = service_properties["ActiveState"]
-        main_pid = service_properties["MainPID"]
-        if timer_sub_state == "waiting" and (
-            active_state != "inactive" or main_pid != "0"
-        ):
-            raise GuardError("systemd pre-arm consume service is already running")
-        if timer_sub_state == "waiting" and last_trigger:
-            if manifest.get("armed") is not True:
-                raise GuardError("systemd consume timer schedule state changed")
-            _validate_restarted_timer_stamp(timer_name, manifest)
-        if timer_sub_state in {"running", "elapsed"}:
-            if manifest.get("armed") is not True:
-                raise GuardError("systemd unarmed consume timer has already triggered")
-            if active_state in {"activating", "active"}:
-                raise SystemdTriggerInProgressError(
-                    "systemd consume service is already running"
-                )
-            if active_state not in {"inactive", "failed"} or main_pid != "0":
-                raise GuardError("systemd triggered consume service state changed")
-            trigger = _parse_iso_utc(manifest["schedule"]["triggerAtUtc"])
-            if time.time() < trigger + SYSTEMD_TRIGGER_SETTLE_SECONDS:
-                raise SystemdTriggerInProgressError(
-                    "systemd consume timer trigger is still settling"
-                )
-            raise SystemdTriggerElapsedError(
-                "systemd consume timer elapsed without a terminal result"
-            )
-    else:
-        raise GuardError("systemd consume task was validated in an invalid manifest phase")
     if timer_properties["UnitFileState"] != "enabled":
         raise GuardError("systemd consume timer enablement changed")
+    return timer_properties, service_properties
+
+
+def _validate_systemd_task_contract(
+    task_name: str,
+    manifest_path: Path,
+    manifest: Mapping[str, Any],
+    *,
+    require_live_identity: bool,
+) -> None:
+    timer, service = _read_systemd_task_state(task_name, manifest_path, manifest)
+    armed = manifest.get("state") == "ARMED" and manifest.get("armed") is True
+    if require_live_identity:
+        if not armed:
+            raise GuardError("systemd live validation requires an armed manifest")
+        if (
+            timer["SubState"] != "running"
+            or service["ActiveState"] not in {"activating", "active"}
+            or service["MainPID"] != str(os.getpid())
+            or re.fullmatch(r"[0-9a-f]{32}", service["InvocationID"]) is None
+        ):
+            raise GuardError("systemd live consume service identity changed")
+        return
+    if not armed and (manifest.get("state") != "UNARMED" or manifest.get("armed") is not False):
+        raise GuardError("systemd consume task was validated in an invalid manifest phase")
+
+    if timer["SubState"] == "waiting":
+        if service["ActiveState"] == "inactive" and service["MainPID"] == "0":
+            if not timer["LastTriggerUSec"].strip():
+                return
+            if not armed:
+                raise GuardError("systemd consume timer schedule state changed")
+            try:
+                _validate_restarted_timer_stamp(task_name, manifest)
+                return
+            except _SystemdTimerAdvanced:
+                pass
+        elif not armed or service["ActiveState"] not in {"activating", "active"}:
+            raise GuardError("systemd pre-arm consume service is already running")
+
+        # The timer can fire between systemctl calls. Re-read both units
+        # once for an armed job and require the one-shot timer to advance.
+        timer, service = _read_systemd_task_state(task_name, manifest_path, manifest)
+        if timer["SubState"] == "waiting":
+            raise GuardError("systemd consume timer is waiting but service is already running")
+
+    if not armed:
+        raise GuardError("systemd unarmed consume timer has already triggered")
+    if service["ActiveState"] in {"activating", "active"}:
+        raise SystemdTriggerInProgressError("systemd consume service is already running")
+    if service["ActiveState"] not in {"inactive", "failed"} or service["MainPID"] != "0":
+        raise GuardError("systemd triggered consume service state changed")
+    trigger = _parse_iso_utc(manifest["schedule"]["triggerAtUtc"])
+    if time.time() < trigger + SYSTEMD_TRIGGER_SETTLE_SECONDS:
+        raise SystemdTriggerInProgressError("systemd consume timer trigger is still settling")
+    raise SystemdTriggerElapsedError("systemd consume timer elapsed without a terminal result")
 
 
 def _validate_scheduled_task_contract(
@@ -3426,17 +3558,30 @@ def _validate_live_scheduled_task_contract(
     )
 
 
-def _finish_cancelled(manifest_path: Path, manifest: dict[str, Any]) -> RunResult:
+def _finish_cancelled(
+    manifest_path: Path, manifest: dict[str, Any], *, before_first_write: bool = False,
+) -> RunResult:
     _update_manifest_state(
         manifest_path,
         manifest,
         "DISARMED",
         armed=False,
+        phase="preDispatch" if before_first_write else None,
         failure_code=FAILURE_USER_CANCELLED,
     )
     _log_event(manifest_path, manifest, "disarmed", reason="cancellation-requested")
     _disable_task_best_effort(manifest["task"]["name"])
     return RunResult("DISARMED", message="cancellation requested")
+
+
+def _finish_nothing(manifest_path: Path, manifest: dict[str, Any], reason: str) -> RunResult:
+    _update_manifest_state(
+        manifest_path, manifest, "NO_ACTION", armed=False, phase="postDispatch",
+        failure_code=FAILURE_POST_DISPATCH_NOTHING,
+    )
+    _log_event(manifest_path, manifest, "no-action", reason=reason)
+    _disable_task_best_effort(manifest["task"]["name"])
+    return RunResult("NO_ACTION", outcome="nothingToReset")
 
 
 def _wait_until(
@@ -3481,6 +3626,8 @@ class _LinuxLiveWindow:
         self.began_after_trigger = now_func() >= _parse_iso_utc(schedule["triggerAtUtc"])
         self.started = time.monotonic()
         self.slept = 0.0
+        self.bus_retries = 0
+        self.other_retries = 0
         # Set before the crash-safe record that precedes the first request.
         self.request_possible = False
 
@@ -3565,23 +3712,29 @@ class _LinuxLiveWindow:
                 self.log("dispatch-lock-wait", remainingSeconds=int(remaining))
             self.sleep(min(DISPATCH_LOCK_POLL_SECONDS, remaining))
 
-    def wait_to_retry(self, error: GuardError, attempt: int) -> bool:
+    def wait_to_retry(self, error: GuardError) -> bool:
         """Back off after a transient failure. False makes the failure final."""
         if self.request_possible or not _is_transient_pre_dispatch_failure(error):
             return False
+        # Separate backoffs share the original deadline, even across mixed failures.
         if isinstance(error, SafetyCheckError) and error.check == "task-bus":
+            attempt = self.bus_retries
             if attempt >= len(SYSTEMD_BUS_RETRY_DELAYS):
                 return False
-            delay = min(SYSTEMD_BUS_RETRY_DELAYS[attempt], self.remaining())
+            delay = SYSTEMD_BUS_RETRY_DELAYS[attempt]
+            self.bus_retries += 1
         else:
-            delay = min(2.0 ** min(attempt, 4), PRE_DISPATCH_RETRY_MAX_SECONDS, self.remaining())
+            attempt = self.other_retries
+            delay = min(2.0 ** min(attempt, 4), PRE_DISPATCH_RETRY_MAX_SECONDS)
+            self.other_retries += 1
+        delay = min(delay, self.remaining())
         if delay <= 0:
             return False
         self.log(
             "pre-dispatch-retry",
             attempt=attempt + 1,
             failureCode=_guard_failure_code(error, post_dispatch=False),
-            delaySeconds=round(delay, 1),
+            delaySeconds=round(delay, 3),
         )
         while delay > 0 and not self.cancelled():
             step = min(delay, 1.0)
@@ -3603,15 +3756,13 @@ def _is_transient_pre_dispatch_failure(error: GuardError) -> bool:
         return error.transient
     if isinstance(error, TransportError):
         return not isinstance(error.__cause__, ProtocolError)
-    if not isinstance(error, RpcError) or error.method == CONSUME_METHOD:
+    if not isinstance(error, RpcError) or error.method not in READ_RPC_METHODS:
         return False
-    payload = error.error
-    return (
-        isinstance(payload, Mapping)
-        and type(payload.get("code")) is int
-        and payload["code"] in TRANSIENT_READ_RPC_CODES
-        and AUTHENTICATION_ERROR_RE.search(str(payload.get("message"))) is None
-    )
+    fields = _exact_rpc_error(error.error)
+    if fields is None:
+        return False
+    code, message = fields
+    return code in TRANSIENT_READ_RPC_CODES and AUTHENTICATION_ERROR_RE.search(message) is None
 
 
 def _validate_live_context(
@@ -3705,12 +3856,16 @@ def _check_manager_binding(
                 raise SafetyCheckError("inventory", "manager quarantine conflict")
     job_id = manifest["jobId"]
     if (path.name != f"managed-{uuid.UUID(job_id).hex}.json"
-            or policy.get("enabled") is not True
             or policy.get("accountEmailSha256") != manifest["account"]["emailSha256"]):
         raise GuardError("manager account or consent changed")
+    if committed and policy.get("currentJob") != {"jobId": job_id, "manifestPath": str(path.resolve())}:
+        raise GuardError("manager did not commit this job")
+    if policy.get("enabled") is not True:
+        if (committed and _is_linux() and policy.get("enabled") is False
+                and policy.get("blocked") is None and _cancellation_requested(path, manifest)):
+            raise _ConsumeCancelled("manager paused this job")
+        raise GuardError("manager account or consent changed")
     if committed:
-        if policy.get("currentJob") != {"jobId": job_id, "manifestPath": str(path.resolve())}:
-            raise GuardError("manager did not commit this job")
         block = policy.get("blocked")
         accepted = {"TIME_NOT_SYNCHRONIZED", "CLI_VALIDATION_FAILED", "CLI_PACKAGE_MISMATCH"}
         if _is_linux():
@@ -3789,6 +3944,8 @@ def _run_guard_impl(
             try:
                 _check_manager_binding(manifest_path, manifest, committed=True)
                 task_verifier(manifest["task"]["name"], manifest_path, manifest)
+            except _ConsumeCancelled:
+                return _finish_cancelled(manifest_path, manifest)
             except GuardError as error:
                 raise _task_check_error(error) from error
             local_now = now_func
@@ -3808,6 +3965,9 @@ def _run_guard_impl(
                     raise SafetyCheckError(
                         "time", str(error), transient=getattr(error, "transient", False)
                     ) from error
+                check_clock_step()
+
+            def check_clock_step() -> None:
                 if now_func is time.time and sleeper is time.sleep:
                     wall_elapsed = now_func() - wall_baseline
                     monotonic_elapsed = time.monotonic() - monotonic_baseline
@@ -3817,6 +3977,7 @@ def _run_guard_impl(
                             "system clock changed during the live window",
                             transient=True,
                         )
+
             def verified_now() -> float:
                 assert clock is not None
                 try:
@@ -3875,6 +4036,21 @@ def _run_guard_impl(
                 task_verifier(manifest["task"]["name"], manifest_path, manifest)
             except GuardError as error:
                 raise SafetyCheckError("task", str(error)) from error
+
+        @contextlib.contextmanager
+        def consume_write(rates: Mapping[str, Any]):
+            # Called after the transport's local writer lock. The slow clock,
+            # account, CLI and systemd probes have already run outside this lock.
+            with _ConsumeWriteLock(manifest_path):
+                _check_manager_binding(manifest_path, manifest, committed=True, rates=rates)
+                if _cancellation_requested(manifest_path, manifest):
+                    raise _ConsumeCancelled("consume cancelled before write")
+                check_clock_step()
+                if not process_at <= now_func() < cutoff:
+                    raise SafetyCheckError("time", "dispatch window closed")
+                yield
+
+        retrying_nothing = False
         transport = transport_factory(exe, codex_home)
         try:
             transport.start()
@@ -3897,8 +4073,10 @@ def _run_guard_impl(
             had_ambiguous = False
             while True:
                 if _cancellation_requested(manifest_path, manifest):
-                    return _finish_cancelled(manifest_path, manifest)
+                    raise _ConsumeCancelled("consume cancelled")
                 if now_func() >= cutoff:
+                    if window is not None and retrying_nothing:
+                        return _finish_nothing(manifest_path, manifest, "retry-cutoff")
                     _update_manifest_state(
                         manifest_path,
                         manifest,
@@ -3919,8 +4097,10 @@ def _run_guard_impl(
                     _wait_until(process_at, sleeper=sleeper, now_func=now_func, window=window)
                     continue
                 if _cancellation_requested(manifest_path, manifest):
-                    return _finish_cancelled(manifest_path, manifest)
+                    raise _ConsumeCancelled("consume cancelled")
                 if now_func() >= cutoff:
+                    if window is not None and retrying_nothing:
+                        return _finish_nothing(manifest_path, manifest, "retry-cutoff")
                     _update_manifest_state(
                         manifest_path,
                         manifest,
@@ -3948,10 +4128,12 @@ def _run_guard_impl(
                 indeterminate_reason = "unconfirmed-dispatch"
                 indeterminate_failure_code = FAILURE_POST_DISPATCH_UNCONFIRMED
                 try:
-                    if not process_at <= now_func() < cutoff or _cancellation_requested(manifest_path, manifest):
+                    if window is None and (not process_at <= now_func() < cutoff
+                                           or _cancellation_requested(manifest_path, manifest)):
                         raise SafetyCheckError("time", "dispatch window closed")
                     consume_result = _consume_exact(
-                        transport, raw_credit_id, idempotency_key
+                        transport, raw_credit_id, idempotency_key,
+                        write_guard=consume_write(rate_limits) if window is not None else None,
                     )
                 except TransportError as error:
                     classification = "ambiguous" if error.after_write else "indeterminate"
@@ -3991,7 +4173,19 @@ def _run_guard_impl(
                         if action != "replay":
                             break
                         sleeper(2.0 if replay_index == 0 else 4.0)
+                        if _is_linux():
+                            # Draining the old process may block. Recheck immediately
+                            # before launching again, keeping the original loss on failure.
+                            try:
+                                transport.close()
+                                validate_binary_pin(
+                                    _manifest_runtime_pin(manifest), binary_observer(manifest)
+                                )
+                            except (GuardError, OSError, subprocess.TimeoutExpired):
+                                break
                         try:
+                            if window is not None and window.cancelled():
+                                break
                             transport.restart()
                             replay_account = _read_account(transport)
                             try:
@@ -4006,6 +4200,8 @@ def _run_guard_impl(
                                 _validate_replay_inventory(
                                     replay_rates, manifest["target"], raw_credit_id
                                 )
+                            except _ConsumeCancelled:
+                                break
                             except GuardError as error:
                                 raise SafetyCheckError("inventory", str(error)) from error
                             verify_live_clock()
@@ -4015,11 +4211,16 @@ def _run_guard_impl(
                             ):
                                 break
                             replay_result = _consume_exact(
-                                transport, raw_credit_id, idempotency_key
+                                transport, raw_credit_id, idempotency_key,
+                                write_guard=consume_write(replay_rates) if window is not None else None,
                             )
-                            replay_class = classify_consume_result(
-                                replay_result, had_ambiguous_transport=True
-                            )
+                            try:
+                                replay_class = classify_consume_result(
+                                    replay_result, had_ambiguous_transport=True
+                                )
+                            except GuardError:
+                                indeterminate_failure_code = FAILURE_POST_DISPATCH_RESPONSE
+                                break
                             if replay_class == "success":
                                 consume_result = replay_result
                                 classification = "success"
@@ -4032,6 +4233,9 @@ def _run_guard_impl(
                                 else FAILURE_POST_DISPATCH_RESPONSE
                             )
                             break
+                        except _ConsumeCancelled:
+                            # The first write remains ambiguous, even if replay was cancelled.
+                            break
                         except TransportError as error:
                             if error.after_write:
                                 continue
@@ -4039,6 +4243,7 @@ def _run_guard_impl(
                         except RpcError as error:
                             if _is_ambiguous_consume_timeout(error):
                                 continue
+                            indeterminate_failure_code = FAILURE_POST_DISPATCH_RPC
                             break
                         except ProtocolError:
                             indeterminate_failure_code = FAILURE_POST_DISPATCH_PROTOCOL
@@ -4106,6 +4311,7 @@ def _run_guard_impl(
                         "INDETERMINATE", message="consume result could not be confirmed"
                     )
                 if classification == "retry":
+                    retrying_nothing = True
                     # The raw credit ID exists only in this process.  Keep a
                     # crash-safe terminal interpretation while sleeping so a
                     # process/PC loss can never leave a resumable-looking job
@@ -4123,23 +4329,21 @@ def _run_guard_impl(
                         datetime.fromtimestamp(manifest["target"]["expiresAt"], UTC),
                     )
                     if retry_at is None:
-                        _update_manifest_state(
-                            manifest_path,
-                            manifest,
-                            "NO_ACTION",
-                            armed=False,
-                            phase="postDispatch",
-                            failure_code=FAILURE_POST_DISPATCH_NOTHING,
-                        )
-                        _log_event(manifest_path, manifest, "no-action", reason="retry-cutoff")
-                        _disable_task_best_effort(manifest["task"]["name"])
-                        return RunResult("NO_ACTION", outcome="nothingToReset")
+                        return _finish_nothing(manifest_path, manifest, "retry-cutoff")
                     _wait_until(
                         int(retry_at.timestamp()), sleeper=sleeper, now_func=now_func
                     )
                     had_ambiguous = False
                     continue
                 raise GuardError("internal consume state is invalid")
+        except _ConsumeCancelled:
+            if not live:
+                raise
+            if window is not None and retrying_nothing:
+                return _finish_nothing(manifest_path, manifest, "retry-cancelled")
+            # The provisional crash record can precede the very first write.
+            # Only this live process knows that no request went out yet.
+            return _finish_cancelled(manifest_path, manifest, before_first_write=window is not None)
         except GuardError:
             if live and manifest.get("state") == "DISPATCHING":
                 _update_manifest_state(
@@ -4211,7 +4415,6 @@ def run_guard(
     window = _LinuxLiveWindow(path, sleeper, now_func) if live and _is_linux() else None
 
     def execute() -> RunResult:
-        attempt = 0
         while True:
             try:
                 # Each attempt repeats every check from the manifest onwards.
@@ -4228,12 +4431,11 @@ def run_guard(
                 )
             except GuardError as error:
                 if window is not None:
-                    retry = window.wait_to_retry(error, attempt)
+                    retry = window.wait_to_retry(error)
                     stopped = window.disarmed_while_waiting()
                     if stopped is not None:
                         return stopped
                     if retry:
-                        attempt += 1
                         continue
                 if live:
                     _record_live_guard_failure(path, error)

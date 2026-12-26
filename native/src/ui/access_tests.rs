@@ -77,6 +77,53 @@ fn room_is_the_largest_height_that_fits() {
     }
 }
 #[test]
+fn opening_details_fits_the_outer_frame_above_the_current_taskbar() {
+    for scale in SCALES {
+        for (top, bottom) in [(0, 1032), (-1080, -48), (72, 1080), (1080, 1800)] {
+            let work = RECT {
+                left: -1920,
+                top,
+                right: 0,
+                bottom,
+            };
+            let s = open(scale, unsafe { room_in(work, scale) });
+            let frame = |height| {
+                let mut r = s.rect(0, 0, W, height);
+                assert_ne!(
+                    unsafe { AdjustWindowRectExForDpi(&mut r, STYLE, 0, 0, scale as _) },
+                    0
+                );
+                r.bottom - r.top
+            };
+            let y = bottom - frame(COMPACT) - 3;
+            let height = frame(s.target());
+            if height > bottom - top {
+                assert_eq!(s.target(), MIN_ROOM);
+                assert_eq!(fit_top(y, height, work), top);
+                continue;
+            }
+            if scale == 96 && bottom == 1032 {
+                assert_eq!(y + height, 1263);
+            }
+            let fitted = fit_top(y, height, work);
+            assert_eq!(fitted + height, bottom);
+            assert!(fitted >= top);
+            assert_eq!(fit_top(fitted, height, work), fitted);
+            assert_eq!(fit_top(top, height, work), top);
+            assert_eq!(fit_top(top - 1, height, work), top);
+            // Each animation frame and an immediate open reach the same position.
+            let mut animated = y;
+            for current in COMPACT..=s.target() {
+                let outer = frame(current);
+                animated = fit_top(animated, outer, work);
+                assert!(animated >= top && animated + outer <= bottom);
+            }
+            assert_eq!(animated, fitted);
+        }
+    }
+}
+
+#[test]
 fn details_fit_the_reviewed_screens_without_smaller_text() {
     for (height, scale) in [(768, 120), (768, 144), (900, 168), (1080, 192), (1080, 216)] {
         let pixels = free(height, scale);
@@ -90,6 +137,15 @@ fn details_fit_the_reviewed_screens_without_smaller_text() {
     assert_eq!((roomy.target(), roomy.overflow()), (EXPANDED, 0));
     let unknown = open(96, 0);
     assert_eq!((unknown.target(), unknown.overflow()), (EXPANDED, 0));
+    // Fixed 200% geometry, including a 96 px taskbar and a 71 px frame.
+    for height in [768, 720] {
+        let pixels = height - 96 - 71;
+        let s = open(192, logical_room(pixels, 192));
+        assert!(
+            s.px(s.target()) <= pixels,
+            "{height} px at 200% leaves {pixels} client pixels"
+        );
+    }
 }
 #[test]
 fn compact_and_setup_ignore_the_work_area() {
@@ -99,18 +155,54 @@ fn compact_and_setup_ignore_the_work_area() {
     s.setup = true;
     assert_eq!((s.target(), s.overflow()), (200, 0));
 }
+// Match MoveWindow, which scales the origin and the size independently.
+fn button(s: &View, id: i32) -> RECT {
+    let (x, y, w, h) = match id {
+        3 => (321, 142, 112, 34),
+        4 => (18, 390, 203, 39),
+        5 => (231, 390, 203, 39),
+        8 => (12, 432, 128, 39),
+        6 => (140, 432, 148, 39),
+        7 => (288, 432, 146, 39),
+        _ => unreachable!(),
+    };
+    let top = s.px(if id == 3 { y } else { y - s.detail_offset() });
+    RECT {
+        left: s.px(x),
+        top,
+        right: s.px(x) + s.px(w),
+        bottom: top + s.px(h),
+    }
+}
+
 #[test]
 fn focus_brings_every_details_button_into_view() {
-    for scale in SCALES {
+    for scale in (96..=192).chain([209, 216, 240, 288]) {
+        let mut s = open(scale, 0);
         for room in MIN_ROOM..=EXPANDED {
-            let mut s = open(scale, room);
-            for y in [390, 432, 390] {
-                let top = s.px(y - s.scroll);
-                let step = nudge(top, top + s.px(39), s.px(TOP), s.px(s.target()), scale);
-                s.scroll = (s.scroll + step).clamp(0, s.overflow());
-                let top = s.px(y - s.scroll);
-                assert!(top >= s.px(TOP), "{scale} {room} {y}");
-                assert!(top + s.px(39) <= s.px(s.target()), "{scale} {room} {y}");
+            s.room = room;
+            let client = s.rect(0, 0, W, room);
+            let top = s.px(s.detail_top());
+            assert!(top > s.px(191) + s.px(43));
+            if room >= TOP + 40 {
+                assert_eq!(s.detail_top(), TOP);
+            }
+            s.scroll = s.overflow();
+            assert!(in_view(&s, 7, button(&s, 7), client), "{scale} {room}");
+            s.scroll = 0;
+            // Tab into Details, then Shift+Tab back through the upper row.
+            for id in [4, 5, 8, 6, 7, 6, 8, 5, 4] {
+                if let Some(y) = reveal_target(&s, id, button(&s, id), client) {
+                    s.scroll = y;
+                    s.clamp_scroll();
+                }
+                let r = button(&s, id);
+                assert!(
+                    r.top >= top && r.bottom <= client.bottom,
+                    "{scale} {room} {id}"
+                );
+                assert!(in_view(&s, id, r, client));
+                assert_eq!(reveal_target(&s, id, r, client), None);
             }
         }
     }
@@ -151,64 +243,107 @@ fn focus_returns_without_landing_on_start_or_pause() {
     assert_eq!(landing(3, true, |id| id == 3), Some(3));
 }
 #[test]
-fn scrolling_removes_clipped_buttons_from_keyboard_activation_but_tab_reveals_them() {
+fn page_up_cannot_leave_focus_on_a_sliver_of_uninstall() {
+    for scale in SCALES.into_iter().chain([209]) {
+        let mut s = open(scale, 433);
+        let client = s.rect(0, 0, W, s.target());
+        s.scroll = reveal_target(&s, 7, button(&s, 7), client).unwrap();
+        s.clamp_scroll();
+        assert!(in_view(&s, 7, button(&s, 7), client));
+
+        s.scroll = page_target(&s, false);
+        s.clamp_scroll();
+        let r = button(&s, 7);
+        assert!(r.top < client.bottom && r.bottom > client.bottom);
+        assert!(
+            !in_view(&s, 7, r, client),
+            "{scale} dpi, {} px visible",
+            client.bottom - r.top
+        );
+        if scale == 209 {
+            // A real client edge can also cut through a nominally visible row.
+            s.room = EXPANDED;
+            assert_eq!(r.bottom - r.top, 85);
+            assert!(!in_view(
+                &s,
+                7,
+                r,
+                RECT {
+                    bottom: r.top + 51,
+                    ..client
+                }
+            ));
+        }
+    }
+}
+
+#[test]
+fn paging_or_wheeling_past_either_edge_moves_focus_without_undoing_the_scroll() {
+    for scale in SCALES {
+        for (id, room, down) in [(4, 320, true), (7, 433, false)] {
+            let mut s = open(scale, room);
+            let client = s.rect(0, 0, W, room);
+            let start = reveal_target(&s, id, button(&s, id), client).unwrap();
+            for wheel in [false, true] {
+                s.scroll = start;
+                s.clamp_scroll();
+                assert!(in_view(&s, id, button(&s, id), client));
+                s.scroll = if wheel {
+                    s.scroll - wheel_step(if down { -120 } else { 120 })
+                } else {
+                    page_target(&s, down)
+                };
+                s.clamp_scroll();
+                let r = button(&s, id);
+                let top = s.px(s.detail_top());
+                if down {
+                    assert!(r.top < top && r.bottom > top);
+                } else {
+                    assert!(r.top < client.bottom && r.bottom > client.bottom);
+                }
+                let usable = |id| in_view(&s, id, button(&s, id), client);
+                assert!(!usable(id));
+                assert_eq!(fallback(usable), Some(3));
+                assert_eq!(landing(id, false, usable), Some(3));
+                assert!(reveal_target(&s, id, r, client).is_some());
+            }
+        }
+    }
+}
+
+#[test]
+fn full_buttons_are_usable_but_even_one_pixel_of_clipping_blocks_activation() {
     for scale in SCALES {
         let mut s = open(scale, 320);
         let client = s.rect(0, 0, W, s.target());
-        let bounds = |s: &View, y| {
-            let top = s.px(y - s.scroll);
-            RECT {
-                left: s.px(18),
-                right: s.px(221),
-                top,
-                bottom: top + s.px(39),
-            }
+        let top = s.px(TOP);
+        let r = RECT {
+            left: 0,
+            top,
+            right: client.right,
+            bottom: client.bottom,
         };
-        for (id, y) in [
-            (4, 390),
-            (5, 390),
-            (8, 432),
-            (6, 432),
-            (7, 432),
-            (6, 432),
-            (8, 432),
-            (5, 390),
-            (4, 390),
-        ] {
-            let r = bounds(&s, y);
-            s.scroll += nudge(r.top, r.bottom, s.px(TOP), client.bottom, scale);
-            s.clamp_scroll();
-            assert!(in_view(&s, id, bounds(&s, y), client));
-        }
-        for step in [page_step(&s), wheel_step(120)] {
-            s.scroll = s.overflow();
-            assert!(in_view(&s, 7, bounds(&s, 432), client));
-            while s.scroll > 0 {
-                s.scroll = (s.scroll - step).max(0);
-            }
-            let usable = |id| {
-                in_view(
-                    &s,
-                    id,
-                    if id == 3 {
-                        s.rect(321, 142, 112, 34)
-                    } else {
-                        bounds(&s, 432)
-                    },
-                    client,
-                )
-            };
-            assert!(!usable(7));
-            assert_eq!(landing(7, false, usable), Some(3));
-        }
-        let mut r = bounds(&s, 390);
-        r.top = client.bottom;
-        assert!(!in_view(&s, 4, r, client));
-        r.top = s.px(TOP - 39);
-        r.bottom = s.px(TOP);
-        assert!(!in_view(&s, 4, r, client));
-        r.bottom += 1;
         assert!(in_view(&s, 4, r, client));
+        for clipped in [
+            RECT { top: top - 1, ..r },
+            RECT {
+                bottom: r.bottom + 1,
+                ..r
+            },
+            RECT { left: -1, ..r },
+            RECT {
+                right: r.right + 1,
+                ..r
+            },
+            RECT {
+                top: top - s.px(39),
+                bottom: top + 1,
+                ..r
+            },
+            RECT { bottom: top, ..r },
+        ] {
+            assert!(!in_view(&s, 4, clipped, client));
+        }
         s.details = false;
         assert!(!in_view(&s, 4, r, client));
         s.setup = true;

@@ -3,6 +3,8 @@
 mod access;
 mod guide;
 #[cfg(test)]
+mod status_tests;
+#[cfg(test)]
 mod tests;
 mod tray;
 mod watch;
@@ -20,7 +22,7 @@ use std::{
     sync::Mutex,
 };
 use tray::{
-    CommandFailure, TRAY_CHECK, TRAY_CLEANUP, TRAY_ENABLE, TRAY_PAUSE, send_icon, tray_only,
+    CommandFailure, TRAY_CHECK, TRAY_CLEANUP, TRAY_ENABLE, TRAY_PAUSE, TrayEvent, send_icon,
     update_tray,
 };
 use windows_sys::Win32::{
@@ -75,6 +77,8 @@ const STYLE: u32 = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
 const W: i32 = 452;
 const COMPACT: i32 = 254;
 const EXPANDED: i32 = 488;
+const DETAIL_H: i32 = 39;
+const MORE_Y: i32 = 432;
 const CLOCK_ICON: usize = 101;
 #[derive(Clone, Default)]
 struct View {
@@ -166,7 +170,10 @@ impl View {
         self.on() && self.data["windowClosed"] == true
     }
     fn scheduled(&self) -> bool {
-        self.on() && !self.elapsed() && self.data["schedule"].is_object()
+        self.on()
+            && !self.elapsed()
+            && self.data["schedule"].is_object()
+            && matches!(self.data["consumeState"].as_str(), None | Some("ready"))
     }
     fn held(&self) -> bool {
         controller::reservation_status(&self.data) == "BLOCKED"
@@ -180,19 +187,37 @@ impl View {
             "next"
         })
     }
+    fn hold_summary(&self, key: &str) -> Option<String> {
+        if self.data["blocked"] != key || !self.held() {
+            return None;
+        }
+        let reason = match key {
+            "ACCOUNT" | "LOGIN" => "accountCheck",
+            _ => key,
+        };
+        Some(format!("{} · {}", self.t("onHold"), self.t(reason)))
+    }
     fn cleanup_pending(&self) -> bool {
         self.data["pausePending"] == true
     }
     fn late(&self) -> bool {
         self.on()
-            && self.data["reservationReason"] == controller::TOO_LATE
+            && matches!(
+                self.data["reservationReason"].as_str(),
+                Some(controller::TOO_LATE | controller::WAITING_FOR_PREVIOUS)
+            )
             && !self.provisional()
             && (self.data["lastResult"] != "INDETERMINATE"
-                || epoch(val(&self.data, "lastResultExpiresAtUtc")).is_ok_and(|t| t <= now()))
+                || self
+                    .result_expiry()
+                    .is_some_and(|t| t <= self.as_of.unwrap_or_else(now)))
             && !self.data["schedule"].is_object()
     }
     fn late_hint(&self) -> String {
         let (time, _) = date(val(&self.data, "reservationReasonExpiresAtUtc"));
+        if self.data["reservationReason"] == controller::WAITING_FOR_PREVIOUS {
+            return format!("{} {time} · {}", self.t("expires"), self.t("auto"));
+        }
         format!("{} {time} · {}", self.t("expires"), self.t("manualCheck"))
     }
     fn previous_problem(&self) -> bool {
@@ -204,8 +229,25 @@ impl View {
     fn previous_hint(&self) -> String {
         format!("{} · {}", self.t("result"), self.result_line())
     }
+    fn check_history(&self, key: &str) -> bool {
+        // A transient refresh failure can coexist with a finished dispatch.
+        // Keep the history check visible, with the refresh error in Details.
+        (matches!(key, "waiting" | "BUSY") || crate::guard::transient_sync_error(key))
+            && self.on()
+            && self.data["lastResult"] == "INDETERMINATE"
+            && self.previous_problem()
+    }
     fn removed(&self) -> bool {
         self.data["lastResult"] == "DISARMED" && self.data["lastFailureCode"] == controller::REMOVED
+    }
+    fn result_expiry(&self) -> Option<i64> {
+        epoch(val(&self.data, "lastResultExpiresAtUtc")).ok()
+    }
+    fn current_removal(&self) -> bool {
+        self.removed()
+            && self
+                .result_expiry()
+                .is_none_or(|end| end > self.as_of.unwrap_or_else(now))
     }
     fn delay_at(&self) -> Option<i64> {
         if !self.on()
@@ -215,7 +257,6 @@ impl View {
             || self.elapsed()
             || self.provisional()
             || self.late()
-            || self.previous_problem()
             || (!self.scheduled() && self.data["lastResult"] == "MISSED")
         {
             return None;
@@ -291,6 +332,10 @@ impl View {
         } else if let Some(failure) = self.failure {
             if failure.pausing() {
                 self.pause_status()
+            } else if matches!(failure.op, "check" | "doctor") && self.held() {
+                // The saved block still prevents execution. Show the refresh
+                // error in Details.
+                val(&self.data, "blocked")
             } else {
                 failure.code
             }
@@ -302,7 +347,7 @@ impl View {
                     || self.elapsed()
                     || self.data["blocked"].is_string()
                     || self.delayed()
-                    || (self.on() && !self.scheduled() && self.removed())))
+                    || (self.on() && !self.scheduled() && self.current_removal())))
         {
             self.msg
         } else if let Some(s) = self.data["blocked"].as_str() {
@@ -334,28 +379,51 @@ impl View {
         } else if self.scheduled() {
             "ready"
         } else if self.late() {
-            controller::TOO_LATE
+            val(&self.data, "reservationReason")
         } else if self.data["lastResult"] == "MISSED" {
             "MISSED"
-        } else if self.removed() {
+        } else if self.current_removal() {
             "unlisted"
         } else {
             "waiting"
         }
     }
-    // The guard persists INDETERMINATE *before* sending a request.
-    // A current job with this value is not a confirmed terminal result.
     fn provisional(&self) -> bool {
-        self.data["state"] == "INDETERMINATE" && self.data["lastResult"] == "INDETERMINATE"
+        controller::provisional(&self.data)
     }
-    fn notice(&self, old: &View) -> Option<&str> {
-        if !self.on() || !old.on() || self.provisional() {
+    fn result_notice(&self, old: &View) -> Option<&str> {
+        let result = self.data["lastResult"].as_str()?;
+        if !matches!(result, "FAILED" | "INDETERMINATE")
+            || !self.on()
+            || !old.on()
+            || self.provisional()
+        {
             return None;
         }
-        if (old.provisional() || old.data["lastResult"] != self.data["lastResult"])
-            && let Some(result @ ("FAILED" | "INDETERMINATE")) = self.data["lastResult"].as_str()
+        // A watcher can see just the final write. The job ID survives retirement.
+        // For older records the expiry is the best available identifier.
+        if old.provisional() || !matches!(val(&old.data, "lastResult"), "FAILED" | "INDETERMINATE")
         {
             return Some(result);
+        }
+        let same_job = match (
+            old.data["lastResultJobId"].as_str(),
+            self.data["lastResultJobId"].as_str(),
+        ) {
+            (Some(a), Some(b)) => a == b,
+            _ => {
+                old.data["lastResult"] == result
+                    && old.data["lastResultExpiresAtUtc"] == self.data["lastResultExpiresAtUtc"]
+            }
+        };
+        (!same_job).then_some(result)
+    }
+    fn notice(&self, old: &View) -> Option<&str> {
+        if let Some(result) = self.result_notice(old) {
+            return Some(result);
+        }
+        if !self.on() || !old.on() || self.provisional() {
+            return None;
         }
         let code = self.data["blocked"].as_str()?;
         if old.data["blocked"] == code
@@ -375,14 +443,25 @@ impl View {
         match self.effective() {
             "ready" => format!("{} · {}", self.t("on"), self.t("ready")),
             "delayed" if self.scheduled() => format!("{} · {}", self.t("ready"), self.t("delayed")),
-            "off" => self.t("resumeHint").into(),
-            "PAUSE_PENDING" => self.t("pausedTitle").into(),
-            "waiting" | "pending" | "unlisted" | "delayed" | controller::TOO_LATE => {
-                self.t("on").into()
+            "delayed" if self.previous_problem() || self.removed() => {
+                format!("{} · {}", self.t("delayed"), self.check_label())
             }
+            "off" => self.t("resumeHint").into(),
+            "ok" if !self.setup && !self.on() => self.t("pausedTitle").into(),
+            "PAUSE_PENDING" => self.t("pausedTitle").into(),
+            "waiting"
+            | "pending"
+            | "unlisted"
+            | "delayed"
+            | controller::TOO_LATE
+            | controller::WAITING_FOR_PREVIOUS => self.t("on").into(),
             "TIME" if self.elapsed() || self.scheduled() => self.t(self.summary_key()).into(),
             "elapsed" | "MISSED" => self.t("on").into(),
             _ if self.warning() && !self.scheduled() => self.t("attention").into(),
+            // Long CLI diagnostics use the existing hold label above the time.
+            key @ ("ACCOUNT" | "LOGIN") => {
+                self.hold_summary(key).unwrap_or_else(|| self.t(key).into())
+            }
             key => self.t(key).into(),
         }
     }
@@ -393,6 +472,7 @@ impl View {
             "TIME" if self.elapsed() => "clockCheck",
             "TIME" if self.scheduled() => "TIME_KEPT",
             "elapsed" => "MISSED",
+            key if self.check_history(key) => "checkHistory",
             key => key,
         }
     }
@@ -414,20 +494,25 @@ impl View {
             (self.t("cleanupTitle"), self.cleanup_hint().into())
         } else if key == "pausing" {
             (self.t(key), String::new())
-        } else if key == controller::TOO_LATE {
+        } else if key == "ok" && self.data["enabled"] == false && !self.previous_problem() {
+            (self.t("ok"), self.t("resumeHint").into())
+        } else if matches!(key, controller::TOO_LATE | controller::WAITING_FOR_PREVIOUS) {
             (self.t(key), self.late_hint())
         } else if key == "TIME" && self.elapsed() {
             (self.t("clockCheck"), self.last_success())
-        } else if key == "unlisted" {
-            (self.t(key), self.t("removedHint").into())
-        } else if key == "delayed" {
+        } else if key == "unlisted" || (key == "delayed" && self.current_removal()) {
+            (self.t("unlisted"), self.t("removedHint").into())
+        } else if key == "delayed" && self.removed() {
+            // The lower line already explains how to refresh.
+            (self.t("waiting"), self.last_success())
+        } else if key == "delayed" && !self.previous_problem() {
             (
                 self.t(key),
                 format!("{} · {} (F5)", self.last_success(), self.check_label()),
             )
         } else if key == "QUARANTINE" && self.removed() {
             (self.t(key), self.t("reappearedHint").into())
-        } else if self.warning() {
+        } else if self.warning() && !self.check_history(key) {
             let hint = if key == "TIME" {
                 format!("{} · {}", self.t("waiting"), self.last_success())
             } else {
@@ -497,7 +582,11 @@ impl View {
         } else if self.warning() {
             next_step(self.l, key).unwrap_or(key)
         } else if self.runner_note().is_some() {
-            self.t("runnerOnly")
+            self.t(match self.data["consumeState"].as_str() {
+                Some("missing") => "CONSUME_MISSING",
+                Some("disabled") => "CONSUME_DISABLED",
+                _ => "runnerOnly",
+            })
         } else if self.data["migration"] == true || key == "repairRunnerTitle" {
             self.t(match self.data["repair"].as_str() {
                 Some("missing") => "repairMissing",
@@ -572,6 +661,7 @@ impl View {
                     | "delayed"
                     | "waiting"
                     | controller::TOO_LATE
+                    | controller::WAITING_FOR_PREVIOUS
                     | "off"
                     | "PAUSE_PENDING"
                     | "repairRunnerTitle"
@@ -585,7 +675,9 @@ impl View {
             )
     }
     fn emphasized(&self, id: u32) -> bool {
-        if self.setup {
+        if self.setup
+            || (self.on() && matches!(self.effective(), "CONSUME_MISSING" | "CONSUME_DISABLED"))
+        {
             id == 2
         } else if self.warning() || self.cleanup_pending() || self.effective() == "delayed" {
             id == 1
@@ -626,7 +718,15 @@ impl View {
     }
     fn tooltip(&self) -> String {
         let key = self.summary_key();
-        let mut tip = if self.data["enabled"] == false
+        let hold = self.hold_summary(key);
+        let mut tip = if let Some(summary) = &hold {
+            format!("Codex · {summary}")
+        } else if key == "delayed"
+            && !self.scheduled()
+            && (self.previous_problem() || self.removed())
+        {
+            format!("Codex · {}", self.status_line())
+        } else if self.data["enabled"] == false
             && !matches!(key, "off" | "pausePartial" | "PAUSE_PENDING")
         {
             format!("Codex · {} · {}", self.t("off"), self.t(key))
@@ -638,12 +738,14 @@ impl View {
             if key == "delayed" {
                 tip.push_str(&format!(" · {}", self.t("ready")));
             }
-            if self.data["blocked"].is_string() && key != "TIME_KEPT" {
+            if self.data["blocked"].is_string() && key != "TIME_KEPT" && hold.is_none() {
                 tip.push_str(&format!(" · {}", self.schedule_label()));
             }
             tip.push_str(&format!(" · {day} {time}"));
-        } else if key == controller::TOO_LATE {
+        } else if matches!(key, controller::TOO_LATE | controller::WAITING_FOR_PREVIOUS) {
             tip.push_str(&format!(" · {}", self.late_hint()));
+        } else if key == "delayed" && self.current_removal() {
+            tip.push_str(&format!(" · {}", self.t("unlisted")));
         } else if self.previous_problem() && !self.busy {
             tip.push_str(&format!(" · {}", self.previous_hint()));
         }
@@ -967,11 +1069,13 @@ unsafe fn paint_client(hwnd: HWND, s: &View, dst: HDC, dirty: RECT, c: Colors) {
             txt(12, 81, 428, 26, &hint, 14, false, c.sub, DT_CENTER);
         }
         if s.showing_details() {
-            block(22, 250, 408, 1, c.line);
+            let top = s.detail_top();
+            let offset = s.detail_offset();
+            block(22, top - 1, 408, 1, c.line);
             let saved = SaveDC(dc);
-            IntersectClipRect(dc, 0, s.px(access::TOP), r.right, r.bottom);
+            IntersectClipRect(dc, 0, s.px(top), r.right, r.bottom);
             for (idx, (k, v)) in s.detail_rows().iter().enumerate() {
-                let y = 261 + idx as i32 * 25 - s.scroll;
+                let y = 261 + idx as i32 * 25 - offset;
                 if scheduled
                     && idx == 3
                     && let Some(hint) = next_step(s.l, key)
@@ -984,7 +1088,7 @@ unsafe fn paint_client(hwnd: HWND, s: &View, dst: HDC, dirty: RECT, c: Colors) {
                 txt(split, y, 426 - split, 24, v, 14, true, c.fg, DT_RIGHT);
             }
             if let Some(code) = s.detail_code() {
-                let y = 361 - s.scroll;
+                let y = 361 - offset;
                 txt(26, y, 142, 24, s.t("errorCode"), 14, false, c.sub, 0);
                 txt(172, y, 254, 24, code, 14, true, c.warn, DT_RIGHT);
             }
@@ -1109,24 +1213,28 @@ unsafe fn draw_control(d: &DRAWITEMSTRUCT, s: &View) {
     DeleteObject(bitmap);
     DeleteDC(dc);
 }
-unsafe fn resize(h: HWND, s: &View, fit_details: bool) {
+unsafe fn resize(h: HWND, s: &View, work: Option<RECT>) {
     if IsIconic(h) != 0 {
         return;
     }
     let mut r = s.rect(0, 0, W, s.height());
     AdjustWindowRectExForDpi(&mut r, STYLE, 0, 0, s.scale as _);
     let mut bounds: RECT = std::mem::zeroed();
-    GetWindowRect(h, &mut bounds);
-    let width = r.right - r.left;
-    let height = r.bottom - r.top;
-    if bounds.right - bounds.left == width && bounds.bottom - bounds.top == height {
+    if GetWindowRect(h, &mut bounds) == 0 {
         return;
     }
-    let mut y = bounds.top;
-    // Make room when opening Details, but preserve deliberate placement
-    // across DPI/monitor changes while the title bar is still reachable.
-    if fit_details && let Some(work) = access::work_area(h) {
-        y = y.min(work.bottom - height).max(work.top);
+    let width = r.right - r.left;
+    let height = r.bottom - r.top;
+    // A notification can reopen an already expanded window at the taskbar.
+    // Check its position even if the frame has exactly the requested size.
+    let y = work
+        .filter(|_| s.details && !s.setup)
+        .map_or(bounds.top, |area| access::fit_top(bounds.top, height, area));
+    if bounds.top == y
+        && bounds.right - bounds.left == width
+        && bounds.bottom - bounds.top == height
+    {
+        return;
     }
     SetWindowPos(
         h,
@@ -1148,22 +1256,48 @@ unsafe fn update_status(h: HWND, s: &View) {
     access::set_text(ctl, &s.spoken());
     InvalidateRect(ctl, null(), 0);
 }
-unsafe fn layout(h: HWND) {
-    layout_controls(h, false)
+// Restoring the window needs a full refresh and the same work-area fit as
+// opening Details. A passive refresh must preserve deliberate placement.
+enum Layout {
+    Refresh,
+    Fit,
+    Toggle,
+    Scroll,
 }
-unsafe fn layout_controls(h: HWND, details_only: bool) {
-    let room = access::room(h, view().scale);
-    edit(|v| {
-        v.room = room;
-        v.clamp_scroll();
-    });
-    let s = view();
-    resize(h, &s, details_only);
+unsafe fn layout(h: HWND) {
+    layout_controls(h, Layout::Refresh)
+}
+unsafe fn fit_window(h: HWND) {
+    layout_controls(h, Layout::Fit);
+    access::ensure_reachable(h);
+    access::reveal(h);
+}
+unsafe fn layout_controls(h: HWND, mode: Layout) {
+    let first = match mode {
+        Layout::Refresh | Layout::Fit => 1,
+        Layout::Toggle => 3,
+        Layout::Scroll => 4,
+    };
+    let scrolling = matches!(mode, Layout::Scroll);
+    let s = if scrolling {
+        view()
+    } else {
+        let work = access::work_area(h);
+        let scale = UI.with_borrow(|s| s.scale);
+        let room = work.map_or(0, |area| access::room_in(area, scale));
+        edit(|v| {
+            v.room = room;
+            v.clamp_scroll();
+        });
+        let s = view();
+        resize(h, &s, work.filter(|_| !matches!(mode, Layout::Refresh)));
+        s
+    };
     let y = if s.setup { 133 } else { 191 };
     let status = GetDlgItem(h, STATUS);
-    if details_only {
+    if matches!(mode, Layout::Toggle) {
         access::set_text(status, &s.spoken());
-    } else {
+    } else if !scrolling {
         let (x, y, w, ht) = if s.setup && s.runner_note().is_some() {
             (26, 5, 402, 73)
         } else if s.setup {
@@ -1206,31 +1340,32 @@ unsafe fn layout_controls(h: HWND, details_only: bool) {
             s.t(if s.details { "hide" } else { "details" }),
         ));
         if s.showing_details() {
-            let (tools, more) = (390 - s.scroll, 432 - s.scroll);
+            let offset = s.detail_offset();
+            let (tools, more) = (390 - offset, MORE_Y - offset);
             buttons.extend([
-                (4, 18, tools, 203, 39, s.t("doctor")),
-                (5, 231, tools, 203, 39, s.t("logs")),
-                (8, 12, more, 128, 39, s.t("guide")),
-                (6, 140, more, 148, 39, s.t("lang")),
-                (7, 288, more, 146, 39, s.t("remove")),
+                (4, 18, tools, 203, DETAIL_H, s.t("doctor")),
+                (5, 231, tools, 203, DETAIL_H, s.t("logs")),
+                (8, 12, more, 128, DETAIL_H, s.t("guide")),
+                (6, 140, more, 148, DETAIL_H, s.t("lang")),
+                (7, 288, more, 146, DETAIL_H, s.t("remove")),
             ]);
         }
     }
-    for i in 1..=LAST_BUTTON {
-        if details_only && i < 3 {
-            continue;
-        }
+    for i in first..=LAST_BUTTON {
         let ctl = GetDlgItem(h, i);
         if ctl.is_null() {
             continue;
         }
         let focused = GetFocus() == ctl;
         if let Some(&(_, x, y, w, ht, t)) = buttons.iter().find(|v| v.0 == i) {
-            access::set_text(ctl, t);
             MoveWindow(ctl, s.px(x), s.px(y), s.px(w), s.px(ht), 0);
             if i >= 4 && !s.setup {
                 access::clip(ctl, &s, y, w, ht);
             }
+            if scrolling {
+                continue;
+            }
+            access::set_text(ctl, t);
             let available = (!s.busy || matches!(i, 3 | 5 | 6 | 8))
                 && (i != 2 || s.setup || s.data["enabled"].is_boolean());
             EnableWindow(ctl, available as _);
@@ -1258,9 +1393,12 @@ unsafe fn layout_controls(h: HWND, details_only: bool) {
     }
     access::scrollbar(h, &s);
     access::restore(h);
-    if details_only {
-        InvalidateRect(GetDlgItem(h, 3), null(), 0);
-        let band = s.rect(0, COMPACT - 5, W, EXPANDED - COMPACT + 5);
+    if matches!(mode, Layout::Toggle | Layout::Scroll) {
+        if !scrolling {
+            InvalidateRect(GetDlgItem(h, 3), null(), 0);
+        }
+        let start = s.detail_top() - 2;
+        let band = s.rect(0, start, W, EXPANDED - start);
         RedrawWindow(
             h,
             &band,
@@ -1483,6 +1621,36 @@ unsafe fn worker(h: HWND, op: &'static str) {
 fn read_view() -> Value {
     controller::status().unwrap_or_else(|e| json!({"blocked":e}))
 }
+
+#[test]
+fn file_only_restore_shows_a_missing_or_disabled_reservation() {
+    for l in 0..5 {
+        for (state, code) in [
+            ("missing", "CONSUME_MISSING"),
+            ("disabled", "CONSUME_DISABLED"),
+        ] {
+            let mut s = View {
+                l,
+                setup: true,
+                data: json!({"ready":true,"runnerOnly":true,"repairRunner":true,
+                    "syncState":"disabled","consumeState":state}),
+                ..View::default()
+            };
+            assert_eq!(s.setup_hint(), tr(l, code));
+            assert_eq!(s.runner_note(), Some(tr(l, "runnerSyncDisabled")));
+            assert_eq!(s.primary(), tr(l, "restoreRunner"));
+            s.setup = false;
+            s.data = sample();
+            s.data["blocked"] = json!(code);
+            s.data["consumeState"] = json!(state);
+            assert!(!s.scheduled() && s.warning());
+            assert!(s.emphasized(2) && !s.emphasized(1));
+            assert_eq!(s.message(), (tr(l, code), tr(l, "checkReservation").into()));
+            assert!(!s.spoken().contains(&s.due().0));
+            assert!(s.tooltip().contains(tr(l, code)));
+        }
+    }
+}
 // The desktop shell starts around logon. Allow its first sync interval, without
 // restarting the grace period every time the user opens the manager.
 unsafe fn logon_grace(at: i64) -> i64 {
@@ -1510,10 +1678,12 @@ unsafe fn logon_grace(at: i64) -> i64 {
 }
 impl View {
     fn display_deadline(&self) -> Option<i64> {
-        let cutoff = if self.scheduled() {
+        let cutoff = if self.on() && !self.elapsed() && self.data["schedule"].is_object() {
             epoch(val(&self.data["schedule"], "cutoffAtUtc")).ok()
         } else if self.late() {
             epoch(val(&self.data, "reservationReasonExpiresAtUtc")).ok()
+        } else if self.on() && self.current_removal() {
+            self.result_expiry()
         } else {
             None
         };
@@ -1522,14 +1692,18 @@ impl View {
         cutoff.into_iter().chain(delay).min()
     }
     fn observe_at(&mut self, data: Value, at: i64) -> bool {
-        let changed = self.data != data;
-        let was_delayed = self.delayed();
-        let invalidated = self.as_of.is_none();
-        self.as_of = Some(at);
-        if changed {
+        let before = self.as_of.replace(at);
+        if self.data != data {
             self.observe(data);
+            return true;
         }
-        changed || invalidated || was_delayed != self.delayed()
+        // For an unchanged snapshot only time can change the display. Parse
+        // each deadline once and handle corrections in either direction.
+        let Some(before) = before else { return true };
+        let crossed = |end| (before < end) != (at < end);
+        before != at
+            && (self.delay_at().is_some_and(crossed)
+                || (self.removed() && self.result_expiry().is_some_and(crossed)))
     }
 }
 // One display timer for the earliest transition. No periodic polling or sync.
@@ -1562,16 +1736,14 @@ unsafe fn apply_update(h: HWND) {
         {
             refresh_tip(h);
         }
-        let notice = if tray_only(h) { new.notice(&s) } else { None };
-        update_tray(h, notice.map(|code| new.t(code)), notice);
+        update_tray(h, &s, &new, TrayEvent::Update);
         layout(h)
     }
     cutoff_timer(h);
 }
 unsafe fn show(h: HWND) {
     ShowWindow(h, SW_RESTORE);
-    layout(h);
-    access::ensure_reachable(h);
+    fit_window(h);
     SetForegroundWindow(h);
     refresh();
 }
@@ -1619,7 +1791,7 @@ unsafe fn toggle(h: HWND) {
             current: from,
         });
     });
-    layout_controls(h, true);
+    layout_controls(h, Layout::Toggle);
 }
 unsafe fn stop_slide(h: HWND) {
     if UI.with_borrow_mut(|v| v.slide.take().is_some()) {
@@ -1632,13 +1804,13 @@ unsafe fn slide_tick(h: HWND) {
     let ms = slide.start.elapsed().as_millis();
     if ms >= SLIDE_MS || IsIconic(h) != 0 || IsWindowVisible(h) == 0 {
         stop_slide(h);
-        layout_controls(h, true);
+        layout_controls(h, Layout::Toggle);
         return;
     }
     let current = slide.position(s.target(), ms);
     if current != slide.current {
         edit(|v| v.slide = Some(Slide { current, ..slide }));
-        resize(h, &view(), true);
+        resize(h, &view(), access::work_area(h));
         // Flush only the newly exposed client region before the next DWM frame.
         RedrawWindow(
             h,
@@ -1772,7 +1944,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
                 && UI.with_borrow(|s| s.slide.is_some())
             {
                 stop_slide(h);
-                layout_controls(h, true);
+                layout_controls(h, Layout::Toggle);
             }
             if UI.with_borrow(|s| s.progress.is_some()) {
                 let visible = if msg == WM_SHOWWINDOW {
@@ -1800,8 +1972,13 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
         WM_SETFOCUS => access::restore(h),
         WM_VSCROLL if l != 0 => access::on_scroll(h, w),
         WM_MOUSEWHEEL => access::on_wheel(h, w),
-        WM_EXITSIZEMOVE | WM_DISPLAYCHANGE => {
+        WM_EXITSIZEMOVE => {
             access::refit(h);
+            return DefWindowProcW(h, msg, w, l);
+        }
+        WM_DISPLAYCHANGE => {
+            stop_slide(h);
+            fit_window(h);
             return DefWindowProcW(h, msg, w, l);
         }
         WM_POWERBROADCAST if w == PBT_APMRESUMEAUTOMATIC as usize => {
@@ -1839,9 +2016,10 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
             edit(|v| v.l = language(v.pref));
             frame(h);
             refresh_tip(h);
-            layout(h);
             if msg == WM_SETTINGCHANGE && w == SPI_SETWORKAREA as usize {
-                access::ensure_reachable(h);
+                fit_window(h);
+            } else {
+                layout(h);
             }
         }
         WM_DPICHANGED if l != 0 => {
@@ -1859,9 +2037,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
             );
             frame(h);
             refresh_tip(h);
-            layout(h);
-            access::ensure_reachable(h);
-            access::reveal(h)
+            fit_window(h)
         }
         WM_SYSCOMMAND if w & 0xfff0 == SC_MINIMIZE as usize => {
             access::remember(h);
@@ -1869,8 +2045,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
         }
         WM_SYSCOMMAND if w & 0xfff0 == SC_RESTORE as usize => {
             let result = DefWindowProcW(h, msg, w, l);
-            layout(h);
-            access::ensure_reachable(h);
+            fit_window(h);
             return result;
         }
         WM_COMMAND => {
@@ -1961,18 +2136,18 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
                         };
                     });
                 } else {
-                    let was_pending = view().cleanup_pending();
+                    let old = view();
                     let error = r.err();
                     edit(|v| {
                         v.as_of = Some(now());
                         v.complete_command(op, error, data);
                     });
-                    if was_pending || view().cleanup_pending() {
+                    let new = view();
+                    if old.cleanup_pending() || new.cleanup_pending() {
                         refresh_tip(h);
                     }
                     cutoff_timer(h);
-                    let notice = view().command_notice(tray_only(h));
-                    update_tray(h, notice.as_deref(), error);
+                    update_tray(h, &old, &new, TrayEvent::Command);
                     // Catch external changes that overlapped the command.
                     refresh();
                 }
@@ -1988,8 +2163,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
                 // Neither add nor modify worked. Leave a way back without
                 // taking focus from the app the user is working in.
                 ShowWindow(h, SW_SHOWNOACTIVATE);
-                layout(h);
-                access::ensure_reachable(h);
+                fit_window(h);
                 refresh();
             }
         }
@@ -2208,10 +2382,11 @@ pub fn run(preview: bool) -> R<()> {
             if matches!(msg.message, WM_LBUTTONDOWN | WM_RBUTTONDOWN) {
                 focus_cue(h, false)
             }
-            if msg.message == WM_KEYDOWN && msg.wParam == VK_TAB as usize {
+            if msg.message == WM_KEYDOWN && matches!(msg.wParam as u16, VK_TAB | VK_PRIOR | VK_NEXT)
+            {
                 if UI.with_borrow(|v| v.slide.is_some()) {
                     stop_slide(h);
-                    layout_controls(h, true);
+                    layout_controls(h, Layout::Toggle);
                 }
                 focus_cue(h, true)
             }

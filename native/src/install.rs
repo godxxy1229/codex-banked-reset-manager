@@ -14,8 +14,10 @@ use uuid::Uuid;
 
 mod recovery;
 mod runner;
+mod status;
 pub use recovery::{check_recovery, recover, recover_settings};
 use runner::Repair;
+pub(crate) use status::with_task_status;
 
 /// The scheduler and shell calls of an installation. Tests keep them in memory.
 trait Scheduler {
@@ -47,14 +49,23 @@ impl Scheduler for Tasks {
     }
 }
 
-/// The periodic sync task of a verified installation. A cleanup tool or the user
-/// may have disabled or deleted it. Setup can repair both. Every other
-/// difference is an error.
+/// A task that passed validation, or whose absence was confirmed. Only
+/// ManagerSync can be repaired by setup. File restoration changes neither task.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum SyncTask {
+enum TaskState {
     Ready,
     Disabled,
     Missing,
+}
+
+impl TaskState {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Ready => "ready",
+            Self::Disabled => "disabled",
+            Self::Missing => "missing",
+        }
+    }
 }
 
 fn find<'a>(list: &'a [Task], name: &str) -> Option<&'a Task> {
@@ -109,9 +120,20 @@ fn copy(src: &Path, dst: &Path) -> R<()> {
 /// Saves the listed tasks as they are. A missing task is recorded as null and a
 /// disabled one keeps its switch, so restoring brings back the same state.
 fn backup(list: &[Task], j: Option<&Job>) -> R<Value> {
+    write_snapshot(list, j, None)
+}
+
+fn write_snapshot(list: &[Task], j: Option<&Job>, update: Option<(&Value, &str)>) -> R<Value> {
     let dir = root()?.join("backups").join(Uuid::new_v4().to_string());
     fs::create_dir_all(&dir).map_err(|_| "BACKUP")?;
     let mut data = json!({"format":2,"dir":dir,"tasks":[],"files":[]});
+    // Bind both ends before changing any task. A runner filename, live
+    // manifest or checksum alongside a backup cannot authorize a new target.
+    if let Some((p, sha)) = update {
+        data["format"] = json!(3);
+        data["previousNativeSha256"] = json!(runner::previous_sha(p));
+        data["targetNativeSha256"] = json!(sha);
+    }
     let mut paths = vec![policy()?, shortcut()?];
     let mut names = vec![SYNC];
     if let Some(job) = j {
@@ -211,12 +233,12 @@ fn previous() -> R<Value> {
         Ok(blank())
     }
 }
-fn verify_sync(sync: &Task, native: Option<&Path>) -> R<SyncTask> {
+fn verify_sync(sync: &Task, native: Option<&Path>) -> R<TaskState> {
     check(!sync.running, "BUSY")?;
     let state = if sync.enabled {
-        SyncTask::Ready
+        TaskState::Ready
     } else {
-        SyncTask::Disabled
+        TaskState::Disabled
     };
     let sync = sync.switched_on()?;
     if let Some(bin) = native {
@@ -234,22 +256,22 @@ fn verify_sync(sync: &Task, native: Option<&Path>) -> R<SyncTask> {
     sync.verify(&exe()?, None, Some(&script))?;
     Ok(state)
 }
-fn sync_task(list: &[Task], p: &Value) -> R<SyncTask> {
+fn sync_task(list: &[Task], p: &Value) -> R<TaskState> {
     installed_tasks(list, p).map(|(sync, _)| sync)
 }
 
-fn installed_tasks(list: &[Task], p: &Value) -> R<(SyncTask, Option<PathBuf>)> {
+fn installed_tasks(list: &[Task], p: &Value) -> R<(TaskState, Option<PathBuf>)> {
     let sync = find(list, SYNC);
     if !policy()?.try_exists().map_err(|_| "READ")? {
         check(sync.is_none(), "EXTRA_TASK")?;
-        return Ok((SyncTask::Missing, None));
+        return Ok((TaskState::Missing, None));
     }
     if sync.is_none() && p["uninstalled"] == true {
         check(
             p["enabled"] == false && p["currentJob"].is_null(),
             "MISSING_TASK",
         )?;
-        return Ok((SyncTask::Missing, None));
+        return Ok((TaskState::Missing, None));
     }
     if p["schemaVersion"] == 1 {
         // A Python policy has no runner binding without the sync task.
@@ -258,11 +280,11 @@ fn installed_tasks(list: &[Task], p: &Value) -> R<(SyncTask, Option<PathBuf>)> {
     let bin = binding(p)?;
     let state = match sync {
         Some(task) => verify_sync(task, Some(&bin))?,
-        None => SyncTask::Missing,
+        None => TaskState::Missing,
     };
     Ok((state, Some(bin)))
 }
-fn verify_existing(list: &[Task], p: &Value, j: Option<&Job>) -> R<SyncTask> {
+fn verify_existing(list: &[Task], p: &Value, j: Option<&Job>) -> R<TaskState> {
     inventory_of(list, j)?;
     let (sync, bin) = installed_tasks(list, p)?;
     if let Some(j) = j {
@@ -292,10 +314,10 @@ fn verify_job(list: &[Task], p: &Value, j: &Job, bin: Option<&Path>) -> R<()> {
 /// Whether the recorded error no longer applies once the account, CLI, clock and
 /// tasks have been checked again. Setup repairs a missing folder, a missing
 /// sync task or a verified disabled sync task. Other task errors stay.
-fn resolved(blocked: &Value, sync: SyncTask) -> bool {
+fn resolved(blocked: &Value, sync: TaskState) -> bool {
     match blocked["code"].as_str() {
-        Some("MISSING_TASK" | "NOT_INSTALLED") => sync == SyncTask::Missing,
-        Some("TASK_ACTION") => sync == SyncTask::Disabled,
+        Some("MISSING_TASK" | "NOT_INSTALLED") => sync == TaskState::Missing,
+        Some("TASK_ACTION") => sync == TaskState::Disabled,
         Some(code) => crate::guard::transient_sync_error(code),
         None => blocked.is_null(),
     }
@@ -303,14 +325,14 @@ fn resolved(blocked: &Value, sync: SyncTask) -> bool {
 /// Accepts an installation that can be moved to this runner, together with its
 /// reservation. The caller has verified the account, CLI and clock. Automatic
 /// use stays on or off as it was.
-fn admit(list: &[Task], p: &mut Value, job: Option<&Job>, in_time: bool) -> R<SyncTask> {
+fn admit(list: &[Task], p: &mut Value, job: Option<&Job>, in_time: bool) -> R<TaskState> {
     inventory_of(list, job)?;
     let (sync, bin) = installed_tasks(list, p)?;
     let clear = resolved(&p["blocked"], sync);
     if let Some(j) = job {
         // Without a working sync task nothing would ever retire this reservation,
         // so waiting does not help. A pause in the installed app does.
-        let code = if sync == SyncTask::Ready {
+        let code = if sync == TaskState::Ready {
             "NOT_MIGRATABLE"
         } else {
             "PAUSE_FIRST"
@@ -329,7 +351,7 @@ fn admit(list: &[Task], p: &mut Value, job: Option<&Job>, in_time: bool) -> R<Sy
         )?;
         // Setup must never synthesize a lost reservation. Only an explicit
         // pause can establish absence and retire the pre-dispatch job.
-        if sync == SyncTask::Missing && find(list, &j.name).is_none() {
+        if sync == TaskState::Missing && find(list, &j.name).is_none() {
             return Err("PAUSE_FIRST");
         }
         verify_job(list, p, j, bin.as_deref())?;
@@ -346,6 +368,13 @@ struct Found<'a> {
     time: &'static str,
     at: &'a dyn Fn() -> R<i64>,
 }
+
+fn migrate_job(data: &mut Value, p: &Value) {
+    data["schemaVersion"] = json!(4);
+    data["nativeSha256"] = p["nativeSha256"].clone();
+    data["runtime"] = p["approvedCli"].clone();
+}
+
 /// Moves an admitted installation to bin. A failure restores the listed tasks
 /// and all files, including a sync task that was missing or disabled.
 fn switch(
@@ -358,8 +387,11 @@ fn switch(
 ) -> R<()> {
     let sha = hash(bin)?;
     check(runtime(&sha)? == bin, "BINARY")?;
+    // Every published migration marker must have its recovery copies, even
+    // if the target disappears before the first task change.
     runner::preserve_previous(&p, &sha)?;
-    let snap = backup(list, job.as_ref())?;
+    runner::preserve_current(&sha)?;
+    let snap = write_snapshot(list, job.as_ref(), Some((&p, &sha)))?;
     let change = (|| {
         p["nativeSha256"] = json!(sha);
         p["schemaVersion"] = json!(2);
@@ -369,9 +401,7 @@ fn switch(
         p["uninstalled"] = json!(false);
         if let Some(ref mut j) = job {
             tasks.disable(&j.name)?;
-            j.data["schemaVersion"] = json!(4);
-            j.data["nativeSha256"] = p["nativeSha256"].clone();
-            j.data["runtime"] = p["approvedCli"].clone();
+            migrate_job(&mut j.data, &p);
             j.bind(&mut p);
             j.save()?;
             tasks.register(&j.name, &xml(bin, Some((&j.path, j.t)))?)?;
@@ -393,7 +423,6 @@ fn switch(
             .ok_or("MISSING_TASK")?
             .verify(bin, None, None)?;
         inventory_of(&list, Job::from(&stored)?.as_ref())?;
-        runner::preserve_current(&sha)?;
         finish()
     })();
     if let Err(code) = change {
@@ -484,9 +513,9 @@ fn install(apply: bool, preview: Option<bool>) -> R<Value> {
     let sync = admit(&list, &mut p, job.as_ref(), in_time)?;
     if existing && p["uninstalled"] != true {
         result["repair"] = match sync {
-            SyncTask::Ready => Value::Null,
-            SyncTask::Disabled => json!("disabled"),
-            SyncTask::Missing => json!("missing"),
+            TaskState::Ready => Value::Null,
+            TaskState::Disabled => json!("disabled"),
+            TaskState::Missing => json!("missing"),
         };
     }
     if let Some(ref j) = job {
@@ -533,7 +562,7 @@ fn remove(tasks: &impl Scheduler, mut p: Value) -> R<()> {
     let sync = verify_existing(&list, &p, None)?;
     let snap = backup(&list, None)?;
     let change = (|| {
-        if sync != SyncTask::Missing {
+        if sync != TaskState::Missing {
             tasks.delete(SYNC)?;
         }
         let link = shortcut()?;

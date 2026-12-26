@@ -1,7 +1,7 @@
 """Linux setup when the Python pinned by an installation is gone or changed.
 
 Every test works in a temporary directory with stand-in interpreters and a fake
-systemctl. Setup, the manager's pause and the guard's disarm run the project's
+systemctl. Setup, the manager's bootstrap and the guard's disarm run the project's
 real code. Nothing contacts Codex, npm, the network or a real user manager.
 
 One extra test runs only with RUN_SYSTEMD_SESSION_TESTS=1 on native Linux. It
@@ -53,6 +53,7 @@ class FakeSystemd:
         self.active: set[str] = set()
         self.services: dict[str, tuple[str, str]] = {}
         self.drop_ins: dict[str, str] = {}
+        self.reload_needed: set[str] = set()
         self.failing: set[tuple[str, str]] = set()
         self.calls: list[tuple[str, ...]] = []
 
@@ -64,17 +65,22 @@ class FakeSystemd:
             code = 1
         elif verb == "is-enabled":
             code = int(name not in self.enabled)
+            output = "disabled" if code else "enabled"
         elif verb == "is-active":
-            code = int(name not in self.active)
+            code = 0 if name in self.active else 3
+            output = "inactive" if code else "active"
         elif verb == "show":
-            state, pid = self.services.get(name, ("inactive", "0"))
+            state, pid = self.services.get(name, ("active" if name in self.active else "inactive", "0"))
             values = {
+                "Id": name,
                 "ActiveState": state,
                 "MainPID": pid,
                 "LoadState": "loaded",
                 "FragmentPath": str(self.unit_dir / name),
                 "DropInPaths": self.drop_ins.get(name, ""),
-                "NeedDaemonReload": "no",
+                "NeedDaemonReload": "yes" if name in self.reload_needed else "no",
+                "UnitFileState": ("enabled" if name in self.enabled else
+                                  "disabled" if name.endswith(".timer") else "static"),
             }
             wanted = [item.split("=", 1)[1] for item in arguments if item.startswith("--property=")]
             output = "\n".join(
@@ -88,11 +94,17 @@ class FakeSystemd:
             self.active.add(name)
         elif verb == "stop":
             self.active.discard(name)
-        elif verb != "daemon-reload":
+        elif verb == "daemon-reload":
+            self.reload_needed.clear()
+        else:
             raise AssertionError(f"unexpected systemctl call: {arguments}")
         if check and code:
             raise installer.InstallError("command failed: systemctl")
         return types.SimpleNamespace(returncode=code, stdout=output, stderr="")
+
+    def show(self, name, properties):
+        output = self("show", *(f"--property={key}" for key in properties), name).stdout
+        return dict(line.split("=", 1) for line in output.splitlines())
 
 
 class PythonRecoveryCase(unittest.TestCase):
@@ -109,7 +121,7 @@ class PythonRecoveryCase(unittest.TestCase):
             state=root / "state",
             logs=root / "logs",
             unit_dir=self.base / "units",
-            wrapper=self.base / "bin" / "codex-reset-manager",
+            wrapper=self.base / ".local" / "bin" / "codex-reset-manager",
         )
         for directory in (
             self.layout.runners,
@@ -129,6 +141,7 @@ class PythonRecoveryCase(unittest.TestCase):
         self.probes: dict[Path, object] = {}
         self.systemd = FakeSystemd(self.layout.unit_dir)
         self.manager_calls: list[tuple[installer.RuntimeFiles, tuple[str, ...]]] = []
+        self.guard_calls: list[tuple[installer.RuntimeFiles, tuple[str, ...]]] = []
         self.notes = ""
 
         trusted = {
@@ -148,6 +161,7 @@ class PythonRecoveryCase(unittest.TestCase):
             "_validate_full_cli_trust_pinned": lambda *_arguments: trusted,
             "_systemctl": self.systemd,
             "_invoke_manager": self.run_manager,
+            "_invoke_guard_cli": self.run_guard,
             "_python_probe": self.probe,
         }
         if os.name == "nt":
@@ -182,18 +196,31 @@ class PythonRecoveryCase(unittest.TestCase):
             with (
                 mock.patch.object(manager.sys, "platform", "linux"),
                 mock.patch.object(guard, "_is_linux", return_value=True),
+                mock.patch.object(Path, "home", return_value=self.base),
+                mock.patch.object(guard, "_systemd_user_unit_directory", return_value=self.layout.unit_dir),
+                mock.patch.object(guard, "_systemd_show", self.systemd.show),
+                mock.patch.object(guard, "_systemd_query", return_value=""),
+                mock.patch.object(guard, "_secure_systemd_unit_directory"),
+                mock.patch.object(guard, "_secure_systemd_unit_file"),
+                mock.patch.object(guard, "_validate_safe_linux_path"),
                 mock.patch.object(
                     guard, "_systemctl_user", lambda words: self.systemd(*words, check=False)
                 ),
             ):
                 try:
-                    if tuple(arguments) == ("pause",):
-                        controller.pause()
-                    else:
-                        self.assertEqual(arguments, ["status", "--json", "--install-bootstrap"])
-                        controller.install_bootstrap()
+                    self.assertEqual(arguments, ["status", "--json", "--install-bootstrap"])
+                    controller.install_bootstrap()
                 except manager.ManagerError as error:
                     raise installer.InstallError(f"command failed: {error.code}") from error
+
+    def run_guard(self, runtime, arguments, *, env):
+        self.guard_calls.append((runtime, tuple(arguments)))
+        self.assertEqual(arguments, ["disarm", "--manifest", str(self.manifest)])
+        self.assertEqual(env, installer._manager_environment(self.layout, runtime))
+        guard = installer._load_module(runtime.guard, f"disarm_{uuid.uuid4().hex}")
+        with (mock.patch.object(guard, "_is_linux", return_value=True),
+              mock.patch.object(guard, "_systemctl_user", lambda words: self.systemd(*words, check=False))):
+            guard._disarm(self.manifest)
 
     def setup(self, *options: str, python: Path | None = None) -> dict[str, object]:
         args = installer._build_parser().parse_args(
@@ -210,10 +237,12 @@ class PythonRecoveryCase(unittest.TestCase):
         """Run setup, require a refusal that changed nothing, return its text."""
         before = self.observed()
         calls = len(self.manager_calls)
+        guards = len(self.guard_calls)
         with self.assertRaises(installer.InstallError) as caught:
             self.setup(*options)
         self.assertEqual(self.observed(), before)
         self.assertEqual(self.manager_calls[calls:], [])
+        self.assertEqual(self.guard_calls[guards:], [])
         return str(caught.exception)
 
     def observed(self) -> object:
@@ -362,13 +391,13 @@ class ReservationTests(PythonRecoveryCase):
 
                 self.assertEqual(result["automaticUse"], "paused")
                 self.assertIn("ended as DISARMED", self.notes)
-                # The installed manager paused first, started by the new Python.
-                runtime, arguments = self.manager_calls[0]
-                self.assertEqual(arguments, ("pause",))
+                # Only the verified guard may disarm this exact reservation.
+                [(runtime, arguments)] = self.guard_calls
+                self.assertEqual(arguments, ("disarm", "--manifest", str(self.manifest)))
                 self.assertEqual(str(runtime.manager), old_manager)
                 self.assertEqual(str(runtime.guard), self.old_policy["runtimeGuard"])
                 self.assertEqual(runtime.python, self.new_python)
-                self.assertEqual([call[1][0] for call in self.manager_calls], ["pause", "status"])
+                self.assertEqual([call[1][0] for call in self.manager_calls], ["status"])
                 # The old reservation is closed, kept as a record and not replaced.
                 manifest = json.loads(self.manifest.read_text(encoding="utf-8"))
                 self.assertEqual((manifest["state"], manifest["armed"]), ("DISARMED", False))
@@ -379,6 +408,7 @@ class ReservationTests(PythonRecoveryCase):
                 # Automatic use stays off, and the installation works again.
                 policy = self.policy()
                 self.assertIs(policy["enabled"], False)
+                self.assertEqual(policy["lastResult"]["state"], "DISARMED")
                 self.assertEqual(policy["accountEmailSha256"], ACCOUNT)
                 self.assert_uses_python(self.new_python)
                 self.assertIn(installer.MANAGER_TIMER, self.systemd.enabled)
@@ -386,6 +416,7 @@ class ReservationTests(PythonRecoveryCase):
                 # Repeating the command is harmless.
                 self.manager_calls.clear()
                 self.assertEqual(self.setup(FLAG)["automaticUse"], "paused")
+                self.assertEqual(len(self.guard_calls), 1)
                 self.assertEqual([call[1][0] for call in self.manager_calls], ["status"])
 
     def test_working_python_keeps_its_reservation(self) -> None:
@@ -466,6 +497,8 @@ class ReservationTests(PythonRecoveryCase):
                 lambda: self.change_policy(accountEmailSha256="b" * 64), "account or current"),
             "no account": (
                 lambda: self.change_policy(accountEmailSha256=None), "account or current"),
+            "uncommitted job": (
+                lambda: self.change_policy(currentJob=None), "account or current"),
             "another current job": (
                 lambda: self.change_policy(
                     currentJob={"jobId": str(uuid.uuid4()), "manifestPath": str(self.manifest)}),
@@ -548,7 +581,7 @@ class ReservationTests(PythonRecoveryCase):
         self.assertEqual([call[1][0] for call in self.manager_calls], ["status"])
 
     def test_unconfirmed_cancellation_stops_before_installing(self) -> None:
-        for label in ("timer stays enabled", "manager fails"):
+        for label in ("timer stays enabled", "guard fails"):
             with self.subTest(label):
                 self.setUp()
                 self.install_with_old_python()
@@ -561,9 +594,9 @@ class ReservationTests(PythonRecoveryCase):
                 ]
                 before = [path.read_bytes() for path in kept]
                 failure = contextlib.nullcontext()
-                if label == "manager fails":
+                if label == "guard fails":
                     failure = mock.patch.object(
-                        installer, "_invoke_manager",
+                        installer, "_invoke_guard_cli",
                         side_effect=installer.InstallError("command failed: DISARM_FAILED"),
                     )
                 else:
@@ -591,6 +624,113 @@ class ReservationTests(PythonRecoveryCase):
         self.systemd.failing.clear()
         self.assertEqual(self.setup()["automaticUse"], "paused")
         self.assert_uses_python(self.new_python)
+
+    def fail_timer_disable(self) -> bytes:
+        self.install_with_old_python(older_release=True)
+        self.reserve()
+        self.remove_old_python()
+        self.systemd.failing.add(("disable", self.timer))
+        with self.assertRaisesRegex(installer.InstallError, "could not be confirmed"):
+            self.setup(FLAG)
+        cancelled = self.manifest.read_bytes()
+        self.assertEqual(json.loads(cancelled)["state"], "DISARMED")
+        self.assertIn(self.timer, self.systemd.active)
+        self.assertIs(self.policy()["enabled"], False)
+        self.assert_uses_python(self.old_python)
+        self.systemd.failing.clear()
+        return cancelled
+
+    def test_retry_finishes_disabling_the_same_disarmed_timer(self) -> None:
+        cancelled = self.fail_timer_disable()
+        self.assertIn(FLAG, self.refused())
+        self.assertEqual(self.setup(FLAG)["automaticUse"], "paused")
+        self.assertNotIn(self.timer, self.systemd.active | self.systemd.enabled)
+        self.assertEqual(self.manifest.read_bytes(), cancelled)
+        self.assertEqual(len(self.guard_calls), 1)
+        self.assert_uses_python(self.new_python)
+
+    def test_old_disarm_without_installer_record_can_also_finish(self) -> None:
+        cancelled = self.fail_timer_disable()
+        (self.layout.state / "python-replacement.json").unlink()
+        self.refused()
+        self.assertEqual(self.setup(FLAG)["automaticUse"], "paused")
+        self.assertNotIn(self.timer, self.systemd.active | self.systemd.enabled)
+        self.assertEqual(self.manifest.read_bytes(), cancelled)
+
+    def test_retry_never_cancels_a_different_job(self) -> None:
+        cancelled = self.fail_timer_disable()
+        old_manifest, old_timer = self.manifest, self.timer
+        self.reserve()
+        self.systemd.calls.clear()
+        self.refused(FLAG)
+        self.assertTrue({self.timer, old_timer} <= self.systemd.active)
+        self.assertEqual(old_manifest.read_bytes(), cancelled)
+        self.assertNotIn("disable", [call[0] for call in self.systemd.calls])
+        self.assertFalse(self.manifest.with_suffix(".json.cancel").exists())
+        self.assertIs(self.policy()["enabled"], True)
+
+    def test_retry_rejects_changed_evidence_and_a_running_service(self) -> None:
+        self.fail_timer_disable()
+        self.systemd.services[self.service] = ("activating", "321")
+        self.assertIn("has not stopped", self.refused(FLAG))
+        self.systemd.services.clear()
+        self.systemd.drop_ins[self.timer] = "/tmp/override.conf"
+        self.assertIn("contract differs", self.refused(FLAG))
+        self.systemd.drop_ins.clear()
+        marker = self.manifest.with_suffix(".json.cancel")
+        marker.write_text(json.dumps({"jobId": str(uuid.uuid4())}), encoding="utf-8")
+        self.assertIn("different job", self.refused(FLAG))
+
+    def test_guard_interruption_after_disarm_resumes_without_rewriting_result(self) -> None:
+        self.install_with_old_python()
+        self.reserve()
+        self.remove_old_python()
+
+        def interrupt(*args, **kwargs):
+            self.run_guard(*args, **kwargs)
+            raise KeyboardInterrupt
+
+        with (mock.patch.object(installer, "_invoke_guard_cli", interrupt),
+              self.assertRaises(KeyboardInterrupt)):
+            self.setup(FLAG)
+        before = self.manifest.read_bytes()
+        self.assertIs(self.policy()["enabled"], False)
+        self.assertEqual(self.setup(FLAG)["automaticUse"], "paused")
+        self.assertEqual(len(self.guard_calls), 1)
+        self.assertEqual(self.manifest.read_bytes(), before)
+
+    def test_job_change_during_planning_preserves_both_jobs(self) -> None:
+        self.install_with_old_python()
+        self.reserve()
+        old = self.manifest
+        self.remove_old_python()
+        plan = installer._plan_python_recovery
+
+        def replace(*args):
+            result = plan(*args)
+            self.reserve()
+            return result
+
+        with (mock.patch.object(installer, "_plan_python_recovery", replace),
+              self.assertRaisesRegex(installer.InstallError, "changed before cancellation")):
+            self.setup(FLAG)
+        self.assertEqual(self.policy()["currentJob"]["manifestPath"], str(self.manifest))
+        self.assertIs(self.policy()["enabled"], True)
+        for path in (old, self.manifest):
+            self.assertFalse(path.with_suffix(".json.cancel").exists())
+        self.assertFalse(self.guard_calls)
+        self.assertNotIn("disable", [call[0] for call in self.systemd.calls])
+
+    def test_active_service_or_changed_timer_prevents_disarm(self) -> None:
+        self.install_with_old_python()
+        self.reserve()
+        self.remove_old_python()
+        self.systemd.drop_ins[self.service] = "override"
+        self.refused(FLAG)
+        self.systemd.drop_ins.clear()
+        timer = self.layout.unit_dir / self.timer
+        timer.write_bytes(timer.read_bytes().replace(b"Persistent=true", b"Persistent=false"))
+        self.assertIn("timer definition changed", self.refused(FLAG))
 
 
 class NoReservationTests(PythonRecoveryCase):
@@ -670,7 +810,7 @@ class InstalledProcessTests(PythonRecoveryCase):
     """Start the installed manager as a process with the Python running this test."""
 
     def test_new_python_process_pauses_and_bootstraps(self) -> None:
-        # The manager searches the npm directory first, so this stub answers its
+        # The guard searches the npm directory first, so this stub answers its
         # systemctl calls. The real user manager is never contacted.
         log = self.base / "systemctl.log"
         stub = self.npm.with_name("systemctl")
@@ -691,14 +831,15 @@ class InstalledProcessTests(PythonRecoveryCase):
                 env=installer._manager_environment(layout, runtime),
                 check=check,
             )
-            if arguments == ["pause"]:
-                self.assertEqual(
-                    log.read_text(encoding="utf-8"), f"--user disable --now {self.timer}\n"
-                )
-                self.systemd("disable", "--now", self.timer)
             return completed
 
-        with mock.patch.object(installer, "_invoke_manager", start):
+        def disarm(runtime, arguments, *, env):
+            installer._run([runtime.python, "-I", runtime.guard, *arguments], timeout=60, env=env)
+            self.assertEqual(log.read_text(encoding="utf-8"), f"--user disable --now {self.timer}\n")
+            self.systemd("disable", "--now", self.timer)
+
+        with (mock.patch.object(installer, "_invoke_manager", start),
+              mock.patch.object(installer, "_invoke_guard_cli", disarm)):
             result = self.setup(FLAG)
         self.assertEqual(result["automaticUse"], "paused")
         self.assertIn("ended as DISARMED", self.notes)

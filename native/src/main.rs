@@ -36,12 +36,12 @@ fn command(args: &[&str], notify: &dyn Fn(controller::Stage)) -> R<Value> {
         ["pause"] => controller::pause()?,
         ["sync", "--scheduled"] => controller::sync(false, notify)?,
         ["status"] | ["status", "--json"] => return controller::status(),
-        ["doctor"] => return controller::doctor(),
+        ["doctor"] => return controller::diagnose(false),
         ["check"] => {
             if model::load()?["enabled"] == true {
                 controller::sync(false, notify)?
             } else {
-                return controller::doctor();
+                return controller::diagnose(true);
             }
         }
         ["run", "--manifest", p] => guard::run(p.as_ref(), false)?,

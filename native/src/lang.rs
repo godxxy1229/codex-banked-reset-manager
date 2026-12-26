@@ -44,11 +44,11 @@ pub fn language(n: usize) -> usize {
 pub fn tr(l: usize, k: &str) -> &'static str {
     let row = match k {
         "pausedHint" => [
-            "Your resets stay in your account.",
-            "초기화 항목은 계정에 그대로 남아 있습니다.",
-            "リセットはアカウントに残ります。",
-            "重置次数将保留在账户中。",
-            "重設次數將保留在帳戶中。",
+            "No new reset requests will be sent.",
+            "새 사용 요청을 보내지 않습니다.",
+            "新たなリセット使用リクエストは送信しません。",
+            "不会发送新的重置请求。",
+            "不會傳送新的重設請求。",
         ],
         "resumeHint" => [
             "When on, tries 5 min before expiry",
@@ -135,6 +135,13 @@ pub fn tr(l: usize, k: &str) -> &'static str {
             "检查账号和重置，不会使用重置。(F5)",
             "檢查帳號和重設，不會使用重設。(F5)",
         ],
+        "WAITING_FOR_PREVIOUS" => [
+            "Waiting for previous expiry",
+            "이전 항목 만료 대기 중",
+            "前の項目の期限切れを待機中",
+            "正在等待上一项到期",
+            "正在等待上一項到期",
+        ],
         "INSUFFICIENT_LEAD_TIME" => [
             "Too late to schedule",
             "예약할 시간이 부족합니다",
@@ -179,6 +186,13 @@ pub fn tr(l: usize, k: &str) -> &'static str {
         ],
         "off" => ["Paused", "일시정지", "一時停止中", "已暂停", "已暫停"],
         "onHold" => ["On hold", "실행 보류", "実行保留中", "暂缓执行", "暫緩執行"],
+        "accountCheck" => [
+            "Check account",
+            "계정 확인 필요",
+            "アカウントを確認",
+            "请检查账户",
+            "請檢查帳戶",
+        ],
         "kept" => [
             "Reservation kept",
             "기존 예약 유지",
@@ -662,6 +676,27 @@ pub fn tr(l: usize, k: &str) -> &'static str {
             "如果已开启自动使用，现有预约可能会执行。",
             "若已開啟自動使用，現有預約可能會執行。",
         ],
+        "CONSUME_MISSING" => [
+            "Check reservation · reset task missing",
+            "예약 확인 필요 · 사용 작업 누락",
+            "予約の確認が必要です・使用タスクなし",
+            "请检查预约 · 缺少使用任务",
+            "請檢查預約 · 缺少使用工作",
+        ],
+        "CONSUME_DISABLED" => [
+            "Check reservation · reset task disabled",
+            "예약 확인 필요 · 사용 작업 꺼짐",
+            "予約の確認が必要です・使用タスクが無効",
+            "请检查预约 · 使用任务已禁用",
+            "請檢查預約 · 使用工作已停用",
+        ],
+        "checkReservation" => [
+            "Pause automatic use, then check setup.",
+            "자동 사용을 일시정지한 뒤 설치 상태를 확인하세요.",
+            "自動使用を一時停止し、インストール状態を確認してください。",
+            "请暂停自动使用，然后检查安装状态。",
+            "請暫停自動使用，然後檢查安裝狀態。",
+        ],
         "runnerNoSync" => [
             "File only. No sync or task changes during repair.",
             "파일만 복원하며 동기화하거나 작업을 변경하지 않습니다.",
@@ -948,6 +983,7 @@ pub fn next_step(l: usize, code: &str) -> Option<&'static str> {
         "RESTORE_CHANGED" => Some(tr(l, "retry")),
         "MIGRATION" => Some(tr(l, "migrationHint")),
         "PAUSE_FIRST" => Some(tr(l, "PAUSE_FIRST.next")),
+        "CONSUME_MISSING" | "CONSUME_DISABLED" => Some(tr(l, "checkReservation")),
         "MISSING_TASK" | "NOT_INSTALLED" | "TASK_ACTION" => Some(tr(l, "checkSetup")),
         "RUNNER_MISMATCH" => Some(tr(l, "RUNNER_MISMATCH.next")),
         "TASK_COMMAND" => Some(tr(l, "TASK_COMMAND.next")),

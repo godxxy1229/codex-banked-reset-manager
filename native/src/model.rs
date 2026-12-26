@@ -99,6 +99,10 @@ fn name(target: &Value, id: Uuid) -> R<String> {
         &id.simple().to_string()[..8]
     ))
 }
+// Internal reason for the write immediately before a request. Keep the durable
+// failure code compatible with older readers, even if the process stops here.
+pub(crate) const DISPATCH_PENDING: &str = "DISPATCH_PENDING";
+
 pub struct Job {
     pub path: PathBuf,
     pub name: String,
@@ -205,7 +209,12 @@ impl Job {
         let mut data = self.data.clone();
         data["state"] = json!(state);
         data["armed"] = json!(false);
+        let provisional = reason == DISPATCH_PENDING;
+        let reason = if provisional { "UNCONFIRMED" } else { reason };
         data["execution"] = json!({"phase":if posted{"postDispatch"}else{"preDispatch"},"result":state,"failureCode":if reason.is_empty(){None}else{Some(reason)},"terminalAt":utc(now())});
+        if state == "INDETERMINATE" {
+            data["execution"]["provisional"] = json!(provisional);
+        }
         save(&self.path, &data)?;
         self.data = data;
         Ok(())
@@ -224,10 +233,10 @@ fn pin(j: &Value) -> String {
     digest(v.to_string().as_bytes())
 }
 pub fn inventory(tasks: &Tasks, current: Option<&Job>) -> R<()> {
-    inventory_of(
-        &tasks.inventory_list(current.map(|j| j.name.as_str()))?,
-        current,
-    )
+    let dir = root()?.join("manifests");
+    tasks.check_inventory(current.map(|j| j.name.as_str()), || {
+        inspect_history(&dir, current, |_| {})
+    })
 }
 pub fn check_active(tasks: &[crate::tasks::Task], current: Option<&Job>) -> R<()> {
     for t in tasks {
@@ -239,8 +248,14 @@ pub fn check_active(tasks: &[crate::tasks::Task], current: Option<&Job>) -> R<()
 }
 pub fn inventory_of(tasks: &[crate::tasks::Task], current: Option<&Job>) -> R<()> {
     check_active(tasks, current)?;
+    inspect_other_jobs(current, |_| {})
+}
+pub(crate) fn inspect_other_jobs(current: Option<&Job>, visit: impl FnMut(&Value)) -> R<()> {
     let dir = root()?.join("manifests");
-    if dir.exists() {
+    inspect_history(&dir, current, visit)
+}
+fn inspect_history(dir: &Path, current: Option<&Job>, mut visit: impl FnMut(&Value)) -> R<()> {
+    if dir.try_exists().map_err(|_| "READ")? {
         for f in fs::read_dir(dir).map_err(|_| "READ")? {
             let path = f.map_err(|_| "READ")?.path();
             if path.extension().is_some_and(|x| x == "json")
@@ -250,7 +265,8 @@ pub fn inventory_of(tasks: &[crate::tasks::Task], current: Option<&Job>) -> R<()
                 check(
                     data["armed"] == false && data["state"] != "ARMED",
                     "EXTRA_JOB",
-                )?
+                )?;
+                visit(&data);
             }
         }
     }

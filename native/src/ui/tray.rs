@@ -7,8 +7,14 @@ pub(super) const TRAY_CLEANUP: usize = 14;
 pub(super) const TRAY_CHECK: usize = 15;
 
 #[derive(Clone, Copy)]
+pub(super) enum TrayEvent {
+    Update,
+    Command,
+}
+
+#[derive(Clone, Copy)]
 pub(super) struct CommandFailure {
-    op: &'static str,
+    pub(super) op: &'static str,
     pub(super) code: &'static str,
 }
 impl CommandFailure {
@@ -67,6 +73,9 @@ impl View {
         if self.cleanup_pending() {
             return Some(self.t("PAUSE_PENDING").into());
         }
+        if let Some(summary) = self.hold_summary(self.effective()) {
+            return Some(summary);
+        }
         let failure = self.failure?;
         if failure.pausing() {
             return Some(self.t(self.pause_status()).into());
@@ -91,6 +100,35 @@ impl View {
             return Some(self.t("pauseFailedNotice").into());
         }
         self.tray_status()
+    }
+
+    // A command suppresses watcher updates. Its reread can be the first
+    // observation of a terminal result. Request at most one balloon.
+    pub(super) fn notification(
+        &self,
+        old: &View,
+        hidden: bool,
+        event: TrayEvent,
+    ) -> Option<(&str, String)> {
+        if !hidden || self.setup || self.preview {
+            return None;
+        }
+        let code = match event {
+            TrayEvent::Update => self.notice(old)?,
+            TrayEvent::Command => {
+                if let Some(result) = self.result_notice(old)
+                    && !self.failure.is_some_and(CommandFailure::pausing)
+                {
+                    result
+                } else {
+                    return Some((self.failure?.code, self.command_notice(hidden)?));
+                }
+            }
+        };
+        let text = self
+            .hold_summary(code)
+            .unwrap_or_else(|| self.t(code).into());
+        Some((code, text))
     }
 
     pub(super) fn retry_id(&self) -> Option<usize> {
@@ -128,14 +166,14 @@ impl View {
     }
 }
 
-pub(super) unsafe fn tray_only(h: HWND) -> bool {
+unsafe fn tray_only(h: HWND) -> bool {
     IsWindowVisible(h) == 0 || IsIconic(h) != 0
 }
 
-pub(super) unsafe fn update_tray(h: HWND, text: Option<&str>, code: Option<&str>) {
-    if tray(h, false, text)
-        && text.is_some()
-        && let Some(code) = code
+pub(super) unsafe fn update_tray(h: HWND, old: &View, new: &View, event: TrayEvent) {
+    let notice = new.notification(old, tray_only(h), event);
+    if tray(h, false, notice.as_ref().map(|(_, text)| text.as_str()))
+        && let Some((code, _)) = notice
     {
         edit(|v| {
             if v.data["blocked"] == code {

@@ -16,5 +16,6 @@ manager-ui-*.json
 state/
 manifests/
 logs/
+!native/src/common/logs/
 runners/
 installers/

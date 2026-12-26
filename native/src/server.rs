@@ -10,6 +10,9 @@ use std::{
 };
 use uuid::Uuid;
 
+const CONSUME_METHOD: &str = "account/rateLimitResetCredit/consume";
+const CONSUME_TIMEOUT: (i64, &str) = (-32603, "rate limit reset consume timed out");
+
 pub struct Server {
     child: Child,
     verified: Option<trust::Verified>,
@@ -142,10 +145,26 @@ impl Outcome {
             .ok_or("OUTCOME")
     }
 }
+// Only the two-field error contract can authorize another request.
+fn exact_error(e: &Value) -> Option<(i64, &str)> {
+    if e.as_object()?.len() != 2 {
+        return None;
+    }
+    Some((e["code"].as_i64()?, e["message"].as_str()?))
+}
+
+pub(crate) fn rpc_error(method: &str, e: &Value) -> &'static str {
+    match method {
+        "account/read" | "account/rateLimits/read" => read_error(e),
+        CONSUME_METHOD if exact_error(e) == Some(CONSUME_TIMEOUT) => "LOST",
+        _ => "RPC",
+    }
+}
+
 // Only retry upstream/internal errors and overload during read-only calls.
 // An authentication rejection can itself arrive as an internal error.
 fn read_error(e: &Value) -> &'static str {
-    let (Some(code), Some(message)) = (e["code"].as_i64(), e["message"].as_str()) else {
+    let Some((code, message)) = exact_error(e) else {
         return "PROTOCOL";
     };
     let message = message.to_ascii_lowercase();
@@ -190,6 +209,10 @@ fn retry_only_transient_read_errors() {
         );
     }
     assert_eq!(read_error(&json!({"code":-32603})), "PROTOCOL");
+    assert_eq!(
+        read_error(&json!({"code":-32603,"message":"upstream error","data":{}})),
+        "PROTOCOL"
+    );
 }
 impl Server {
     pub fn checked_pin(&self) -> R<&Value> {
@@ -287,19 +310,12 @@ impl Server {
             {
                 continue;
             }
-            check(r["id"] == self.id && r.get("method").is_none(), "PROTOCOL")?;
+            check(
+                r["id"].as_u64() == Some(self.id) && r.as_object().is_some_and(|o| o.len() == 2),
+                "PROTOCOL",
+            )?;
             if let Some(e) = r.get("error") {
-                if matches!(method, "account/read" | "account/rateLimits/read") {
-                    check(r.get("result").is_none(), "PROTOCOL")?;
-                    return Err(read_error(e));
-                }
-                if e["code"] == -32603
-                    && e["message"] == "rate limit reset consume timed out"
-                    && r.get("result").is_none()
-                {
-                    return Err("LOST");
-                }
-                return Err("RPC");
+                return Err(rpc_error(method, e));
             }
             return r.get("result").cloned().ok_or("PROTOCOL");
         }
@@ -336,13 +352,12 @@ impl Server {
                 && key.get_version_num() == 4,
             "TARGET",
         )?;
-        let method = "account/rateLimitResetCredit/consume";
         self.send(
-            method,
+            CONSUME_METHOD,
             json!({"creditId":c.id,"idempotencyKey":key.to_string()}),
         )?;
         drop(permit);
-        let r = self.receive(method, timeout)?;
+        let r = self.receive(CONSUME_METHOD, timeout)?;
         Outcome::parse(&r)
     }
 }
@@ -367,6 +382,44 @@ mod tests {
         Server::start(&mut cmd, Path::new(r"C:\fake-codex-home")).unwrap()
     }
     #[test]
+    fn only_exact_consume_timeout_can_be_replayed() {
+        let mut s = fake(&[]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        s.rx = rx;
+        let id = s.id;
+        let method = "account/rateLimitResetCredit/consume";
+        let timeout = "rate limit reset consume timed out";
+        let error = json!({"code":-32603,"message":timeout});
+        let mut receive = |method, reply| {
+            tx.send(Ok(reply)).unwrap();
+            s.receive(method, 500)
+        };
+        assert_eq!(receive(method, json!({"id":id,"error":error})), Err("LOST"));
+        assert_eq!(
+            receive("initialize", json!({"id":id,"error":error})),
+            Err("RPC")
+        );
+        for other in [
+            json!({"code":-32603,"message":timeout,"data":{"requestId":"future"}}),
+            json!({"code":-32603,"message":timeout,"data":null}),
+            json!({"code":-32603.0,"message":timeout}),
+            json!({"code":-32602,"message":timeout}),
+            json!({"code":-32603,"message":format!("{timeout} ")}),
+            json!([]),
+            Value::Null,
+        ] {
+            assert_eq!(receive(method, json!({"id":id,"error":other})), Err("RPC"));
+        }
+        for invalid in [
+            json!({"id":id,"error":error,"result":null}),
+            json!({"id":id,"error":error,"requestId":"future"}),
+            json!({"id":id,"result":{"outcome":"reset"},"requestId":"future"}),
+            json!({"id":id+1,"error":error}),
+        ] {
+            assert_eq!(receive(method, invalid), Err("PROTOCOL"));
+        }
+    }
+    #[test]
     fn consume_requires_one_known_outcome() {
         for (name, expected) in [
             ("reset", Outcome::Success),
@@ -385,6 +438,7 @@ mod tests {
             json!({"requestId":"reset"}),
             json!({"outcome":null}),
             json!({"outcome":["reset"]}),
+            json!({"outcome":{"name":"reset"}}),
             json!({"outcome":"future"}),
         ] {
             assert_eq!(Outcome::parse(&invalid), Err("OUTCOME"));

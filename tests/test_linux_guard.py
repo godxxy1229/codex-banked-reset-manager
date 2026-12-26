@@ -341,6 +341,51 @@ class LinuxNativeDiscoveryTests(unittest.TestCase):
             with self.assertRaisesRegex(guard.GuardError, "does not match"):
                 guard.observe_pinned_cli_pin(native)
 
+    def test_job_verifies_local_approval_before_running_the_version_probe(self) -> None:
+        native = self.native().resolve()
+        pin = {"codexExe": str(native), "codexVersion": f"codex-cli {VERSION}",
+               "codexSha256": guard._sha256_file(native),
+               "signerSubject": guard._linux_provenance_identity(VERSION, COMMIT)}
+        patches = self.linux_patches()
+        with (
+            patches[0], patches[1], patches[3], patches[4],
+            mock.patch.object(guard, "_npm_global_root", side_effect=AssertionError("npm lookup")),
+            mock.patch.object(guard.subprocess, "run", side_effect=AssertionError("external process")),
+            mock.patch.object(guard, "_codex_version", return_value=pin["codexVersion"]) as version,
+            mock.patch.object(guard, "_sha256_file", wraps=guard._sha256_file) as digest,
+        ):
+            observed = guard._observe_pinned_binary({"runtime": pin})
+            self.assertEqual(observed, guard._manifest_runtime_pin({"runtime": pin}))
+            digest.assert_called_once_with(native)
+            version.assert_called_once_with(native)
+            version.reset_mock()
+            for field, value in (("codexVersion", "codex-cli 0.999.0"),
+                                 ("signerSubject", "unapproved"), ("codexSha256", "0" * 64)):
+                with self.subTest(field=field), self.assertRaises(guard.GuardError):
+                    guard._observe_pinned_binary({"runtime": {**pin, field: value}})
+            native.write_bytes(b"replacement")
+            with self.assertRaises(guard.GuardError):
+                guard._observe_pinned_binary({"runtime": pin})
+            version.assert_not_called()
+
+    def test_binary_changed_during_the_version_probe_is_refused(self) -> None:
+        native = self.native().resolve()
+        pin = {"codexExe": str(native), "codexVersion": f"codex-cli {VERSION}",
+               "codexSha256": guard._sha256_file(native),
+               "signerSubject": guard._linux_provenance_identity(VERSION, COMMIT)}
+
+        def replace(exe):
+            replacement = exe.with_name("new")
+            replacement.write_bytes(b"changed")
+            replacement.replace(exe)
+            return pin["codexVersion"]
+
+        patches = self.linux_patches()
+        with (patches[0], patches[1], patches[3], patches[4],
+              mock.patch.object(guard, "_codex_version", side_effect=replace),
+              self.assertRaises(guard.GuardError)):
+            guard._observe_pinned_binary({"runtime": pin})
+
 
 class NpmProvenanceTests(unittest.TestCase):
     def test_exact_root_and_native_provenance_produces_canonical_subject(self) -> None:
@@ -715,7 +760,7 @@ NoNewPrivileges=yes
         runner = Path(guard.__file__).resolve()
         self.service_text = self.service_text.replace(
             shlex.quote(str(runner)), shlex.quote(str(old))
-        ).replace(str(runner.parent.parent), str(self.root))
+        ).replace(f"WorkingDirectory={runner.parent.parent}", f"WorkingDirectory={self.root}")
         self.write_units()
         patches = self.patches()
         with (patches[2], patches[4], patches[5], mock.patch.object(guard, "__file__", str(new)),
@@ -845,6 +890,47 @@ NoNewPrivileges=yes
                     guard._validate_scheduled_task_contract(
                         TIMER, self.manifest_path, inconsistent
                     )
+
+    def test_timer_transition_rechecks_only_armed_manager_reads(self) -> None:
+        waiting = dict(SubState="waiting", LastTriggerUSec="",
+                       NextElapseUSecRealtime="Tue 2030-01-01 00:00:00 UTC",
+                       NextElapseUSecMonotonic="0")
+        unarmed = dict(self.manifest, armed=False, state="UNARMED")
+        settled = (guard._parse_iso_utc(self.manifest["schedule"]["triggerAtUtc"])
+                   + guard.SYSTEMD_TRIGGER_SETTLE_SECONDS)
+        for name, manifest, live, changes, expected in (
+            ("active", self.manifest, False, [waiting, {"ActiveState": "active"}, {}, {}],
+             guard.SystemdTriggerInProgressError),
+            ("elapsed", self.manifest, False,
+             [waiting, {}, {"SubState": "elapsed"}, {"ActiveState": "inactive", "MainPID": "0"}],
+             guard.SystemdTriggerElapsedError),
+            ("pre-arm", unarmed, False, [waiting, {}], guard.GuardError),
+            ("live", self.manifest, True, [waiting, {}], guard.GuardError),
+            ("stray pid", self.manifest, False, [waiting, {"ActiveState": "inactive"}], guard.GuardError),
+            ("invalid timer", self.manifest, False,
+             [dict(waiting, NextElapseUSecMonotonic="infinity"), {}], guard.GuardError),
+            ("reload", self.manifest, False, [waiting, {}, {}, {"NeedDaemonReload": "yes"}],
+             guard.GuardError),
+            ("invalid service", self.manifest, False, [waiting, {}, {}, {"UnitFileState": "enabled"}],
+             guard.GuardError),
+            ("no advance", self.manifest, False,
+             [waiting, {}, waiting, {"ActiveState": "inactive", "MainPID": "0"}], guard.GuardError),
+        ):
+            replies = iter(changes)
+
+            def show(unit_name: str, properties: set[str]) -> dict[str, str]:
+                return {**self.show(unit_name, properties), **next(replies)}
+
+            patches = self.patches()
+            with (self.subTest(name=name), patches[0], patches[1], patches[2], patches[4], patches[5],
+                  mock.patch.object(guard.time, "time", return_value=settled),
+                  mock.patch.object(guard, "_systemd_show", side_effect=show) as reads):
+                with self.assertRaises(guard.GuardError) as raised:
+                    guard._validate_scheduled_task_contract(
+                        TIMER, self.manifest_path, manifest, require_live_identity=live
+                    )
+                self.assertIs(type(raised.exception), expected)
+                self.assertEqual(reads.call_count, len(changes))
 
     def test_elapsed_timer_is_distinguished_from_a_trigger_in_progress(self) -> None:
         trigger = guard._parse_iso_utc(self.manifest["schedule"]["triggerAtUtc"])

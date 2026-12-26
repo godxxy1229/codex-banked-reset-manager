@@ -7,6 +7,7 @@ use super::{
 use serde_json::json;
 
 mod retries;
+mod timing;
 
 type Hook = Box<dyn FnOnce(&mut Fake)>;
 struct Fake {
@@ -223,13 +224,7 @@ fn a_later_trigger_resumes_only_before_the_durable_dispatch_record() {
             let mut first = f.wait(Duration::ZERO).unwrap();
             let step = if recorded_send { "policy" } else { "list" };
             let mut io = Fake::new(&f, vec![]).fail(step, "READ", 1);
-            let error = attempt(
-                &mut io,
-                &mut first.job,
-                true,
-                &mut Progress::new(Duration::ZERO),
-            )
-            .unwrap_err();
+            let error = attempt(&mut io, &mut first.job, true, &mut Progress::new()).unwrap_err();
             assert_eq!(error.code, "READ");
             assert_eq!(io.count("consume"), 0);
         }
@@ -440,7 +435,11 @@ fn a_recovery_is_used_until_the_cutoff_and_never_after_it() {
         for after in [0, 60] {
             let f = Fixture::new(3600);
             let cutoff = f.job.t - 15;
-            let mut io = Fake::new(&f, vec![]).until(step, code, cutoff + after);
+            // Once the clock is verified, even a sample outage ends at the
+            // original cutoff. No allowance for a fast PC applies here.
+            let mut io = Fake::new(&f, vec![]).on("wait", move |io| {
+                io.outage = Some((step, code, (cutoff + after) * 1000));
+            });
             assert_eq!(conclude(&mut io, &mut job()), Err(code));
             assert_eq!((io.count("consume"), io.count("INDETERMINATE")), (0, 0));
             assert_eq!(io.local(), cutoff);
@@ -533,6 +532,40 @@ fn after_a_send_only_the_existing_replay_rules_apply() {
     let mut io = Fake::new(&f, vec![Err("LOST")]).on("consume", |_| job().cancel().unwrap());
     assert_eq!(conclude(&mut io, &mut job()), Err("CANCELLED"));
     recorded(&f, "INDETERMINATE", Some("CANCELLED"), "postDispatch");
+}
+
+#[test]
+fn consume_timeout_contract_controls_replays_after_dispatch() {
+    let error = |payload: Value| {
+        Err(server::rpc_error(
+            "account/rateLimitResetCredit/consume",
+            &payload,
+        ))
+    };
+    let timeout = json!({"code":-32603,"message":"rate limit reset consume timed out"});
+    let f = Fixture::new(3600);
+    let mut io = Fake::new(&f, vec![error(timeout.clone()), Ok(Outcome::Success)]);
+    assert_eq!(conclude(&mut io, &mut job()), Ok(()));
+    assert_eq!(io.sessions, [1, 2]);
+    assert_eq!(io.keys[0], io.keys[1]);
+    recorded(&f, "SUCCEEDED", None, "postDispatch");
+
+    let mut extended = timeout.clone();
+    extended["data"] = json!({"requestId":"future"});
+    for prior_loss in [false, true] {
+        let f = Fixture::new(3600);
+        let mut replies = vec![error(extended.clone())];
+        if prior_loss {
+            replies.insert(0, error(timeout.clone()));
+        }
+        let count = replies.len();
+        let mut io = Fake::new(&f, replies);
+        assert_eq!(conclude(&mut io, &mut job()), Err("RPC"));
+        assert_eq!(io.keys.len(), count);
+        assert!(io.keys.iter().all(|key| *key == io.keys[0]));
+        recorded(&f, "INDETERMINATE", Some("RPC"), "postDispatch");
+        restart_never_sends(&f);
+    }
 }
 
 #[test]

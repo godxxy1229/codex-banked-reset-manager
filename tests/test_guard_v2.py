@@ -117,13 +117,14 @@ class DispatchLockTests(unittest.TestCase):
                         self.fail("the shared lock must not be acquired twice")
 
 
-class ManifestV2Tests(unittest.TestCase):
-    def test_rpc_contract_rejects_description_only_and_extra_outcomes(self):
-        params = {"required": ["idempotencyKey"], "properties": {
+class ConsumeSchemaTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.params = {"required": ["idempotencyKey"], "properties": {
             "creditId": {"type": ["string", "null"]}, "idempotencyKey": {"type": "string"}}}
-        choices = ["alreadyRedeemed", "noCredit", "nothingToReset", "reset"]
-        response = {"properties": {"outcome": {"enum": choices}}}
-        rates = {"definitions": {
+        self.choices = ["alreadyRedeemed", "noCredit", "nothingToReset", "reset"]
+        self.response = {"type": "object", "required": ["outcome"],
+                         "properties": {"outcome": {"enum": self.choices}}}
+        self.rates = {"definitions": {
             "RateLimitResetCreditsSummary": {"properties": {
                 "availableCount": {"type": "integer"},
                 "credits": {"items": {"$ref": "#/definitions/RateLimitResetCredit"}}}},
@@ -131,16 +132,93 @@ class ManifestV2Tests(unittest.TestCase):
                 "id": {"type": "string"}, "grantedAt": {"type": "integer"},
                 "expiresAt": {"type": ["integer", "null"]}, "status": {}, "resetType": {}}},
         }}
-        guard._check_rpc_contract(params, response, rates)
-        for outcome in ("newOutcome", "reset"):
-            choices.append(outcome)
-            with self.assertRaises(guard.GuardError):
-                guard._check_rpc_contract(params, response, rates)
-            choices.pop()
-        response["description"] = choices.pop()
-        with self.assertRaises(guard.GuardError):
-            guard._check_rpc_contract(params, response, rates)
 
+    def check(self, **changes) -> None:
+        guard._check_rpc_contract(self.params, {**self.response, **changes}, self.rates)
+
+    def test_rpc_contract_rejects_description_only_and_extra_outcomes(self):
+        self.check()
+        for outcome in ("newOutcome", "reset"):
+            self.choices.append(outcome)
+            with self.assertRaises(guard.GuardError):
+                self.check()
+            self.choices.pop()
+        self.response["description"] = self.choices.pop()
+        with self.assertRaises(guard.GuardError):
+            self.check()
+
+    def test_exact_inline_or_local_referenced_enum_and_one_of(self) -> None:
+        outcome = {"type": "string", "enum": self.choices}
+        variants = {"oneOf": [{"type": "string", "enum": [v]} for v in self.choices]}
+        for schema in (outcome, variants):
+            self.check(properties={"outcome": schema}, additionalProperties=False)
+            self.check(properties={"outcome": {"$ref": "#/definitions/Outcome"}},
+                       definitions={"Outcome": schema})
+
+    def test_only_the_single_required_outcome_field_is_supported(self) -> None:
+        extended = {**self.response["properties"], "requestId": {"type": "string"}}
+        for changes in (
+            {"properties": extended, "required": ["outcome", "requestId"]},
+            {"properties": extended}, {"required": ["outcome", "requestId"]},
+            {"required": ["outcome", "outcome"]}, {"required": []},
+            {"type": "array"}, {"additionalProperties": True}, {"additionalProperties": 0},
+            {"patternProperties": {}}, {"allOf": [{"required": ["requestId"]}]},
+        ):
+            with self.subTest(changes=changes), self.assertRaises(guard.GuardError):
+                self.check(**changes)
+        for key in ("type", "required", "properties"):
+            response = self.response.copy()
+            del response[key]
+            with self.subTest(missing=key), self.assertRaises(guard.GuardError):
+                guard._check_rpc_contract(self.params, response, self.rates)
+
+    def test_invalid_outcome_schema_is_a_guard_error(self) -> None:
+        valid = {"enum": self.choices}
+        for field in (
+            None, [], {"type": "array", **valid}, {"enum": [*self.choices[:3], None]},
+            {"enum": {v: True for v in self.choices}}, {"oneOf": [valid, {"enum": []}]},
+            {"oneOf": [valid], **valid}, {"oneOf": [valid], "type": "object"},
+            {"$ref": "#/definitions/Missing"}, {"$ref": "other.json#/definitions/Outcome"},
+            {"$ref": "#/definitions/Outcome", **valid},
+        ):
+            with self.subTest(field=field), self.assertRaises(guard.GuardError):
+                self.check(properties={"outcome": field}, definitions={"Outcome": valid})
+
+    def test_schema_change_stops_enrollment_before_starting_the_server(self) -> None:
+        self.response["properties"]["requestId"] = {"type": "string"}
+        self.response["required"].append("requestId")
+
+        def generate(command, **_options):
+            self.assertEqual(command[1:-1], ["app-server", "generate-json-schema", "--out"])
+            base = Path(command[-1]) / "v2"
+            base.mkdir()
+            for name, value in (
+                ("ConsumeAccountRateLimitResetCreditParams", self.params),
+                ("ConsumeAccountRateLimitResetCreditResponse", self.response),
+                ("GetAccountRateLimitsResponse", self.rates),
+            ):
+                (base / f"{name}.json").write_text(json.dumps(value), encoding="utf-8")
+            return guard.subprocess.CompletedProcess(command, 0)
+
+        with (tempfile.TemporaryDirectory() as directory,
+              mock.patch.object(guard.subprocess, "run", side_effect=generate),
+              mock.patch.object(guard, "_binary_info") as binary,
+              mock.patch.object(guard, "AppServerTransport") as server):
+            root = Path(directory)
+            with self.assertRaisesRegex(guard.GuardError, "consume response shape"):
+                guard._enroll_unlocked(root / "codex", root, root / "job.json", force=False)
+            server.assert_not_called()
+            binary.assert_not_called()
+            self.assertFalse((root / "job.json").exists())
+
+    def test_schema_generation_failures_are_guard_errors(self) -> None:
+        for error in (OSError(), guard.subprocess.TimeoutExpired("fake", 60)):
+            with (self.subTest(error=error), mock.patch.object(guard.subprocess, "run", side_effect=error),
+                  self.assertRaisesRegex(guard.GuardError, "schema generation failed")):
+                guard._validate_cli_schema(Path("fake"))
+
+
+class ManifestV2Tests(unittest.TestCase):
     def test_new_manifest_never_persists_idempotency_key(self) -> None:
         transport = ReadOnlyTransport()
         binary = guard.BinaryInfo(
