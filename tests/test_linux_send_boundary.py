@@ -75,6 +75,86 @@ class LinuxSendBoundaryTests(live.LinuxRunCase):
         self.assertEqual(attempts[0], attempts[1])
         self.assertNotIn(attempts[0]["idempotencyKey"], self.path.read_text(encoding="utf-8"))
 
+    def test_reader_failure_during_final_policy_check_respects_prior_writes(self):
+        lost = ("INDETERMINATE", "postDispatch", guard.FAILURE_POST_DISPATCH_TRANSPORT)
+        refused = ("FAILED", "preDispatch", guard.FAILURE_PRE_DISPATCH_PROTOCOL)
+        for first, frame, step, expected in (
+            (None, "bad json", 0, refused),
+            (None, '{"id":999,"result":{}}', -0.5, refused),
+            (None, "", 0, ("SUCCEEDED", "postDispatch", None)),
+            ("short", "", 0, lost),
+            (live.network_down(), "bad json", 0, lost),
+            ({"outcome": "nothingToReset"}, "bad json", 0,
+             ("NO_ACTION", "postDispatch", guard.FAILURE_POST_DISPATCH_NOTHING)),
+        ):
+            with self.subTest(first=first, frame=frame):
+                self.path = live.write_job(self.root)
+                clock, server = live.Clock(live.PROCESS), live.Server()
+                binding, read = guard._check_manager_binding, server.request
+                attempts, writes = [], []
+
+                def write(line):
+                    self.assertIsNone(wire._fatal)
+                    message = json.loads(line)
+                    writes.append(message["params"])
+                    if first == "short":
+                        return len(line) - 1
+                    reply = first if isinstance(first, Exception) else {
+                        "id": message["id"], "result": first or live.RESET}
+                    wire._pending[message["id"]].put(reply)
+                    return len(line)
+
+                def request(method, *args, **kwargs):
+                    nonlocal wire
+                    if method != guard.CONSUME_METHOD:
+                        return read(method, *args, **kwargs)
+                    wire = guard.AppServerTransport(self.root / "unused", self.root)
+                    wire.process = SimpleNamespace(stdin=SimpleNamespace(write=write, flush=lambda: None))
+                    attempts.append(args[0])
+                    return wire.request(method, *args, **kwargs)
+
+                def check(*args, **kwargs):
+                    binding(*args, **kwargs)
+                    if wire and wire._pending and len(attempts) == (1 if first is None else 2):
+                        wire.process.stdout = [frame] if frame else []
+                        wire._stdout_loop(wire.process)
+                        clock.value += step
+
+                wire = None
+                server.request = request
+                with mock.patch.object(guard, "_check_manager_binding", check):
+                    if expected == refused:
+                        with self.assertRaises(guard.TransportError):
+                            self.run_live(server, clock)
+                    else:
+                        self.assertEqual(self.run_live(server, clock).state, expected[0])
+                self.assertEqual(self.outcome(), expected)
+                self.assertEqual(len(writes), 0 if expected == refused else 1)
+                self.assertEqual(len(attempts), len(writes) + 1)
+                self.assertTrue(all(params == attempts[0] for params in attempts + writes))
+                self.assertEqual(server.connections, 2 if expected[0] == "SUCCEEDED" else 1)
+                self.assertFalse(wire._pending)
+
+    def test_incomplete_inventory_before_dispatch_and_during_replay(self):
+        partial = live.rates()
+        partial["rateLimitResetCredits"]["availableCount"] = 2
+        missing = {"rateLimitResetCredits": {"availableCount": 1, "credits": None}}
+        for reads in ([partial], [live.rates(), partial], [missing], [{}]):
+            with self.subTest(reads=reads):
+                self.path = live.write_job(self.root)
+                clock, server = live.Clock(live.PROCESS), live.Server(rates=reads)
+                with self.assertRaises(guard.SafetyCheckError):
+                    self.run_live(server, clock)
+                self.assertEqual(self.outcome(), ("FAILED", "preDispatch", "PRE_DISPATCH_INVENTORY_INVALID"))
+                self.assertEqual((clock.sleeps, server.consumed), ([], []))
+
+        self.path = live.write_job(self.root)
+        server = live.Server([live.network_down()], rates=[live.rates(), live.rates(), partial])
+        self.assertEqual(self.run_live(server, live.Clock(live.PROCESS)).state, "INDETERMINATE")
+        self.assertEqual(self.outcome(), ("INDETERMINATE", "postDispatch",
+                                          guard.FAILURE_POST_DISPATCH_INVENTORY))
+        self.assertEqual(len(server.consumed), 1)
+
     def test_revalidation_after_local_disconnect_cannot_bypass_new_failure(self):
         for failure in ("account", "task", "cli", "protocol"):
             with self.subTest(failure=failure):

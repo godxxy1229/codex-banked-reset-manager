@@ -512,7 +512,7 @@ class LinuxPauseTests(live.LinuxRunCase):
                         encoding="utf-8")
         original = path.read_bytes()
         service.extra_tasks.append(manager.ScheduledTask(timer, False))
-        record = {"Id": unit.name, "ActiveState": "activating", "MainPID": "123"}
+        record = {"Id": unit.name, "LoadState": "loaded", "ActiveState": "activating", "MainPID": "123"}
         with (mock.patch.object(Path, "home", return_value=self.root),
               mock.patch.object(service, "_guard_module", return_value=guard),
               mock.patch.object(guard, "_systemd_show", return_value=record),

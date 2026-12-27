@@ -218,7 +218,7 @@ fn restore_file(path: &Path, content: Option<Vec<u8>>) -> R<()> {
     }
     Ok(())
 }
-fn restore_snapshot(tasks: &impl Scheduler, data: &Value) -> R<()> {
+fn restore_snapshot(tasks: &impl Scheduler, data: &Value, legacy: Option<(&Value, &Job)>) -> R<()> {
     let dir = Path::new(text(data, "dir")?);
     check(
         dir.parent() == Some(&root()?.join("backups"))
@@ -240,7 +240,17 @@ fn restore_snapshot(tasks: &impl Scheduler, data: &Value) -> R<()> {
     for (path, content) in files {
         restore_file(path, content)?
     }
-    for e in data["tasks"].as_array().ok_or("BACKUP")? {
+    let mut entries = data["tasks"].as_array().ok_or("BACKUP")?.iter();
+    if let Some((p, job)) = legacy {
+        // A second interruption must not leave Python sync with a disabled
+        // or native reservation. Confirm the old action before restoring sync.
+        let entry = entries.next_back().ok_or("BACKUP")?;
+        check(entry["name"] == job.name, "BACKUP")?;
+        tasks.register(&job.name, text(entry, "xml")?)?;
+        let list = checked_list(tasks, Some(job))?;
+        verify_job(&list, p, job, None)?;
+    }
+    for e in entries {
         let name = text(e, "name")?;
         check(name == SYNC || name.starts_with("Consume-"), "BACKUP")?;
         if let Some(xml) = e["xml"].as_str() {
@@ -401,6 +411,12 @@ fn migrate_job(data: &mut Value, p: &Value) {
     data["runtime"] = p["approvedCli"].clone();
 }
 
+fn verify_native_sync(list: &[Task], bin: &Path) -> R<()> {
+    let sync = find(list, SYNC).ok_or("MISSING_TASK")?;
+    check(!sync.running, "BUSY")?;
+    sync.verify(bin, None, None)
+}
+
 /// Move the admitted installation to bin. Roll back a failed change only
 /// while the live files and tasks still belong to this transaction.
 fn switch(
@@ -425,8 +441,17 @@ fn switch(
     p["time"] = json!(found.time);
     p["uninstalled"] = json!(false);
     let snap = write_snapshot(list, job.as_ref(), Some((&previous, &p)))?;
+    let legacy_job = previous["schemaVersion"] == 1 && job.is_some();
     let change = (|| {
         if let Some(ref mut j) = job {
+            if legacy_job {
+                // Only native sync honors migration.json on the next logon.
+                // Verify the handover before exposing a mixed reservation.
+                tasks.register(SYNC, &xml(bin, None)?)?;
+                let live = checked_list(tasks, Some(j))?;
+                verify_native_sync(&live, bin)?;
+                verify_job(&live, &previous, j, None)?;
+            }
             tasks.disable(&j.name)?;
             migrate_job(&mut j.data, &p);
             j.bind(&mut p);
@@ -438,7 +463,9 @@ fn switch(
             check(available(j.t, (found.at)()?, now()), "MARGIN")?;
         }
         store(&mut p)?;
-        tasks.register(SYNC, &xml(bin, None)?)?;
+        if !legacy_job {
+            tasks.register(SYNC, &xml(bin, None)?)?;
+        }
         tasks.shortcut(bin, &shortcut()?)?;
         let stored = read(&policy()?)?;
         check(
@@ -448,9 +475,7 @@ fn switch(
         let live = Job::from(&stored)?;
         let list = checked_list(tasks, job.as_ref())?;
         inventory_of(&list, live.as_ref())?;
-        let sync = find(&list, SYNC).ok_or("MISSING_TASK")?;
-        check(!sync.running, "BUSY")?;
-        sync.verify(bin, None, None)?;
+        verify_native_sync(&list, bin)?;
         if let Some(j) = &job {
             check(live.is_some_and(|v| v.data == j.data) && j.armed(), "JOB")?;
             let task = find(&list, &j.name).ok_or("MISSING_TASK")?;
@@ -664,7 +689,7 @@ fn scheduler_rollback() {
         save(&file, &Value::Null).unwrap();
         save(&policy().unwrap(), &Value::Null).unwrap();
         assert_eq!(load(), Err("MIGRATION"));
-        restore_snapshot(tasks, &snap).unwrap();
+        restore_snapshot(tasks, &snap, None).unwrap();
         finish().unwrap();
         assert!(!marker().unwrap().exists());
         assert_eq!(read(&file).unwrap(), j.data);

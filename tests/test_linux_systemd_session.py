@@ -308,15 +308,57 @@ class SystemdUserSessionTests(unittest.TestCase):
             self.addCleanup(patcher.stop)
 
     def test_mock_install_sync_schedule_pause_restart_without_duplicates(self) -> None:
+        services = manager.LinuxServices(self.root)
+        self.enterContext(mock.patch.multiple(
+            services, _SYNC_TIMER=self.sync_timer, _SYNC_SERVICE=self.sync_service,
+        ))
+        self.assertEqual(services.sync_timer_issue(), "SYNC_TIMER_MISSING")
+        with mock.patch.dict(os.environ, {
+            "XDG_RUNTIME_DIR": str(self.root),
+            "DBUS_SESSION_BUS_ADDRESS": f"unix:path={self.root}/no-bus",
+        }):
+            self.assertEqual(services.sync_timer_issue(), "SYNC_TIMER_UNVERIFIED")
+
         # Mock install: installer-rendered sync timer plus a marker-only service.
-        sync_script = self._stub_script("sync-stub", self.sync_marker)
+        # Exercise the actual wrapper and service quoting with an inert
+        # recorder in place of the manager. Neither launches npm or Codex.
+        sync_script = self.root / "sync-stub.py"
+        sync_script.write_text(
+            "import json, os, sys\n"
+            "from pathlib import Path\n"
+            "assert sys.argv[1] == '--root'\n"
+            "keys = ('CODEX_HOME', 'CODEX_RESET_NPM', 'PATH', 'NPM_CONFIG_PREFIX')\n"
+            "assert 'npm_config_prefix' not in os.environ\n"
+            "name = 'sync.marker' if sys.argv[3:] == ['sync', '--scheduled'] else 'shell.marker'\n"
+            "(Path(sys.argv[2]) / name).write_text(json.dumps({k: os.environ[k] for k in keys}))\n",
+            encoding="utf-8",
+        )
+        prefix = self.root / "Node's 100% prefix"
+        runtime = installer.RuntimeFiles(
+            python=Path(sys.executable), manager=sync_script, guard=self.root / "no-guard",
+            codex=prefix / "lib/node_modules/@openai/codex/vendor/bin/codex",
+            codex_home=self.root / "Codex 100%", installer=self.root / "no-installer",
+            npm=self.root / "Node 100%/bin/npm",
+        )
+        wrapper = self.root / "test-wrapper"
+        wrapper.write_bytes(installer._wrapper(runtime, self.layout))
+        subprocess.run(
+            ["/bin/sh", str(wrapper), "check"], check=True, timeout=COMMAND_TIMEOUT,
+            env={"PATH": "/usr/bin:/bin", "NPM_CONFIG_PREFIX": "/other", "npm_config_prefix": "/other"},
+        )
+        pins = installer._manager_pins(runtime)
+        self.assertEqual(pins["NPM_CONFIG_PREFIX"], str(prefix))
+        self.assertEqual(json.loads((self.root / "shell.marker").read_bytes()), pins)
         job_script = self._stub_script("job-stub", self.job_marker)
-        sync_service = self._stub_service("T04 sync stub", sync_script, refuse_manual=False)
+        sync_service = installer._manager_service(runtime, self.layout)
         sync_timer = installer._manager_timer()
         self.assertIn(f"Unit={self.sync_service}\n".encode(), sync_timer)
-        sync_service_path = self._install_unit(self.sync_service, sync_service)
         sync_timer_path = self._install_unit(self.sync_timer, sync_timer)
         installer._systemctl("daemon-reload")
+        self.assertEqual(services.sync_timer_issue(), "SYNC_SERVICE_MISSING")
+        sync_service_path = self._install_unit(self.sync_service, sync_service)
+        installer._systemctl("daemon-reload")
+        self.assertEqual(services.sync_timer_issue(), "SYNC_TIMER_DISABLED")
         installer._validate_loaded_unit(self.sync_service, sync_service_path, sync_service)
         installer._validate_loaded_unit(self.sync_timer, sync_timer_path, sync_timer)
         installer._systemctl("enable", "--now", self.sync_timer)
@@ -324,11 +366,13 @@ class SystemdUserSessionTests(unittest.TestCase):
         # exit status 0 for it, so the installer must still see enabled=True.
         self.assertEqual(_systemctl_raw("is-enabled", self.sync_timer).stdout.strip(), "enabled-runtime")
         self.assertEqual(installer._unit_state(self.sync_timer), installer.UnitState(True, True))
+        self.assertEqual(services.sync_timer_issue(), "SYNC_TIMER_RUNTIME_ONLY")
 
-        # Sync: OnStartupSec has normally elapsed, so the timer may fire at once.
-        deadline = time.monotonic() + 5
-        while not self.sync_marker.exists() and time.monotonic() < deadline:
-            time.sleep(0.2)
+        # The first firing must also be scheduled when repairing the timer
+        # in a long-running session. Do not wait a full minute in this test.
+        self.assertEqual(services._sync_units()[self.sync_timer]["SubState"], "waiting")
+        installer._systemctl("restart", self.sync_timer)
+        self.assertEqual(services._sync_units()[self.sync_timer]["SubState"], "waiting")
         if not self.sync_marker.exists():
             installer._systemctl("start", self.sync_service)
         self._wait_for(self.sync_marker.exists, "sync stub never ran")
@@ -378,7 +422,7 @@ class SystemdUserSessionTests(unittest.TestCase):
         self.assertEqual(self._show(self.job_timer, "NextElapseUSecRealtime"), next_elapse)
         self.assertFalse(self.job_marker.exists(), "the one-shot stub must not have run")
         installer._wait_manager_inactive(timeout=WAIT_TIMEOUT)
-        self.assertGreaterEqual(len(self.sync_marker.read_text().splitlines()), 1)
+        self.assertEqual(json.loads(self.sync_marker.read_bytes()), pins)
 
         # A second installer in the same root is refused while locks are held.
         with installer._installer_locks(self.layout):

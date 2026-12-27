@@ -37,7 +37,7 @@ from typing import Any, Callable, Iterable, Mapping, Sequence
 
 
 UTC = timezone.utc
-APP_VERSION = "3.0.0-beta.13"
+APP_VERSION = "3.0.0-beta.14"
 LEGACY_MANIFEST_SCHEMA_VERSION = 1
 MANIFEST_SCHEMA_VERSION = 2
 WINDOWS_MANIFEST_VERSION = 3
@@ -285,6 +285,13 @@ class TransportError(GuardError):
         self.after_write = after_write
 
 
+class _BeforeStdinError(TransportError):
+    """The transport rejected this request before calling stdin.write."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, after_write=False)
+
+
 class _ConsumeRefused(TransportError):
     """The final local checks rejected the request before yielding to stdin."""
 
@@ -364,6 +371,9 @@ def _expect_exact_keys(value: Mapping[str, Any], allowed: set[str], label: str) 
         raise GuardError(f"{label} contains unsupported fields")
 
 
+_CREDIT_DETAIL_KEYS = {"id", "expiresAt", "grantedAt", "resetType", "status", "title", "description"}
+
+
 def _credit_records(full_response: Mapping[str, Any]) -> list[CreditRecord]:
     if not isinstance(full_response, Mapping):
         raise GuardError("rate-limit response must be an object")
@@ -382,19 +392,10 @@ def _credit_records(full_response: Mapping[str, Any]) -> list[CreditRecord]:
 
     result: list[CreditRecord] = []
     ids: set[str] = set()
-    allowed_keys = {
-        "id",
-        "expiresAt",
-        "grantedAt",
-        "resetType",
-        "status",
-        "title",
-        "description",
-    }
     for row in credits:
         if not isinstance(row, Mapping):
             raise GuardError("usage limit reset detail must be an object")
-        _expect_exact_keys(dict(row), allowed_keys, "usage limit reset detail")
+        _expect_exact_keys(dict(row), _CREDIT_DETAIL_KEYS, "usage limit reset detail")
         if "expiresAt" not in row:
             raise GuardError("usage limit reset expiration is missing")
         raw_id = row.get("id")
@@ -861,7 +862,7 @@ def _cancel_path(manifest_path: Path) -> Path:
 
 
 def _request_cancellation(manifest_path: Path, manifest: Mapping[str, Any]) -> None:
-    # Direct disarm and cleanup share the manager's pause/write boundary.
+    # Direct disarm shares the manager's pause/write boundary.
     with _ConsumeWriteLock(manifest_path) if _is_linux() else contextlib.nullcontext():
         if _is_linux() and _cancellation_requested(manifest_path, manifest):
             return  # Controller.pause already published the marker.
@@ -921,9 +922,13 @@ def _log_timestamp(row: bytes, fallback: int) -> int:
     return fallback
 
 
+def _linux_log_name(path: Path) -> bool:
+    return path.name == "manager.jsonl" or _JOB_LOG.fullmatch(path.name) is not None
+
+
 def _linux_logs(directory: Path) -> Iterable[tuple[Path, os.stat_result]]:
     for path in directory.iterdir():
-        if path.name != "manager.jsonl" and not _JOB_LOG.fullmatch(path.name):
+        if not _linux_log_name(path):
             continue
         meta = path.lstat()
         if stat.S_ISREG(meta.st_mode) and meta.st_nlink == 1:
@@ -938,32 +943,88 @@ def _linux_log_rows(path: Path, meta: os.stat_result, limit: int) -> Iterable[tu
                 while row and not row.endswith(b"\n"):
                     row = stream.readline(65536)
                 continue
+            if not row.endswith(b"\n") and stream.tell() != meta.st_size:
+                raise OSError("incomplete log read")
             if not row.isspace():
                 yield _log_timestamp(row, fallback), row
         if stream.tell() != meta.st_size:
             raise OSError("log size changed during read")
 
 
-def _same_linux_log(path: Path, before: os.stat_result) -> bool:
-    current = path.lstat()
+def _same_linux_log(path: Path, before: os.stat_result | None) -> bool:
+    try:
+        current = path.lstat()
+    except FileNotFoundError:
+        return before is None
     return (
-        os.path.samestat(before, current) and current.st_nlink == 1
+        before is not None and os.path.samestat(before, current) and current.st_nlink == 1
         and current.st_size == before.st_size and current.st_mtime_ns == before.st_mtime_ns
         and current.st_ctime_ns == before.st_ctime_ns
     )
 
 
-def _trim_linux_logs(directory: Path, now: int, limit: int = LOG_MAX_BYTES) -> int:
+def _append_linux_log(
+    path: Path, before: os.stat_result | None, data: bytes, *, cached: bool = False,
+) -> bool:
+    flags = os.O_APPEND | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    if before is None:
+        flags |= os.O_CREAT | os.O_EXCL
+    with os.fdopen(os.open(path, flags, 0o600), "a+b") as stream:
+        info = os.fstat(stream.fileno())
+        if info.st_nlink != 1 or not stat.S_ISREG(info.st_mode):
+            raise OSError("invalid log file")
+        if before is not None and (not os.path.samestat(before, info) or not _same_linux_log(path, before)):
+            raise OSError("log changed before append")
+        if cached and info.st_size:
+            stream.seek(-1, os.SEEK_END)
+            tail = stream.read(1)
+            if not tail:
+                raise OSError("incomplete log read")
+            if tail != b"\n":
+                return False  # Recompute the budget including the missing separator.
+        stream.write(data)
+    return True
+
+
+def _trim_linux_logs(
+    directory: Path, now: int, limit: int = LOG_MAX_BYTES, *, pending: tuple[Path, bytes] | None = None,
+) -> int:
     """Keep complete records across both writers and return the next expiry check."""
-    files = list(_linux_logs(directory))  # Preserve encounter order for timestamp ties.
-    total = sum(meta.st_size for _, meta in files)
+    # Include the event in the normal age and whole-row selection without
+    # publishing anything until every required read has succeeded.
+    files: dict[Path, os.stat_result | None] = dict(_linux_logs(directory))
+    on_disk = sum(meta.st_size for meta in files.values() if meta is not None)
+    target, extra = pending or (None, b"")
+    if len(extra) > limit:
+        return now
+    current = files.setdefault(target, None) if target is not None else None
+    prior = current.st_size if current is not None else 0
+    # Reserve a possible missing newline when sizing the timestamp index.
+    total = on_disk + len(extra) + (1 if prior else 0)
+    separator = b""
+
+    def rows(path: Path, meta: os.stat_result | None) -> Iterable[tuple[int, bytes]]:
+        nonlocal separator
+        if meta is not None:
+            if path != target:
+                yield from _linux_log_rows(path, meta, limit)
+                return
+            for stamp, row in _linux_log_rows(path, meta, limit):
+                if not row.endswith(b"\n"):
+                    separator = b"\n"
+                    row += separator
+                    if len(row) > limit:
+                        continue
+                yield stamp, row
+        yield _log_timestamp(extra, now), extra
+
     deadline = now + 86400
     sizes: dict[int, int] = {}
     stamps: list[int] = []
     size = 0
     cutoff = now - LOG_MAX_AGE
-    for path, meta in files:
-        for stamp, row in _linux_log_rows(path, meta, limit):
+    for path, meta in files.items():
+        for stamp, row in rows(path, meta):
             if stamp < cutoff:
                 continue
             size += len(row)
@@ -981,9 +1042,11 @@ def _trim_linux_logs(directory: Path, now: int, limit: int = LOG_MAX_BYTES) -> i
                     size -= sizes.pop(heapq.heappop(stamps))
                 cutoff = stamps[0]
 
-    if any(not _same_linux_log(path, meta) for path, meta in files):
+    if any(not _same_linux_log(path, meta) for path, meta in files.items()):
         return now
-    if total <= limit and size == total:
+    if total <= limit and size == on_disk + len(separator) + len(extra):
+        if target is not None:
+            _append_linux_log(target, current, separator + extra)
         return deadline
 
     # At the boundary second, evict complete rows in first-seen order. Never
@@ -991,10 +1054,11 @@ def _trim_linux_logs(directory: Path, now: int, limit: int = LOG_MAX_BYTES) -> i
     del sizes, stamps
     excess = size - limit
     remaining = limit
-    changes: list[tuple[Path, os.stat_result, bytearray]] = []
-    for path, meta in files:
+    changes: list[tuple[Path, bytearray]] = []
+    writer = None
+    for path, meta in files.items():
         data = bytearray()
-        for stamp, row in _linux_log_rows(path, meta, limit):
+        for stamp, row in rows(path, meta):
             if stamp < cutoff:
                 continue
             if stamp == cutoff and excess > 0:
@@ -1005,12 +1069,37 @@ def _trim_linux_logs(directory: Path, now: int, limit: int = LOG_MAX_BYTES) -> i
             remaining -= len(row)
             data.extend(row)
             deadline = min(deadline, stamp + LOG_MAX_AGE + 1)
-        if len(data) != meta.st_size:
-            changes.append((path, meta, data))
+        if path == target:
+            if data or meta is not None:
+                writer = (path, data)
+        elif meta is not None and len(data) != meta.st_size:
+            changes.append((path, data))
 
-    if any(not _same_linux_log(path, meta) for path, meta in files):
+    if any(not _same_linux_log(path, meta) for path, meta in files.items()):
         return now
-    for path, before, data in changes:
+    if writer is not None:
+        # Publish as soon as the event fits. If an earlier reduction fails,
+        # stop before the write. A later failure cannot lose the event.
+        needed = on_disk - prior + len(writer[1]) - limit
+        index = 0
+        for path, data in changes:
+            if needed <= 0:
+                break
+            before = files[path]
+            if before is None:
+                return now
+            needed -= before.st_size - len(data)
+            index += 1
+        if needed > 0:
+            return now
+        changes.insert(index, writer)
+    for path, data in changes:
+        before = files[path]
+        if path == target and len(data) == prior + len(separator) + len(extra):
+            _append_linux_log(path, before, separator + extra)
+            continue
+        if before is None:
+            return now
         if not data:
             if not _same_linux_log(path, before):
                 return now
@@ -1032,46 +1121,66 @@ def _trim_linux_logs(directory: Path, now: int, limit: int = LOG_MAX_BYTES) -> i
     return deadline
 
 
+def _append_or_trim_linux_log(path: Path, now: int, rendered: str, deadline: int, checked_ns: int) -> int:
+    if not _linux_log_name(path):
+        return now
+    data = (rendered + "\n").encode("utf-8")
+    if len(data) > LOG_MAX_BYTES:
+        return now
+    # Cache the next expiry, never the available space. A permissions change
+    # can invalidate the last successful read without changing the file size.
+    if now < deadline <= now + 86400 and path.parent.stat().st_mtime_ns <= checked_ns:
+        current = None
+        size = len(data)
+        for candidate, entry in _linux_logs(path.parent):
+            size += entry.st_size
+            if size > LOG_MAX_BYTES or max(entry.st_mtime_ns, entry.st_ctime_ns) > checked_ns:
+                break
+            if candidate == path:
+                current = entry
+        else:
+            if current is not None and _append_linux_log(path, current, data, cached=True):
+                return deadline
+    return _trim_linux_logs(path.parent, now, LOG_MAX_BYTES, pending=(path, data))
+
+
+def linux_log_issue(path: Path) -> str | None:
+    """Read the last maintenance result for doctor without creating or updating files."""
+    marker = path.parent.parent / "state" / "logs.lock"
+    issue = "LOG_RECORDS_MAY_BE_MISSING"
+    try:
+        info = marker.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            return issue
+        with marker.open("rb") as stream:
+            stream.seek(1)
+            return None if stream.read(32).isdigit() else issue
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return issue
+
+
 def _write_linux_log(path: Path, now: int, rendered: str | None, marker: Any) -> None:
-    # The lock file stores just the next sweep time. Check actual sizes on writes
-    # so a new record can never rely on an outdated byte count.
     meta = os.fstat(marker.fileno())
     if meta.st_nlink != 1:
         return
+    # The leading zero is reserved for ManifestLock. A non-numeric suffix
+    # also forces older guards to retry maintenance on the next quiet sync.
     marker.seek(1)
     saved = marker.read(32)
     deadline = int(saved) if saved.isdigit() else 0
-    sweep = not now < deadline <= now + 86400
-    if rendered is None and not sweep:
-        return
-    if rendered is not None:
-        if path.is_symlink() or (path.exists() and not path.is_file()):
+    try:
+        if rendered is not None:
+            deadline = _append_or_trim_linux_log(path, now, rendered, deadline, meta.st_mtime_ns)
+        elif now < deadline <= now + 86400:
             return
-        data = (rendered + "\n").encode("utf-8")
-        flags = os.O_APPEND | os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
-        with os.fdopen(os.open(path, flags, 0o600), "a+b") as stream:
-            info = os.fstat(stream.fileno())
-            if info.st_nlink != 1 or not stat.S_ISREG(info.st_mode):
-                return
-            if info.st_size:
-                stream.seek(-1, os.SEEK_END)
-                if stream.read(1) != b"\n":
-                    data = b"\n" + data
-            if path.parent.stat().st_mtime_ns > meta.st_mtime_ns:
-                sweep = True
-            if not sweep:
-                size = len(data)
-                for _, entry in _linux_logs(path.parent):
-                    size += entry.st_size
-                    if entry.st_mtime_ns > meta.st_mtime_ns or size > LOG_MAX_BYTES:
-                        sweep = True
-                        break
-            stream.write(data)
-    if sweep:
-        deadline = _trim_linux_logs(path.parent, now)
-    # ManifestLock reserves the leading zero for its one-byte Windows lock.
+        else:
+            deadline = _trim_linux_logs(path.parent, now, LOG_MAX_BYTES)
+    except (OSError, UnicodeError):
+        deadline = now
     marker.truncate(1)
-    marker.write(str(deadline).encode("ascii"))
+    marker.write(str(deadline).encode("ascii") if deadline > now else b"!")
     marker.flush()
 
 
@@ -1434,14 +1543,14 @@ class AppServerTransport:
             with contextlib.suppress(queue.Full):
                 response_queue.put_nowait(error)
 
-    def _request_process(self) -> subprocess.Popen[str]:
+    def _request_process(self, expected: subprocess.Popen[str] | None = None) -> subprocess.Popen[str]:
         process = self.process
-        if process is None or process.stdin is None:
-            raise TransportError("app-server is not running", after_write=False)
         if self._fatal is not None:
-            raise TransportError(
-                "app-server transport is unhealthy", after_write=False
-            ) from self._fatal
+            raise _BeforeStdinError("app-server transport is unhealthy") from self._fatal
+        if process is None or process.stdin is None:
+            raise _BeforeStdinError("app-server is not running")
+        if expected is not None and process is not expected:
+            raise _BeforeStdinError("app-server process changed")
         return process
 
     def request(
@@ -1464,9 +1573,11 @@ class AppServerTransport:
         try:
             encoded = json.dumps(message, ensure_ascii=False, separators=(",", ":")) + "\n"
             with self._write_lock:
-                if self._request_process() is not process:
-                    raise TransportError("app-server process changed", after_write=False)
+                self._request_process(process)
                 with write_guard or contextlib.nullcontext():
+                    # The reader may have failed while we waited for consent.
+                    if write_guard is not None:
+                        self._request_process(process)
                     try:
                         written = process.stdin.write(encoded)
                         if isinstance(written, int) and written != len(encoded):
@@ -1475,6 +1586,12 @@ class AppServerTransport:
                     except (OSError, ValueError) as error:
                         raise TransportError("app-server request write failed", after_write=True) from error
             response = response_queue.get(timeout=timeout or self.request_timeout)
+        except _ConsumeRefused as error:
+            # A clock correction can reject the guard before the final reader
+            # check. Never let it turn a protocol failure into a retry.
+            if _is_transient_pre_dispatch_failure(error.reason):
+                self._request_process(process)
+            raise
         except queue.Empty as error:
             with self._pending_lock:
                 self._pending.pop(request_id, None)
@@ -2429,6 +2546,19 @@ def _check_consume_schema(response: Mapping) -> None:
         raise GuardError("Codex consume outcomes changed")
 
 
+def _allows_credit_literal(field: Mapping, definitions: Mapping, expected: str) -> bool:
+    # Older CLIs can leave the string open. An extended enum is also compatible.
+    if "$ref" in field:
+        ref = field["$ref"]
+        if not isinstance(ref, str) or not ref.startswith("#/definitions/") or "enum" in field:
+            return False
+        field = definitions[ref.removeprefix("#/definitions/")]
+    values = field.get("enum")
+    return ("$ref" not in field
+            and field.get("type", "string") in ("string", ["string", "null"], ["null", "string"])
+            and ("enum" not in field or isinstance(values, list) and expected in values))
+
+
 def _check_rpc_contract(params: Mapping, response: Mapping, rates: Mapping) -> None:
     # Validate fields and enum values, not words found in schema descriptions.
     try:
@@ -2440,13 +2570,17 @@ def _check_rpc_contract(params: Mapping, response: Mapping, rates: Mapping) -> N
         _check_consume_schema(response)
         defs = rates["definitions"]
         summary = defs["RateLimitResetCreditsSummary"]["properties"]
-        row = defs["RateLimitResetCredit"]["properties"]
+        detail = defs["RateLimitResetCredit"]
+        row = detail["properties"]
+        required = detail.get("required", [])
         if (set(summary) != {"availableCount", "credits"}
                 or summary["availableCount"]["type"] != "integer"
                 or summary["credits"]["items"]["$ref"] != "#/definitions/RateLimitResetCredit"
+                or not isinstance(required, list) or not set(required) <= _CREDIT_DETAIL_KEYS
                 or row["id"]["type"] != "string" or row["grantedAt"]["type"] != "integer"
                 or row["expiresAt"]["type"] not in (["integer", "null"], ["null", "integer"])
-                or not {"status", "resetType"}.issubset(row)):
+                or not _allows_credit_literal(row["status"], defs, "available")
+                or not _allows_credit_literal(row["resetType"], defs, "codexRateLimits")):
             raise GuardError("Codex reset detail contract changed")
     except (KeyError, TypeError, AttributeError) as error:
         raise GuardError("Codex RPC schema is incomplete") from error
@@ -3137,7 +3271,8 @@ def _delete_task_best_effort(task_name: str | None) -> bool:
     if _is_linux():
         try:
             timer_name, service_name = _systemd_unit_names(task_name)
-            _disable_task_best_effort(timer_name)
+            if not _disable_task_best_effort(timer_name):
+                return False
             unit_directory = _systemd_user_unit_directory()
             _secure_systemd_unit_directory(unit_directory)
             removed = False
@@ -3243,6 +3378,9 @@ _RETIRED_GUARD_DIGESTS = {
     # beta.12 (da5a38b)
     "56fbba90a5802f56db7f3cc3f791090a9200e0b79260778ed379fbf141c38e60",
     "b2423abe5dc3f0040b250af001e782376372acfb97acc9122ccb15b2ee00734a",
+    # beta.13 (8e603ee)
+    "2f463e2e1feedb9112c54704e60a7a68368c5022cda325c27eb88ed67ceeaee6",
+    "20f99506bbff774e14cbfedee7b1d4b4068fa7c68b6fef447dcdaf0a97a5a910",
 }
 
 
@@ -3458,14 +3596,7 @@ def _validate_failed_reservation(task_name: str, manifest: Mapping[str, Any]) ->
         raise GuardError("invalid failed reservation")
 
 
-def _validate_retired_systemd_task_contract(
-    task_name: str, manifest_path: Path, manifest: Mapping[str, Any], *, installing: bool = False
-) -> str | None:
-    """Recheck both unit files and their loaded state without rearming the timer."""
-    _validate_failed_reservation(task_name, manifest)
-    timer, service, digest = _validate_systemd_task_files(
-        task_name, manifest_path, manifest, retired=True, installing=installing
-    )
+def _require_stopped_linux_units(timer: Path, service: Path) -> None:
     for path in (timer, service):
         properties = _validate_linux_unit_loaded(
             path.name, path, require_enabled_active=False,
@@ -3475,6 +3606,17 @@ def _validate_retired_systemd_task_contract(
                 or properties["UnitFileState"] != ("disabled" if path == timer else "static")
                 or (path == service and properties["MainPID"] != "0")):
             raise GuardError("systemd consume job is not retired")
+
+
+def _validate_retired_systemd_task_contract(
+    task_name: str, manifest_path: Path, manifest: Mapping[str, Any], *, installing: bool = False
+) -> str | None:
+    """Recheck both unit files and their loaded state without rearming the timer."""
+    _validate_failed_reservation(task_name, manifest)
+    timer, service, digest = _validate_systemd_task_files(
+        task_name, manifest_path, manifest, retired=True, installing=installing
+    )
+    _require_stopped_linux_units(timer, service)
     # Disabling a timer does not stop a service it has already started.
     output = _systemd_query([
         "list-units", "--all", "--type=service", "--no-legend", "--no-pager",
@@ -3806,11 +3948,13 @@ class _LinuxLiveWindow:
     def elapsed(self) -> float:
         return max(self.slept, time.monotonic() - self.started)
 
-    def remaining(self) -> float:
+    def remaining(self, now: float | None = None) -> float:
         elapsed = self.elapsed()
+        if now is None:
+            now = self.now_func()
         # Once either clock has shortened the window, a later step back
         # cannot reclaim that time.
-        self.budget = min(self.budget, elapsed + (self.cutoff - self.now_func()))
+        self.budget = min(self.budget, elapsed + (self.cutoff - now))
         return self.budget - elapsed
 
     def wait_for_retry(self, received: float, delay: float) -> bool:
@@ -3849,10 +3993,10 @@ class _LinuxLiveWindow:
         if isinstance(failure, _ConsumeCancelled):
             return _finish_cancelled(self.path, manifest, before_first_write=True)
         disconnected = not isinstance(error, _ConsumeRefused) and _is_transient_pre_dispatch_failure(error)
-        if disconnected or (isinstance(failure, SafetyCheckError) and failure.check == "time"):
-            if self.remaining() <= 0:
-                return _finish_cutoff(self.path, manifest, "cutoff-before-write")
-        if disconnected:
+        time_failure = isinstance(failure, SafetyCheckError) and failure.check == "time"
+        if (disconnected or time_failure) and self.remaining() <= 0:
+            return _finish_cutoff(self.path, manifest, "cutoff-before-write")
+        if disconnected or (time_failure and failure.transient):
             # Only clear the in-memory barrier once the rollback is durable.
             # The outer retry loop will re-read the job and repeat every check.
             _update_manifest_state(self.path, manifest, "ARMED", armed=True, phase="preDispatch")
@@ -4009,6 +4153,10 @@ def _validate_live_context(
 
 
 def _guard_failure_code(error: GuardError, *, post_dispatch: bool) -> str:
+    # The manager treats transport outages as transient. Preserve a confirmed
+    # protocol failure even when it was discovered by the final stdin check.
+    if isinstance(error, _BeforeStdinError) and isinstance(error.__cause__, ProtocolError):
+        error = error.__cause__
     if isinstance(error, SafetyCheckError):
         codes = {
             ("cli", False): FAILURE_PRE_DISPATCH_CLI,
@@ -4074,7 +4222,11 @@ def _check_manager_binding(
         entries = policy.get("quarantine", [])
         if not isinstance(entries, list):
             raise GuardError("invalid manager quarantine")
-        ids = {row.id_sha256 for row in _credit_records(rates)}
+        try:
+            ids = {row.id_sha256 for row in _credit_records(rates)}
+        except GuardError as error:
+            # This pass precedes _validate_live_context for managed jobs.
+            raise SafetyCheckError("inventory", str(error)) from error
         for entry in entries:
             if (not isinstance(entry, Mapping)
                     or not re.fullmatch(r"[0-9a-f]{64}", str(entry.get("creditIdSha256")))
@@ -4211,9 +4363,9 @@ def _run_guard_impl(
                     ) from error
                 check_clock_step()
 
-            def check_clock_step() -> None:
+            def check_clock_step(now: float | None = None) -> None:
                 if now_func is time.time and sleeper is time.sleep:
-                    wall_elapsed = now_func() - wall_baseline
+                    wall_elapsed = (now_func() if now is None else now) - wall_baseline
                     monotonic_elapsed = time.monotonic() - monotonic_baseline
                     if abs(wall_elapsed - monotonic_elapsed) > 2.0:
                         raise SafetyCheckError(
@@ -4285,11 +4437,19 @@ def _run_guard_impl(
                     _check_manager_binding(manifest_path, manifest, committed=True, rates=rates)
                     if _cancellation_requested(manifest_path, manifest):
                         raise _ConsumeCancelled("consume cancelled before write")
-                    check_clock_step()
-                    if not process_at <= now_func() < cutoff or window.remaining() <= 0:
+                    # Use one wall sample for the clock step and both bounds.
+                    now = now_func()
+                    if not math.isfinite(now) or window.remaining(now) <= 0:
                         raise SafetyCheckError("time", "dispatch window closed")
+                    check_clock_step(now)
+                    if now < process_at:
+                        raise SafetyCheckError("time", "dispatch window has not opened", transient=True)
                     write_started = True
                     yield
+            except _BeforeStdinError:
+                # A generic after_write=False cannot undo entry into the write guard.
+                write_started = False
+                raise
             except GuardError as error:
                 if write_started:
                     raise
@@ -4947,6 +5107,114 @@ def _disarm(manifest_path: Path) -> tuple[dict[str, Any], bool]:
         return initial, True
 
 
+def _check_cleanup_references(state: Path, path: Path, manifest: Mapping[str, Any]) -> None:
+    # Even a legacy manifest without the managed- prefix can have been adopted.
+    job = uuid.UUID(str(manifest["jobId"]))
+    managed = path.name.startswith("managed-") or manifest["schemaVersion"] == WINDOWS_MANIFEST_VERSION
+    for name in ("policy.json", "enrollment.json", "python-replacement.json", "install-verification.json"):
+        record = state / name
+        try:
+            info = record.lstat()
+        except FileNotFoundError:
+            if name == "policy.json" and managed:
+                raise GuardError("Cannot verify the manager policy. Keep this reservation.")
+            continue
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise GuardError("Cannot verify the manager record. Keep this reservation.")
+        saved = _load_json(record, manifest=False)
+        if name == "enrollment.json":
+            referenced = uuid.UUID(str(saved["jobId"])) == job
+        elif name == "install-verification.json":
+            referenced = not isinstance(saved.get("files"), Mapping) or path.name in saved["files"]
+        else:
+            ref = saved["currentJob"]
+            if ref is None:
+                continue
+            referenced = (not isinstance(ref, Mapping) or uuid.UUID(str(ref["jobId"])) == job
+                          or not isinstance(ref["manifestPath"], str)
+                          or not Path(ref["manifestPath"]).is_absolute()
+                          or Path(ref["manifestPath"]).resolve() == path)
+        if referenced:
+            raise GuardError("The manager still tracks this reservation. Keep its record.")
+
+
+def _check_cleanup_units(path: Path, manifest: Mapping[str, Any]) -> bool:
+    task = manifest["task"]["name"]
+    if task is None:
+        return False
+    job = uuid.UUID(str(manifest["jobId"]))
+    suffix = f"{manifest['target']['creditIdSha256'][:12]}-{job.hex[:8]}"
+    if task != f"codex-reset-consume-{suffix}.timer":
+        raise GuardError("The timer does not match this reservation.")
+    directory = _systemd_user_unit_directory()
+    _secure_systemd_unit_directory(directory)
+    timer, service = (directory / name for name in _systemd_unit_names(task))
+    if manifest["state"] == "CLEANED" and not any(os.path.lexists(p) for p in (timer, service)):
+        # Older cleanup could unlink a service while it was still running.
+        if _systemd_query(["list-units", "--all", "--plain", "--no-legend", "--no-pager",
+                           "--full", timer.name, service.name]).strip():
+            raise GuardError("The removed reservation is still loaded.")
+        return False
+    # Older installations can pin a different interpreter or guard. Check
+    # the service's manifest binding without running either of those files.
+    unit = _parse_systemd_unit_file(timer)["Timer"]["Unit"]
+    command = shlex.split(_parse_systemd_unit_file(service)["Service"]["ExecStart"])
+    if (unit != service.name or len(command) != 7 or command[3:5] != ["run", "--manifest"]
+            or _decode_systemd_literal_percent(command[5], "ExecStart") != str(path)
+            or command[6] != "--live"):
+        raise GuardError("The service does not match this reservation.")
+    _require_stopped_linux_units(timer, service)
+    return True
+
+
+def _cleanup_linux(path: Path, *, purge: bool) -> dict[str, Any]:
+    """Direct cleanup retires detached history. Only disarm requests cancellation."""
+    try:
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise GuardError("Invalid reservation file.")
+        path = path.resolve()
+        dispatch = DispatchLock(path)
+        state = dispatch.path.parent
+        with ManifestLock(state / "controller"), dispatch:
+            manifest = _load_json(path)
+            _validate_manifest(manifest)
+            result = manifest["state"]
+            execution = manifest.get("execution", {})
+            failure = execution.get("failureCode")
+            if (manifest["armed"] or result not in TERMINAL_STATES or result == "INDETERMINATE"
+                    or (failure and failure.startswith("POST_DISPATCH_")
+                        and failure not in {FAILURE_POST_DISPATCH_NO_CREDIT, FAILURE_POST_DISPATCH_NOTHING})
+                    or (execution.get("phase") == "postDispatch"
+                        and result not in {"SUCCEEDED", "NO_ACTION", "CLEANED"}
+                        and failure != FAILURE_POST_DISPATCH_NO_CREDIT)):
+                raise GuardError("Cleanup requires a stopped reservation with a known result.")
+            _check_cleanup_references(state, path, manifest)
+            with ManifestLock(path) as lock:
+                _cancellation_requested(path, manifest)  # Validate any existing marker.
+                remove_units = _check_cleanup_units(path, manifest)
+                if _load_json(path) != manifest:
+                    raise GuardError("Reservation changed during cleanup.")
+                log = _log_path(path, manifest)
+                if purge and (log.parent.is_symlink() or (state / "logs.lock").is_symlink()):
+                    raise GuardError("Invalid log directory or lock.")
+                with ManifestLock(state / "logs") if purge else contextlib.nullcontext():
+                    if remove_units and not _delete_task_best_effort(manifest["task"]["name"]):
+                        raise GuardError("Could not remove the scheduled job. The record was kept.")
+                    if purge:
+                        log.unlink(missing_ok=True)
+                        _cancel_path(path).unlink(missing_ok=True)
+                        path.unlink()
+                    else:
+                        _update_manifest_state(path, manifest, "CLEANED", armed=False)
+                        _log_event(path, manifest, "cleaned", purge=False)
+            if purge:
+                lock.path.unlink(missing_ok=True)
+        return manifest
+    except (OSError, KeyError, TypeError, ValueError, RuntimeError) as error:
+        raise GuardError("Cannot verify or clean up the reservation.") from error
+
+
 def _status_view(manifest: Mapping[str, Any]) -> dict[str, Any]:
     view = {
         "jobId": manifest["jobId"],
@@ -5068,6 +5336,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             _print_json(view)
             return 0
         if args.command == "cleanup":
+            if _is_linux():
+                manifest = _cleanup_linux(args.manifest, purge=args.purge)
+                if not args.purge:
+                    _print_json(_status_view(manifest))
+                return 0
             path = args.manifest.resolve()
             initial = _load_json(path)
             _validate_manifest(initial)

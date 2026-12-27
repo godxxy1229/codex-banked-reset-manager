@@ -352,6 +352,18 @@ class PythonRecoveryCase(unittest.TestCase):
         # systemd reports a unit whose interpreter is missing as failed.
         self.systemd.services[installer.MANAGER_SERVICE] = ("failed", "0")
 
+    def interrupt_before_disarm(self, *, older_release: bool = False) -> None:
+        self.install_with_old_python(older_release=older_release)
+        self.reserve()
+        self.remove_old_python()
+        with (mock.patch.object(installer, "_invoke_guard_cli", side_effect=KeyboardInterrupt),
+              self.assertRaises(KeyboardInterrupt)):
+            self.setup(FLAG)
+        self.assertIs(self.policy()["enabled"], False)
+        self.assertTrue((self.layout.state / "python-replacement.json").is_file())
+        self.interpreter(self.old_python.name)
+        self.assertIsNone(installer._pinned_python_problem(self.old_python))
+
     def assert_uses_python(self, python: Path) -> None:
         service = (self.layout.unit_dir / installer.MANAGER_SERVICE).read_bytes()
         self.assertEqual(installer._exec_start(service)[0], str(python))
@@ -699,18 +711,6 @@ class ReservationTests(PythonRecoveryCase):
         self.assertEqual(self.setup(FLAG)["automaticUse"], "paused")
         self.assertEqual(len(self.guard_calls), 1)
         self.assertEqual(self.manifest.read_bytes(), before)
-
-    def interrupt_before_disarm(self) -> None:
-        self.install_with_old_python()
-        self.reserve()
-        self.remove_old_python()
-        with (mock.patch.object(installer, "_invoke_guard_cli", side_effect=KeyboardInterrupt),
-              self.assertRaises(KeyboardInterrupt)):
-            self.setup(FLAG)
-        self.assertIs(self.policy()["enabled"], False)
-        self.assertTrue((self.layout.state / "python-replacement.json").is_file())
-        self.interpreter(self.old_python.name)
-        self.assertIsNone(installer._pinned_python_problem(self.old_python))
 
     def test_restored_python_can_only_finish_the_pending_cancellation(self) -> None:
         for reuse in (False, True):

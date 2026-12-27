@@ -1,4 +1,4 @@
-# Windows native manager · v3.0.0-beta.13
+# Windows native manager · v3.0.0-beta.14
 
 The same x64 executable is the installer, manager, tray and scheduled guard.
 The window is optional. There is no UI startup task, permanent Codex process,
@@ -19,6 +19,10 @@ work area the entire client area scrolls to keep focused actions visible. Use
 the wheel, Page Up, Page Down or Tab. When scrolling moves a focused action
 out of view, focus moves to a visible button. Enter and Space cannot activate
 a hidden action. Setup and Details expose their text to screen readers.
+When a client requests accessibility information, the status control uses
+[MSAA direct annotation](https://learn.microsoft.com/en-us/windows/win32/winauto/using-direct-annotation)
+to report a static text role. The Windows package check reads the role
+and verifies the spoken status changes when the preview is paused.
 Press F1 or select **Quick guide** in setup, Details or the tray to see how
 automatic use works. The four examples are local. Only the **Codex setup**
 link opens the browser. The guide never appears automatically.
@@ -65,6 +69,18 @@ points to setup. An unreadable task calls for another check. The optional `syncS
 `ready`, `disabled`, `missing` or `unknown`. A missing or disabled reset task
 shows **Check reservation**. Pause automatic use and check setup before
 starting it again. A file-only restore leaves the scheduler unchanged.
+After sync confirms a missing or disabled reset task, it records
+`CONSUME_MISSING` or `CONSUME_DISABLED`. Turning a task back on by hand does
+not clear that hold. If registration fails during verification, the manager
+keeps its link to the task until it can verify that cleanup is safe.
+A failed pause leaves the pause action highlighted while automatic use is
+still on. F5 can finish pending cleanup without enrolling a new reset.
+
+A newly discovered earlier reset may leave too little time to schedule
+either reset afresh. In this case `EARLIER_TOO_LATE` keeps the existing task
+on hold. F5 requests a fresh check. The guard still verifies the account,
+the earliest eligible reset, consent and the deadline immediately before use.
+No additional timer or background polling is needed.
 
 A pending write and a final unconfirmed result share the same durable safety
 rule. `lastResultProvisional` distinguishes them for display. A new result
@@ -272,7 +288,9 @@ isolated desktop. It compares GDI and USER counts after 20 and 220 toggles.
 Each Windows runner also runs `tests/ci_signed_cli.ps1 -Version All` with
 its platform packages for 0.144.1, 0.178.0 and 0.180.0. The test verifies a pinned npm digest, PE architecture and OpenAI
 signature, then calls `check-cli` to check the version and reset schema in a
-temporary profile. No sign-in is required. On x64, `-Architecture arm64
+temporary profile. A second empty profile tests initialization with the
+verified CLI. Empty and single-credit lists are synthetic. No sign-in is
+required. On x64, `-Architecture arm64
 -InspectOnly` checks the package without executing the ARM64 CLI.
 On non-PR runs a separate Windows ARM64 job verifies the checksum of an x64
 test binary from the same workflow run and runs the nine isolated COM tests.

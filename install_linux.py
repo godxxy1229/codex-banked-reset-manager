@@ -32,7 +32,7 @@ from types import ModuleType
 from typing import Any, Iterator, Mapping, Sequence
 
 
-APP_VERSION = "3.0.0-beta.13"
+APP_VERSION = "3.0.0-beta.14"
 MINIMUM_CODEX_VERSION = (0, 144, 1)
 MANIFEST_MAX_BYTES = 256 * 1024
 MANAGER_SERVICE = "codex-reset-manager-sync.service"
@@ -380,12 +380,18 @@ def _parse_manager_environment(data: bytes) -> dict[str, str]:
             name, value = word.split("=", 1)
             if re.fullmatch(r"[A-Z_][A-Z0-9_]*", name) is None or name in environment:
                 raise InstallError("Existing ManagerSync environment pin is ambiguous.")
+            if "%" in value.replace("%%", ""):
+                raise InstallError("Existing ManagerSync environment contains a systemd specifier.")
             environment[name] = value.replace("%%", "%")
-    if set(environment) != MANAGER_ENVIRONMENT_KEYS:
+    if environment.keys() - {"NPM_CONFIG_PREFIX"} != MANAGER_ENVIRONMENT_KEYS:
         raise InstallError(
             "Existing ManagerSync environment must contain exactly CODEX_HOME, "
-            "CODEX_RESET_NPM, and PATH."
+            "CODEX_RESET_NPM, and PATH, with an optional NPM_CONFIG_PREFIX."
         )
+    if "NPM_CONFIG_PREFIX" in environment:
+        prefix = Path(environment["NPM_CONFIG_PREFIX"])
+        if not prefix.is_absolute() or ".." in prefix.parts:
+            raise InstallError("Existing ManagerSync npm prefix must be an absolute path.")
     return environment
 
 
@@ -436,15 +442,28 @@ def _validate_safe_linux_path(
         raise InstallError(f"{description} is not executable.")
 
 
+def _missing_npm_path(description: str) -> InstallError:
+    return InstallError(
+        f"{description} was not found.\n"
+        "Check 'command -v npm' and 'command -v node'. Use npm and node in the same directory "
+        "with Codex installed globally.\n"
+        "To change npm, use your absolute path, e.g. 'sh setup-linux.sh --npm-path /opt/node/bin/npm'."
+    )
+
+
 def _validate_npm_launcher_link(path: Path, description: str) -> None:
     try:
         metadata = path.lstat()
+    except (FileNotFoundError, NotADirectoryError) as error:
+        raise _missing_npm_path(description) from error
     except OSError as error:
         raise InstallError(f"{description} could not be inspected.") from error
     _safe_linux_owner(metadata, description)
     if path.is_symlink():
         try:
             target = path.resolve(strict=True)
+        except (FileNotFoundError, NotADirectoryError) as error:
+            raise _missing_npm_path(f"{description} symbolic-link target") from error
         except OSError as error:
             raise InstallError(f"{description} symbolic-link target is invalid.") from error
         _validate_safe_linux_path(
@@ -467,6 +486,8 @@ def _validate_npm_launcher(path: Path) -> Path:
         raise InstallError("npm launcher path contains a control character.")
     try:
         launcher_directory = candidate.parent.resolve(strict=True)
+    except (FileNotFoundError, NotADirectoryError) as error:
+        raise _missing_npm_path("npm launcher directory") from error
     except OSError as error:
         raise InstallError("npm launcher directory could not be resolved.") from error
     _validate_safe_linux_path(
@@ -492,25 +513,24 @@ def _pinned_npm_environment(npm: Path) -> dict[str, str]:
 
 
 @contextlib.contextmanager
-def _pinned_npm_process_environment(npm: Path) -> Iterator[None]:
-    previous_npm = os.environ.get("CODEX_RESET_NPM")
-    previous_path = os.environ.get("PATH")
-    os.environ["CODEX_RESET_NPM"] = str(npm)
-    os.environ["PATH"] = _deterministic_path(npm)
+def _pinned_npm_process_environment(npm: Path, pins: Mapping[str, str] | None = None) -> Iterator[None]:
+    environment = {"CODEX_RESET_NPM": str(npm), "PATH": _deterministic_path(npm), **(pins or {})}
+    # A pinned lookup must not depend on interactive npm configuration,
+    # including the lowercase prefix npm may pass to scripts.
+    config = {key for key in os.environ if key.upper().startswith("NPM_CONFIG_")} if pins else set()
+    previous = {key: os.environ[key] for key in config | environment.keys() if key in os.environ}
     try:
+        for key in config:
+            del os.environ[key]
+        os.environ.update(environment)
         yield
     finally:
-        if previous_npm is None:
-            os.environ.pop("CODEX_RESET_NPM", None)
-        else:
-            os.environ["CODEX_RESET_NPM"] = previous_npm
-        if previous_path is None:
-            os.environ.pop("PATH", None)
-        else:
-            os.environ["PATH"] = previous_path
+        for key in environment:
+            os.environ.pop(key, None)
+        os.environ.update(previous)
 
 
-def _existing_npm_pin(layout: Layout, *, verify_loaded: bool) -> Path | None:
+def _existing_npm_pin(layout: Layout, *, verify_loaded: bool) -> tuple[Path, str | None] | None:
     service_path = layout.unit_dir / MANAGER_SERVICE
     if not service_path.exists():
         return None
@@ -529,7 +549,7 @@ def _existing_npm_pin(layout: Layout, *, verify_loaded: bool) -> Path | None:
         raise InstallError("Existing ManagerSync PATH does not match its npm pin.")
     if verify_loaded:
         _validate_loaded_unit(MANAGER_SERVICE, service_path, service_bytes)
-    return npm
+    return npm, environment.get("NPM_CONFIG_PREFIX")
 
 
 def _select_npm(layout: Layout, requested: Path | None) -> Path:
@@ -537,21 +557,24 @@ def _select_npm(layout: Layout, requested: Path | None) -> Path:
         return _validate_npm_launcher(requested)
     existing = _existing_npm_pin(layout, verify_loaded=True)
     if existing is not None:
-        return existing
+        return existing[0]
     discovered = shutil.which("npm")
     if not discovered:
-        raise InstallError("npm was not found on the interactive PATH.")
+        raise _missing_npm_path("npm on the interactive PATH")
     return _validate_npm_launcher(Path(discovered))
 
 
 def _require_child_npm_context(layout: Layout) -> Path:
-    pinned = _existing_npm_pin(layout, verify_loaded=True)
-    if pinned is None:
+    pin = _existing_npm_pin(layout, verify_loaded=True)
+    if pin is None:
         raise InstallError("ManagerSync has no verified npm environment pin.")
-    inherited_npm = os.environ.get("CODEX_RESET_NPM")
-    inherited_path = os.environ.get("PATH")
-    if inherited_npm != str(pinned) or inherited_path != _deterministic_path(pinned):
+    pinned, prefix = pin
+    if (os.environ.get("CODEX_RESET_NPM") != str(pinned)
+            or os.environ.get("PATH") != _deterministic_path(pinned)):
         raise InstallError("Child npm environment differs from the loaded ManagerSync pin.")
+    if prefix is not None and (os.environ.get("NPM_CONFIG_PREFIX") != prefix or any(
+            value != prefix for key, value in os.environ.items() if key.upper() == "NPM_CONFIG_PREFIX")):
+        raise InstallError("Child npm prefix differs from the loaded ManagerSync pin.")
     return pinned
 
 
@@ -726,9 +749,12 @@ def _validate_full_cli_trust(guard_path: Path, codex_path: Path) -> Mapping[str,
 
 
 def _validate_full_cli_trust_pinned(
-    guard_path: Path, codex_path: Path, npm: Path
+    guard_path: Path, codex_path: Path, npm: Path, service: bytes | None = None
 ) -> Mapping[str, Any]:
-    with _pinned_npm_process_environment(npm):
+    # The guard independently resolves npm root -g and compares the exact
+    # package with codex_path. Do that check under the actual rendered pins.
+    pins = _parse_manager_environment(service) if service is not None else None
+    with _pinned_npm_process_environment(npm, pins):
         return _validate_full_cli_trust(guard_path, codex_path)
 
 
@@ -788,9 +814,25 @@ def _runtime_npm(runtime: RuntimeFiles) -> Path:
     return runtime.npm
 
 
+def _manager_pins(runtime: RuntimeFiles) -> dict[str, str]:
+    npm = _runtime_npm(runtime)
+    pins = {"CODEX_HOME": str(runtime.codex_home), "CODEX_RESET_NPM": str(npm),
+            "PATH": _deterministic_path(npm)}
+    # Derive the prefix from the selected global package, including npmrc
+    # and launcher defaults. Do not persist arbitrary interactive npm options.
+    for package in runtime.codex.parents:
+        if package.parts[-4:] == ("lib", "node_modules", "@openai", "codex"):
+            pins["NPM_CONFIG_PREFIX"] = str(package.parents[3])
+            break
+    return pins
+
+
 def _manager_service(runtime: RuntimeFiles, layout: Layout) -> bytes:
     assert runtime.manager is not None
-    npm = _runtime_npm(runtime)
+    pins = _manager_pins(runtime)
+    home = pins.pop("CODEX_HOME")
+    npm_environment = " ".join(_unit_quote(f"{key}={value}") for key, value in pins.items())
+    unset = "UnsetEnvironment=npm_config_prefix\n" if "NPM_CONFIG_PREFIX" in pins else ""
     arguments = " ".join(
         _unit_quote(item)
         for item in (
@@ -810,9 +852,9 @@ def _manager_service(runtime: RuntimeFiles, layout: Layout) -> bytes:
         "Type=oneshot\n"
         f"ExecStart={arguments}\n"
         f"WorkingDirectory={_unit_scalar_path(layout.root)}\n"
-        f"Environment={_unit_quote('CODEX_HOME=' + str(runtime.codex_home))}\n"
-        f"Environment={_unit_quote('CODEX_RESET_NPM=' + str(npm))} "
-        f"{_unit_quote('PATH=' + _deterministic_path(npm))}\n"
+        f"Environment={_unit_quote('CODEX_HOME=' + home)}\n"
+        f"Environment={npm_environment}\n"
+        f"{unset}"
         "UMask=0077\n"
         "NoNewPrivileges=yes\n"
         # A changed CLI may require a full npm provenance audit followed by a
@@ -822,11 +864,13 @@ def _manager_service(runtime: RuntimeFiles, layout: Layout) -> bytes:
 
 
 def _manager_timer() -> bytes:
+    # Anchor the first check to this activation. The user manager may have
+    # started hours ago, including when setup repairs an elapsed timer.
     return (
         "[Unit]\n"
         "Description=Check Codex usage-limit resets every 30 minutes\n\n"
         "[Timer]\n"
-        "OnStartupSec=1min\n"
+        "OnActiveSec=1min\n"
         "OnUnitActiveSec=30min\n"
         "Persistent=true\n"
         "AccuracySec=1s\n"
@@ -966,7 +1010,9 @@ def _loaded_unit_properties(name: str) -> dict[str, str]:
         if not re.fullmatch("[0-9]+", properties["MainPID"]):
             raise InstallError("Cannot confirm the reservation service PID.")
         if properties["ActiveState"] not in {"inactive", "failed"} or properties["MainPID"] != "0":
-            raise _ReservationChanged("The reservation service has not stopped.")
+            raise _ReservationChanged(
+                "The reservation service has not stopped. Wait for it to finish and retry setup."
+            )
     return properties
 
 
@@ -1061,39 +1107,74 @@ def _assert_parent_locks_held(layout: Layout) -> None:
 
 
 def _manifest_inventory(layout: Layout) -> list[tuple[Path, dict[str, Any]]]:
-    result = []
-    if not layout.manifests.exists():
-        return result
-    for path in sorted(layout.manifests.glob("*.json")):
+    return [(path.resolve(), value) for path, value in _iter_manifests(layout)]
+
+
+def _reservation_names(directory: Path) -> list[str]:
+    # glob can silently yield no entries on a read error. Only an absent
+    # directory on a fresh installation is evidence of an empty inventory.
+    try:
+        try:
+            directory.lstat()
+        except FileNotFoundError:
+            return []
+        return os.listdir(directory)
+    except OSError as error:
+        raise InstallError(f"Cannot list {directory}. Check folder permissions and try again.") from error
+
+
+def _iter_manifests(layout: Layout) -> Iterator[tuple[Path, dict[str, Any]]]:
+    # Stream every file in order. Callers resolve only the paths they keep
+    # or compare, so state-only scans avoid walking every parent per file.
+    names = _reservation_names(layout.manifests)
+    names.sort(key=os.path.normcase)
+    for name in names:
+        if not os.path.normcase(name).endswith(".json"):
+            continue
+        path = layout.manifests / name
         if path.is_symlink():
             raise InstallError("A reservation manifest must not be a symbolic link.")
         manifest = _read_json(path, "Manifest", manifest=True)
         state = manifest.get("state")
         if not isinstance(state, str):
             raise InstallError(f"Manifest state is invalid: {path}")
-        result.append((path.resolve(), manifest))
-    return result
+        yield path, manifest
+
+
+def _has_nonterminal_manifest(layout: Layout) -> bool:
+    # Do not short-circuit: an invalid later file must still block setup.
+    found = False
+    for _, manifest in _iter_manifests(layout):
+        if manifest["state"] not in TERMINAL_STATES:
+            found = True
+    return found
 
 
 def _tracked_one_shot(
     layout: Layout, current: object
 ) -> tuple[Path, dict[str, Any], str, Path] | None:
-    inventory = _manifest_inventory(layout)
-    active = [(path, value) for path, value in inventory if value["state"] not in TERMINAL_STATES]
-    if len(active) > 1:
+    active = referenced = None
+    active_count = 0
+    for path, value in _iter_manifests(layout):
+        if value["state"] not in TERMINAL_STATES:
+            active_count += 1
+            active = path.resolve(), value
+        elif isinstance(current, Mapping) and value.get("jobId") == current.get("jobId"):
+            resolved = path.resolve()
+            if str(resolved) == current.get("manifestPath"):
+                referenced = resolved, value
+    if active_count > 1:
         raise InstallError("More than one nonterminal manifest exists.")
-    if active:
-        path, manifest = active[0]
+    if active is not None:
+        path, manifest = active
     else:
         # A failed pre-dispatch check can acquire a retired Python pin during
         # bootstrap. A disarm can have completed without stopping its timer.
         if not isinstance(current, Mapping):
             return None
-        for path, manifest in inventory:
-            if str(path) == current.get("manifestPath") and manifest.get("jobId") == current.get("jobId"):
-                break
-        else:
+        if referenced is None:
             raise InstallError("The current reservation is missing or changed.")
+        path, manifest = referenced
         execution = manifest.get("execution")
         failed_check = (manifest["state"] == "FAILED" and isinstance(execution, Mapping)
                         and execution.get("failureCode") in {
@@ -1149,16 +1230,29 @@ def _reservation_files(
     return files
 
 
+def _check_reservation_home(path: Path, manifest: Mapping[str, Any], home: Path) -> None:
+    if manifest["state"] in TERMINAL_STATES or not path.name.startswith("managed-"):
+        return
+    pin = manifest.get("runtime")
+    if not isinstance(pin, Mapping) or pin.get("codexHome") != str(home):
+        raise InstallError(
+            "The active reservation uses a different CODEX_HOME. Keep its original home, "
+            "wait for it to finish or run codex-reset-manager pause before changing homes."
+        )
+
+
 def _active_manifest_snapshot(
-    layout: Layout, runtime: RuntimeFiles, current: object = None
+    layout: Layout, runtime: RuntimeFiles, current: object = None, *, checking_hold: bool = False
 ) -> tuple[dict[Path, str], dict[str, UnitState]]:
     tracked = _tracked_one_shot(layout, current)
     if tracked is None:
         return {}, {}
     path, manifest, task_name, service_path = tracked
+    _check_reservation_home(path, manifest, runtime.codex_home)
     terminal = manifest["state"] in TERMINAL_STATES
     # Never switch runtimes underneath a still-armed user timer.
     service = _snapshot(service_path).data
+    retired = None
     if terminal:
         # Old launchers are evidence only. Never probe a retired interpreter.
         words = _exec_start(service)
@@ -1182,7 +1276,11 @@ def _active_manifest_snapshot(
     if not terminal and path.with_suffix(".json.cancel") in files:
         raise InstallError("The reservation has a pending cancellation.")
     state = _unit_state(task_name)
-    if manifest["state"] != "INDETERMINATE" and state != UnitState(not terminal, not terminal):
+    # A failed guard may have lost the bus during disable --now. Only the
+    # initial hold check may inspect that state, never the commit or rollback.
+    if retired is not None and checking_hold and manifest["state"] == "FAILED" and state.active:
+        _installed_manager(layout, runtime, retired.python, retired.guard)
+    elif manifest["state"] != "INDETERMINATE" and state != UnitState(not terminal, not terminal):
         raise InstallError("The reservation timer is not in its expected state.")
     _verify_reservation_units(files)
     return files, {task_name: state}
@@ -1221,7 +1319,11 @@ def _check_manager_root(layout: Layout, words: Sequence[str], source: str) -> No
 
 def _check_other_reservations(layout: Layout) -> None:
     """An older setup could move both launchers while leaving a live job behind."""
-    for service in layout.unit_dir.glob("codex-reset-consume-*.service"):
+    batch: list[tuple[str, str, Path]] = []
+    for name in _reservation_names(layout.unit_dir):
+        if not name.startswith("codex-reset-consume-") or not name.endswith(".service"):
+            continue
+        service = layout.unit_dir / name
         timer = service.with_suffix(".timer").name
         if not CONSUME_UNIT_RE.fullmatch(timer):
             continue
@@ -1235,9 +1337,56 @@ def _check_other_reservations(layout: Layout) -> None:
                 or not re.fullmatch(r"managed-[0-9a-f]{32}\.json", manifest.name)
                 or manifest.resolve() != manifest):
             raise InstallError(f"Unexpected reservation path for {service.name}: {manifest}")
+        batch.append((timer, service.name, manifest))
+        if len(batch) == 64:
+            _check_other_batch(layout, batch)
+            batch.clear()
+    if batch:
+        _check_other_batch(layout, batch)
+
+
+def _stopped_previous_units(names: list[str], *, timer: bool) -> set[str]:
+    """Return stopped units only after a complete, unaliased systemd reply."""
+    pending = set(names)
+    if not 1 <= len(names) <= 64 or len(pending) != len(names):
+        raise InstallError("Invalid previous reservation unit list.")
+    field, expected = ("UnitFileState", "disabled") if timer else ("MainPID", "0")
+    fields = {"Id", "LoadState", "ActiveState", field}
+    result = _systemctl("show", "--no-pager", *(f"--property={key}" for key in sorted(fields)), *names)
+    if result.returncode or result.stderr:
+        raise InstallError("Cannot confirm previous reservation unit states.")
+    stopped = set()
+    for block in result.stdout.removesuffix("\n").split("\n\n"):
+        row: dict[str, str] = {}
+        for line in block.splitlines():
+            key, sep, value = line.partition("=")
+            if not sep or key in row or not value:
+                raise InstallError("Invalid previous reservation unit properties.")
+            row[key] = value
+        if set(row) != fields or row["Id"] not in pending or row["LoadState"] != "loaded":
+            raise InstallError("Cannot confirm a loaded unit for every previous reservation.")
+        pending.remove(row["Id"])
+        if row["ActiveState"] in {"inactive", "failed"} and row[field] == expected:
+            stopped.add(row["Id"])
+    if pending:
+        raise InstallError("Missing previous reservation unit states.")
+    return stopped
+
+
+def _check_other_batch(layout: Layout, batch: Sequence[tuple[str, str, Path]]) -> None:
+    timers = _stopped_previous_units([timer for timer, _, _ in batch], timer=True)
+    # Preserve the original order and stop at the first live timer. Its
+    # service and manifest cannot establish that the reservation is safe.
+    names = []
+    for timer, name, _ in batch:
+        if timer not in timers:
+            break
+        names.append(name)
+    services = _stopped_previous_units(names, timer=False) if names else set()
+    for timer, name, manifest in batch:
         # A later sync may have disabled the foreign timer without revoking
         # consent. A stopped task is harmless only after the job itself ended.
-        if _unit_state(timer) == UnitState(False, False) and _service_stopped(service.name):
+        if timer in timers and name in services:
             if not manifest.exists():
                 continue
             if manifest.is_symlink() or not manifest.is_file():
@@ -1468,14 +1617,19 @@ def _pause_for_python_change(layout: Layout, runtime: RuntimeFiles) -> None:
     policy_before = _snapshot(policy_path)
     policy = _read_json(policy_path, "Manager policy") if policy_before.exists else {}
     current = policy.get("currentJob")
+    tracked = _tracked_one_shot(layout, current)
+    if prior.exists and tracked and tracked[1]["state"] == "FAILED":
+        # The timer fired after consent was withdrawn. Preserve the guard's
+        # result and let setup verify both recovery records before publication.
+        return
     if prior.exists and _read_json(pending, "Pending cancellation").get("currentJob") != current:
         raise InstallError("The pending cancellation belongs to another reservation.")
-    tracked = _tracked_one_shot(layout, current)
     if tracked is None or tracked[1]["state"] in TERMINAL_STATES - {"DISARMED"}:
         if prior.exists:
             raise InstallError("The reservation being cancelled changed. Nothing was cancelled.")
         return
     path, manifest, task_name, service_path = tracked
+    _check_reservation_home(path, manifest, runtime.codex_home)
     disarmed = manifest["state"] == "DISARMED"
     stopped = UnitState(False, False)
     if not prior.exists:
@@ -1605,12 +1759,13 @@ def _assert_snapshots_unchanged(
 
 
 def _manager_environment(layout: Layout, runtime: RuntimeFiles) -> dict[str, str]:
-    npm = _runtime_npm(runtime)
-    environment = _pinned_npm_environment(npm)
+    pins = _manager_pins(runtime)
+    environment = {key: value for key, value in os.environ.items()
+                   if "NPM_CONFIG_PREFIX" not in pins or key.upper() != "NPM_CONFIG_PREFIX"}
+    environment.update(pins)
     environment["CODEX_RESET_MANAGER_ROOT"] = str(layout.root)
     environment["CODEX_RESET_MANAGER_RUNTIME_INSTALLER"] = str(runtime.installer)
     environment["CODEX_RESET_MANAGER_RUNTIME_GUARD"] = str(runtime.guard)
-    environment["CODEX_HOME"] = str(runtime.codex_home)
     return environment
 
 
@@ -1629,7 +1784,13 @@ def _invoke_manager(
 
 def _wrapper(runtime: RuntimeFiles, layout: Layout) -> bytes:
     assert runtime.manager is not None
-    npm = _runtime_npm(runtime)
+    pins = _manager_pins(runtime)
+    exports = [f"{key}={shlex.quote(value)}" for key, value in pins.items()]
+    # Retired Python verification relies on the nine-line wrapper format.
+    if "NPM_CONFIG_PREFIX" in pins:
+        environment = f"unset npm_config_prefix\nexport {' '.join(exports[:2])}\nexport {' '.join(exports[2:])}"
+    else:
+        environment = "\n".join("export " + word for word in exports)
     command = " ".join(
         shlex.quote(os.fspath(item))
         for item in (
@@ -1645,9 +1806,7 @@ def _wrapper(runtime: RuntimeFiles, layout: Layout) -> bytes:
         "Run sh setup-linux.sh from the source folder to repair this installation."
     )
     return (
-        f"#!/bin/sh\nexport CODEX_HOME={shlex.quote(str(runtime.codex_home))}\n"
-        f"export CODEX_RESET_NPM={shlex.quote(str(npm))}\n"
-        f"export PATH={shlex.quote(_deterministic_path(npm))}\n"
+        f"#!/bin/sh\n{environment}\n"
         f"if [ ! -x {shlex.quote(str(runtime.python))} ]; then\n"
         f"    printf '%s\\n' {shlex.quote(missing)} >&2\n"
         "    exit 127\n"
@@ -1689,7 +1848,8 @@ def _verification_record(
 
 
 def _verified_hold_failure(
-    saved: bytes, policy: Mapping[str, Any], files: Mapping[Path, str], states: Mapping[str, UnitState]
+    saved: FileSnapshot, policy: Mapping[str, Any], files: Mapping[Path, str],
+    states: Mapping[str, UnitState], replacement: FileSnapshot,
 ) -> bool:
     """Prove the single transition a paused guard can make while setup is away.
 
@@ -1701,9 +1861,9 @@ def _verified_hold_failure(
     if not isinstance(current, Mapping) or len(states) != 1 or len(files) != 3:
         return False
     path = Path(current["manifestPath"])
-    timer, stopped = next(iter(states.items()))
+    timer = next(iter(states))
     if (path not in files or not path.name.startswith("managed-")
-            or stopped != UnitState(False, False) or _reservation_sha256(path) != files[path]):
+            or _reservation_sha256(path) != files[path]):
         return False
     manifest = _read_json(path, "Reservation", manifest=True)
     execution = manifest.get("execution")
@@ -1717,15 +1877,65 @@ def _verified_hold_failure(
             or execution.get("failureCode") != "PRE_DISPATCH_TASK_CONTRACT"):
         return False
     _parse_utc(execution.get("terminalAt"), "terminalAt")
+    if replacement.exists:
+        # A second interruption can leave the new policy's retired Python
+        # digest on disk. Only bootstrap may validate it, with the timer off.
+        reference = dict(current)
+        if "retiredPythonSha256" in reference:
+            if states[timer].active:
+                return False
+            del reference["retiredPythonSha256"]
+        if replacement.data != _replacement_record(manifest, files, reference):
+            return False
+        if not saved.exists or saved.data == _verification_record(files, states):
+            return True
     for state in ("ARMED", "WAITING"):
         before = dict(manifest, state=state, armed=True, execution={
             "phase": "preDispatch", "result": None, "failureCode": None, "terminalAt": None,
         })
         data = (json.dumps(before, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode()
         original = {**files, path: hashlib.sha256(data).hexdigest()}
-        if saved == _verification_record(original, {timer: UnitState(True, True)}):
+        if saved.data == _verification_record(original, {timer: UnitState(True, True)}):
             return True
     return False
+
+
+def _recheck_held_reservation(
+    layout: Layout, policy: Mapping[str, Any], snapshots: Mapping[Path, FileSnapshot],
+    files: Mapping[Path, str], states: dict[str, UnitState],
+) -> dict[str, UnitState]:
+    saved = snapshots[layout.state / "install-verification.json"]
+    replacement = snapshots[layout.state / "python-replacement.json"]
+    mismatch = InstallError(
+        "Cannot verify the original reservation. Check the saved job and units before retrying setup."
+    )
+    if (not files or not policy.get("currentJob") or policy.get("enabled") is not False
+            or (_unverified(policy) and not saved.exists)):
+        raise mismatch
+    if not replacement.exists and saved.data == _verification_record(files, states):
+        return states
+    if not _verified_hold_failure(saved, policy, files, states, replacement):
+        raise mismatch
+
+    # Only a verified pre-dispatch failure permits another disable --now.
+    # Never restart a failed one-shot, even if publication later rolls back.
+    name, state = next(iter(states.items()))
+    if not state.active:
+        return states
+    stopped = {name: UnitState(False, False)}
+    try:
+        _assert_snapshots_unchanged(files, states)
+        if ((layout.state / "enrollment.json").exists()
+                or any(_snapshot(path) != original for path, original in snapshots.items())):
+            raise InstallError("Manager state changed before stopping the timer.")
+        _systemctl("disable", "--now", name)
+        _assert_snapshots_unchanged(files, stopped)
+    except (InstallError, OSError) as error:
+        raise InstallError(
+            f"Cannot confirm the failed reservation has stopped ({error}). "
+            "Check the systemd user session and retry the same setup command."
+        ) from error
+    return stopped
 
 
 def _resume_unit_reload(layout: Layout) -> None:
@@ -1823,8 +2033,9 @@ def _rollback_normal_install(
             if policy_path.read_bytes() != rendered:
                 raise InstallError("Safe rollback policy readback changed.")
             if block_code == "INSTALL_TASK_UNVERIFIED":
-                _atomic_write(layout.state / "install-verification.json",
-                              _verification_record(active_files, active_states), 0o600)
+                verification = layout.state / "install-verification.json"
+                if not _snapshot(verification).exists:
+                    _atomic_write(verification, _verification_record(active_files, active_states), 0o600)
                 errors.append("could not verify the one-shot; automation was paused and blocked. "
                               "Restore the systemd connection and run setup again")
             else:
@@ -1852,7 +2063,9 @@ def _install_normal(args: argparse.Namespace) -> dict[str, Any]:
     python = _validate_python(args.python_path)
     _resume_unit_reload(layout)
     npm = _select_npm(layout, args.npm_path)
-    codex = _discover_codex(args.codex_path, npm)
+    prefix = _existing_manager_environment(layout).get("NPM_CONFIG_PREFIX") if not args.npm_path else None
+    with _pinned_npm_process_environment(npm, {"NPM_CONFIG_PREFIX": prefix} if prefix else None):
+        codex = _discover_codex(args.codex_path, npm)
     codex_home = _select_codex_home(layout, args.codex_home)
     _time_synchronized()
 
@@ -1869,14 +2082,16 @@ def _install_normal(args: argparse.Namespace) -> dict[str, Any]:
 
     # A fresh or changed CLI must be proven before it can be pinned into a
     # controller policy.  The immutable guard owns the npm/Sigstore parser.
-    trusted_cli = _validate_full_cli_trust_pinned(guard, codex, npm)
+    expected_service = _manager_service(runtime, layout)
+    trusted_cli = _validate_full_cli_trust_pinned(guard, codex, npm, expected_service)
 
     policy_path = layout.state / "policy.json"
     service_path = layout.unit_dir / MANAGER_SERVICE
     timer_path = layout.unit_dir / MANAGER_TIMER
-    paths = (policy_path, service_path, timer_path, layout.wrapper)
     enrollment = layout.state / "enrollment.json"
     verification = layout.state / "install-verification.json"
+    pending = layout.state / "python-replacement.json"
+    paths = (policy_path, service_path, timer_path, layout.wrapper, verification, pending)
     _wait_manager_inactive()
     with _installer_locks(layout):
         _check_installation_root(layout)
@@ -1886,20 +2101,21 @@ def _install_normal(args: argparse.Namespace) -> dict[str, Any]:
         # Cancel before the snapshots so rollback cannot restore old consent.
         if args.pause_and_replace_python:
             _pause_for_python_change(layout, runtime)
-        elif (layout.state / "python-replacement.json").exists():
-            raise InstallError("Cancellation is incomplete. Retry with --pause-and-replace-python.")
         snapshots = {path: _snapshot(path) for path in paths}
+        if snapshots[pending].exists and not args.pause_and_replace_python:
+            raise InstallError("Cancellation is incomplete. Retry with --pause-and-replace-python.")
         original = snapshots[policy_path]
         previous = _read_json(policy_path, "Manager policy") if original.exists else {}
         current = previous.get("currentJob")
-        active_files, active_states = _active_manifest_snapshot(layout, runtime, current)
-        record = _snapshot(verification)
         rechecking = _unverified(previous)
-        if rechecking or record.exists:
-            if (not active_files or not current or previous.get("enabled") is not False
-                    or (record.data != _verification_record(active_files, active_states)
-                        and not _verified_hold_failure(record.data, previous, active_files, active_states))):
-                raise InstallError("Cannot verify the original reservation. Automatic use remains paused.")
+        checking_hold = rechecking or snapshots[verification].exists or snapshots[pending].exists
+        active_files, active_states = _active_manifest_snapshot(
+            layout, runtime, current, checking_hold=checking_hold
+        )
+        if checking_hold:
+            active_states = _recheck_held_reservation(
+                layout, previous, snapshots, active_files, active_states
+            )
 
     policy = _bootstrap_policy(layout, runtime, original)
     if policy.get("runtimeInstaller") != str(installer) or policy.get("runtimeGuard") != str(guard):
@@ -1922,7 +2138,6 @@ def _install_normal(args: argparse.Namespace) -> dict[str, Any]:
     policy["updatedAtUtc"] = timestamp
     _validate_policy_with_manager(manager, policy)
     rendered_policy = _json_bytes(policy)
-    expected_service = _manager_service(runtime, layout)
     expected_timer = _manager_timer()
     pending_reload = layout.state / "install-reload.json"
     unit_digests = {
@@ -1947,7 +2162,6 @@ def _install_normal(args: argparse.Namespace) -> dict[str, Any]:
     with _installer_locks(layout):
         if (enrollment.exists() or pending_reload.exists()
                 or any(_snapshot(path) != snapshots[path] for path in paths)
-                or _snapshot(verification) != record
                 or _active_manifest_snapshot(layout, runtime, current) != (active_files, active_states)
                 or _unit_state(MANAGER_TIMER) != prior_state):
             raise InstallError("Manager state changed during installation. Retry setup.")
@@ -1972,9 +2186,12 @@ def _install_normal(args: argparse.Namespace) -> dict[str, Any]:
             _assert_snapshots_unchanged(active_files, active_states)
             if _snapshot(policy_path).data != rendered_policy:
                 raise InstallError("Manager policy changed during installation.")
+            if any(_snapshot(path) != snapshots[path] for path in (verification, pending)):
+                raise InstallError("Setup recovery records changed during installation.")
             pending_reload.unlink()
-            if record.exists and _snapshot(verification) == record:
-                verification.unlink()
+            for path in (verification, pending):
+                if snapshots[path].exists:
+                    path.unlink()
         except BaseException as error:
             _rollback_normal_install(
                 layout,
@@ -2107,7 +2324,7 @@ def _install_child(args: argparse.Namespace) -> dict[str, Any]:
     guard = _load_module(guard_path, f"codex_reset_guard_child_{uuid.uuid4().hex}")
     _observe_approved_cli(guard, policy, codex)
     _time_synchronized()
-    if any(value["state"] not in TERMINAL_STATES for _, value in _manifest_inventory(layout)):
+    if _has_nonterminal_manifest(layout):
         raise InstallError("A nonterminal one-shot already exists.")
 
     selection = _read_json(layout.state / "enrollment.json", "Manager selection")

@@ -804,7 +804,7 @@ pub(super) unsafe fn exercise(h: HWND) {
     let saved = json!({"enabled":false,"blocked":"ACCOUNT","lastResult":null});
     for (op, code, name) in [
         ("enable", "ACCOUNT", "first-account"),
-        ("check", "BLOCKED", "account-checked"),
+        ("check", "ACCOUNT_VERIFIED", "account-checked"),
     ] {
         edit(|v| {
             v.details = true;
@@ -884,6 +884,11 @@ pub(super) unsafe fn exercise(h: HWND) {
             json!({"enabled":true,"blocked":"ACCOUNT","schedule":original["schedule"]}),
         ),
         (
+            "earlier-hold",
+            json!({"enabled":true,"blocked":controller::EARLIER_TOO_LATE,
+                "schedule":original["schedule"],"consumeState":"ready","syncState":"ready"}),
+        ),
+        (
             "last-failure",
             json!({"enabled":true,"lastResult":"FAILED","lastResultExpiresAtUtc":"2030-03-21T08:00:00Z","lastFailureCode":"CLI_CHANGED"}),
         ),
@@ -900,6 +905,11 @@ pub(super) unsafe fn exercise(h: HWND) {
         });
         if name.starts_with("delayed") {
             assert_eq!(view().effective(), "delayed");
+        }
+        if name == "earlier-hold" {
+            let held = view();
+            assert_eq!(held.effective(), controller::EARLIER_TOO_LATE);
+            assert!(held.scheduled() && held.emphasized(1) && !held.emphasized(2));
         }
         layout(h);
         let n = GetWindowTextW(GetDlgItem(h, STATUS), buf.as_mut_ptr(), 200);
@@ -1280,6 +1290,12 @@ fn hidden_command_failure_is_silent_and_not_replayed_by_the_watcher() {
             "enable",
             "ACCOUNT",
             json!({"enabled":false,"blocked":"ACCOUNT"}),
+            TRAY_CHECK,
+        ),
+        (
+            "enable",
+            "CLI_CHANGED",
+            json!({"enabled":false,"blocked":"CLI_CHANGED"}),
             TRAY_ENABLE,
         ),
         (
@@ -1305,7 +1321,10 @@ fn hidden_command_failure_is_silent_and_not_replayed_by_the_watcher() {
         }
         let header = s.tray_status().unwrap();
         assert_eq!(s.retry_id(), Some(retry));
-        assert_eq!(s.tray_command(retry), Some(op));
+        assert_eq!(
+            s.tray_command(retry),
+            Some(if retry == TRAY_CHECK { "check" } else { op })
+        );
         assert!(s.tray_label(retry, "test").starts_with("다시 시도"));
         let mut requests = 0;
         let mut send = |mode, n: &NOTIFYICONDATAW| {
@@ -1359,7 +1378,7 @@ fn stale_tray_retries_cannot_reverse_a_new_policy() {
     let pause = s.retry_id().unwrap();
     s.observe(json!({"enabled":false}));
     assert_eq!(s.tray_command(pause), None);
-    s.complete_command("enable", Some("ACCOUNT"), json!({"enabled":false}));
+    s.complete_command("enable", Some("CLI_CHANGED"), json!({"enabled":false}));
     let start = s.retry_id().unwrap();
     s.observe(sample());
     assert_eq!(s.tray_command(start), None);
@@ -2018,7 +2037,7 @@ fn error_texts_fit_at_common_dpi() {
     unsafe {
         let dc = CreateCompatibleDC(null_mut());
         assert!(!dc.is_null());
-        for scale in [96, 120, 144, 168, 192, 240] {
+        for scale in [96, 100, 103, 120, 144, 168, 192, 240] {
             for l in 0..5 {
                 let mut checks: Vec<(String, i32, bool, i32)> = Vec::new();
                 checks.extend([
@@ -2096,18 +2115,43 @@ fn error_texts_fit_at_common_dpi() {
                     kept.l = l;
                     checks.push((kept.status_line(), 14, true, 280));
                 }
-                for key in ["syncMissing", "syncDisabled", "syncUnknown", "ACCOUNT"] {
+                for key in [
+                    "syncMissing",
+                    "syncDisabled",
+                    "syncUnknown",
+                    "ACCOUNT",
+                    "CONSUME_MISSING",
+                    "CONSUME_DISABLED",
+                    "EARLIER_TOO_LATE",
+                    "pauseFailed",
+                    "BUSY",
+                ] {
                     checks.push((tr(l, key).into(), 18, true, 428));
                 }
-                for key in ["accountReady", "historyFirst"] {
+                for key in ["accountReady", "historyFirst", "pending"] {
                     checks.push((tr(l, key).into(), 22, true, 428));
                 }
+                checks.push((tr(l, "checkBusy").into(), 14, true, 280));
+                checks.push((format!("{} · F5", tr(l, "EARLIER_TOO_LATE")), 14, true, 280));
                 checks.push((tr(l, "historyFirst").into(), 14, true, 280));
                 checks.push((tr(l, "previousErrorCode").into(), 14, false, 142));
-                for key in ["syncRepair", "syncRetry", "accountStart", "accountVerify"] {
+                for key in [
+                    "syncRepair",
+                    "syncRetry",
+                    "accountStart",
+                    "accountVerify",
+                    "pendingHint",
+                    "checkReservation",
+                ] {
                     checks.push((tr(l, key).into(), 14, false, 428));
                 }
-                for key in ["accountRefresh", "accountSetup"] {
+                for key in [
+                    "accountRefresh",
+                    "accountSetup",
+                    "pauseRetry",
+                    "checkLater",
+                    "earlierHint",
+                ] {
                     checks.push((tr(l, key).into(), 14, false, 402));
                 }
                 for extra in [last.clone(), json!({"time":"unknown"})] {

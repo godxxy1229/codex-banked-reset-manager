@@ -1,4 +1,4 @@
-"""Check real npm evidence and CLI schemas in a disposable Linux prefix.
+"""Check npm evidence, CLI schemas and initialization in a disposable Linux prefix.
 
 Run as an ordinary user. No existing npm prefix, Codex profile or account is
 used. Network access to the npm registry and its signing services is required.
@@ -28,6 +28,27 @@ def run(program: Path, *args: str) -> str:
         [str(program), *args], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
         text=True, encoding="utf-8", check=True, timeout=600,
     ).stdout.strip()
+
+
+def check_contract(exe: Path, label: str) -> None:
+    result = subprocess.run(
+        [sys.executable, "-I", "-B", Path(__file__).with_name("ci_cli_contract.py"), exe, label],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        text=True, encoding="utf-8", timeout=30,
+    )
+    if result.returncode or result.stdout.splitlines() != [f"CLI_OK {label} initialized empty single"]:
+        raise RuntimeError(f"CLI contract failed for {label}: {result.stdout.strip()}")
+    print(result.stdout.strip(), flush=True)
+
+
+def check_architecture(exe: Path, arch: str) -> None:
+    # A runner with emulation enabled could otherwise execute the wrong package.
+    with exe.open("rb") as stream:
+        header = stream.read(20)
+    machine = {"x64": 62, "arm64": 183}[arch]
+    if (len(header) != 20 or not header.startswith(b"\x7fELF\x02\x01")
+            or int.from_bytes(header[18:20], "little") != machine):
+        raise RuntimeError(f"Expected a 64-bit {arch} Linux CLI")
 
 
 def verify(root: Path, node: Path, bootstrap: Path, npm_version: str, arch: str) -> None:
@@ -62,11 +83,13 @@ def verify(root: Path, node: Path, bootstrap: Path, npm_version: str, arch: str)
             run(npm, "install", "--global", "--prefix", str(prefix), *options,
                 f"@openai/codex@{version}")
             exe = guard._discover_global_linux_native_codex()
+            check_architecture(exe, arch)
             pin = guard.validate_linux_cli_trust(exe)
             if pin["version"] != f"codex-cli {version}":
                 raise RuntimeError("Unexpected CLI version")
             guard._validate_linux_provenance_subject(pin["signerSubject"], version)
             guard._validate_cli_schema(exe)
+            check_contract(exe, f"{version}-linux-{arch}")
             print(f"Verified Linux {arch}, npm {npm_version}, CLI {version}, provenance and schema",
                   flush=True)
 

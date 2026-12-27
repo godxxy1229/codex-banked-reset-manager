@@ -428,7 +428,11 @@ impl Plan {
     }
 
     fn restore(&self, tasks: &impl Scheduler) -> R<()> {
-        restore_snapshot(tasks, &self.snapshot)?;
+        let legacy = self
+            .job
+            .as_ref()
+            .filter(|_| self.policy["schemaVersion"] == 1);
+        restore_snapshot(tasks, &self.snapshot, legacy.map(|j| (&self.policy, j)))?;
         let restored = previous()?;
         let existed = self.snapshot["files"][0]["existed"] == true;
         check(

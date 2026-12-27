@@ -180,6 +180,10 @@ class FakeServices:
         if self.task_failure:
             raise ManagerError(self.task_failure)
 
+    def sync_timer_issue(self) -> str | None:
+        # Linux fakes also inherit LinuxServices. Keep doctor off the user bus.
+        return None
+
     def consume_tasks(self) -> list[ScheduledTask]:
         if self.task_inventory_override is not None:
             return list(self.task_inventory_override)

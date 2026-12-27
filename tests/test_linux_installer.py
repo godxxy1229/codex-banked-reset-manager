@@ -110,9 +110,10 @@ class LinuxInstallerUnitTests(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(installer.InstallError):
                 installer._unit_scalar_path(value)
 
-    def test_manager_sync_contract_is_startup_plus_exact_thirty_minutes(self) -> None:
+    def test_manager_sync_starts_after_each_activation_then_every_thirty_minutes(self) -> None:
         timer = installer._manager_timer().decode()
-        self.assertIn("OnStartupSec=1min\n", timer)
+        self.assertIn("OnActiveSec=1min\n", timer)
+        self.assertNotIn("OnStartupSec=", timer)
         self.assertIn("OnUnitActiveSec=30min\n", timer)
         self.assertIn("Persistent=true\n", timer)
         self.assertNotIn("RemainAfterElapse=true\n", timer)
@@ -386,6 +387,34 @@ class LinuxInstallerUnitTests(unittest.TestCase):
                 mock.call(directory / "node", "npm node runtime"),
             ],
         )
+
+    def test_missing_saved_npm_or_sibling_node_explains_explicit_repair(self) -> None:
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(installer.shutil, "which") as which:
+            root = Path(directory).resolve()
+            layout = types.SimpleNamespace(unit_dir=root)
+            missing, replacement = root / "old" / "npm", root / "new" / "npm"
+            service = root / installer.MANAGER_SERVICE
+            service.write_text(
+                f"Environment={installer._unit_quote('CODEX_HOME=' + str(root))}\n"
+                f"Environment={installer._unit_quote('CODEX_RESET_NPM=' + str(missing))} "
+                f"{installer._unit_quote('PATH=' + installer._deterministic_path(missing))}\n",
+                encoding="utf-8",
+            )
+            original = service.read_bytes()
+            with self.assertRaisesRegex(installer.InstallError, "launcher directory was not found") as error:
+                installer._select_npm(layout, None)
+            for hint in ("command -v npm", "command -v node", "global", "sh setup-linux.sh --npm-path"):
+                self.assertIn(hint, str(error.exception))
+            replacement.parent.mkdir()
+            replacement.touch()
+            with mock.patch.object(installer, "_validate_safe_linux_path"):
+                with self.assertRaisesRegex(installer.InstallError, "node runtime was not found") as error:
+                    installer._select_npm(layout, replacement)
+                self.assertIn("--npm-path", str(error.exception))
+                (replacement.parent / "node").touch()
+                self.assertEqual(installer._select_npm(layout, replacement), replacement)
+            which.assert_not_called()
+            self.assertEqual(service.read_bytes(), original)
 
     def test_child_npm_context_must_match_loaded_service_pins(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

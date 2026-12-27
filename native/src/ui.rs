@@ -19,12 +19,12 @@ use std::time::Instant;
 use std::{
     cell::RefCell,
     ptr::{null, null_mut},
-    sync::Mutex,
 };
 use tray::{
     CommandFailure, TRAY_CHECK, TRAY_CLEANUP, TRAY_ENABLE, TRAY_PAUSE, TrayEvent, send_icon,
     update_tray,
 };
+use watch::UPDATES;
 use windows_sys::Win32::{
     Foundation::*,
     Graphics::{Dwm::*, Gdi::*},
@@ -105,6 +105,8 @@ struct View {
     failure: Option<CommandFailure>,
     taskbar: u32,
     scale: i32,
+    // Only constrain the client on a display too narrow for the normal frame.
+    width_scale: Option<i32>,
     // Logical height the monitor allows (0 is unknown) and the scroll offset.
     room: i32,
     scroll: i32,
@@ -139,7 +141,6 @@ struct Completion {
     result: R<Value>,
     data: Value,
 }
-static RESULT: Mutex<Option<Completion>> = Mutex::new(None);
 fn view() -> View {
     UI.with_borrow(Clone::clone)
 }
@@ -176,6 +177,11 @@ impl View {
             && !self.elapsed()
             && self.data["schedule"].is_object()
             && matches!(self.data["consumeState"].as_str(), None | Some("ready"))
+            // A task can be re-enabled while the saved block still stands.
+            && !matches!(
+                self.data["blocked"].as_str(),
+                Some("CONSUME_MISSING" | "CONSUME_DISABLED")
+            )
     }
     fn held(&self) -> bool {
         controller::reservation_status(&self.data) == "BLOCKED"
@@ -264,8 +270,8 @@ impl View {
     fn check_history(&self, key: &str) -> bool {
         // A transient refresh failure can coexist with a finished dispatch.
         // Keep the history check visible, with the refresh error in Details.
-        (matches!(key, "waiting" | "BUSY") || crate::guard::transient_sync_error(key))
-            && self.on()
+        (matches!(key, "BUSY" | "BLOCKED")
+            || self.on() && (key == "waiting" || crate::guard::transient_sync_error(key)))
             && self.data["lastResult"] == "INDETERMINATE"
             && self.previous_problem()
     }
@@ -385,6 +391,10 @@ impl View {
         } else if let Some(failure) = self.failure {
             if failure.pausing() {
                 self.pause_status()
+            } else if failure.busy_check() && self.cleanup_pending() {
+                "PAUSE_PENDING"
+            } else if failure.busy_check() && self.provisional() {
+                "pending"
             } else if matches!(failure.op, "check" | "doctor") && self.held() {
                 // The saved block still prevents execution. Show the refresh
                 // error in Details.
@@ -398,6 +408,7 @@ impl View {
             && !(self.msg == "ok"
                 && (self.late()
                     || self.elapsed()
+                    || self.provisional()
                     || self.data["blocked"].is_string()
                     || self.delayed()
                     || (self.on() && !self.scheduled() && self.current_removal())))
@@ -421,10 +432,10 @@ impl View {
             } else {
                 "setup"
             }
-        } else if !self.on() {
-            "off"
         } else if self.provisional() {
             "pending"
+        } else if !self.on() {
+            "off"
         } else if self.elapsed() {
             "elapsed"
         } else if self.delayed() {
@@ -504,6 +515,7 @@ impl View {
         }
         let code = self.data["blocked"].as_str()?;
         if old.data["blocked"] == code
+            || code == "EARLIER_TOO_LATE"
             // A write can become visible only after the command's own reread.
             || old.failure.is_some_and(|f| f.code == code)
             || crate::guard::transient_sync_error(code)
@@ -519,6 +531,10 @@ impl View {
     fn status_line(&self) -> String {
         match self.effective() {
             "ready" => format!("{} · {}", self.t("on"), self.t("ready")),
+            "BUSY" if self.scheduled() => self.t("checkBusy").into(),
+            "EARLIER_TOO_LATE" if self.scheduled() => {
+                format!("{} · F5", self.t("EARLIER_TOO_LATE"))
+            }
             "delayed" if self.scheduled() => format!("{} · {}", self.t("ready"), self.t("delayed")),
             "delayed" if self.previous_problem() || self.removed() => {
                 format!("{} · {}", self.t("delayed"), self.check_label())
@@ -528,6 +544,7 @@ impl View {
             }
             "off" => self.t("resumeHint").into(),
             "accountReady" => self.t("pausedTitle").into(),
+            "pending" if !self.on() => self.t("pausedTitle").into(),
             "syncMissing" | "syncDisabled" | "syncUnknown"
                 if self.terminal_problem() == Some("INDETERMINATE") =>
             {
@@ -558,7 +575,13 @@ impl View {
             "TIME" if self.elapsed() => "clockCheck",
             "TIME" if self.scheduled() => "TIME_KEPT",
             "elapsed" => "MISSED",
-            key if self.check_history(key) => "checkHistory",
+            key if self.check_history(key) => {
+                if self.on() {
+                    "checkHistory"
+                } else {
+                    "historyFirst"
+                }
+            }
             key => key,
         }
     }
@@ -582,6 +605,10 @@ impl View {
             (self.t(key), String::new())
         } else if key == "accountReady" {
             (self.t(key), self.t("accountStart").into())
+        } else if matches!(key, "CONSUME_MISSING" | "CONSUME_DISABLED") && !self.on() {
+            (self.t(key), self.t("checkSetup").into())
+        } else if key == "EARLIER_TOO_LATE" && !self.on() {
+            (self.t("pausedTitle"), self.t("pausedHint").into())
         } else if matches!(key, "ACCOUNT" | "LOGIN") && self.data["enabled"] == false {
             (self.t(key), self.t("accountVerify").into())
         } else if key == "ok" && self.data["enabled"] == false && !self.previous_problem() {
@@ -623,7 +650,7 @@ impl View {
                 format!("{day} {time} · {}", self.t("pending")),
             )
         } else if self.provisional() {
-            (self.t("pending"), self.t("auto").into())
+            (self.t("pending"), self.t("pendingHint").into())
         } else if self.previous_problem() {
             (
                 self.t(
@@ -774,18 +801,20 @@ impl View {
                     | "restoredPaused"
             )
     }
+    fn pause_action(&self, key: &str) -> bool {
+        self.on() && matches!(key, "pauseFailed" | "CONSUME_MISSING" | "CONSUME_DISABLED")
+    }
     fn emphasized(&self, id: u32) -> bool {
-        if matches!(self.effective(), "syncMissing" | "syncDisabled") {
-            // Repair is in setup. Neither manager button performs it.
+        let key = self.effective();
+        if matches!(key, "syncMissing" | "syncDisabled" | "pending") {
+            // Neither button repairs sync or confirms a pending result.
             false
-        } else if self.setup
-            || (self.on() && matches!(self.effective(), "CONSUME_MISSING" | "CONSUME_DISABLED"))
-        {
+        } else if self.setup || self.pause_action(key) {
             id == 2
-        } else if self.warning() || self.cleanup_pending() || self.effective() == "delayed" {
+        } else if self.warning() || self.cleanup_pending() || key == "delayed" {
             id == 1
         } else {
-            !self.on() && self.terminal_problem() != Some("INDETERMINATE") && id == 2
+            self.data["enabled"] == false && self.data["lastResult"] != "INDETERMINATE" && id == 2
         }
     }
     fn height(&self) -> i32 {
@@ -811,9 +840,12 @@ impl View {
             self.content_height()
         }
     }
+    fn client_scale(&self) -> i32 {
+        self.width_scale.unwrap_or(self.scale)
+    }
     fn px(&self, x: i32) -> i32 {
         // Scrolled controls can have negative origins.
-        (x * self.scale + 48).div_euclid(96)
+        (x * self.client_scale() + 48).div_euclid(96)
     }
     fn rect(&self, x: i32, y: i32, w: i32, h: i32) -> RECT {
         RECT {
@@ -822,6 +854,37 @@ impl View {
             right: self.px(x + w),
             bottom: self.px(y + h),
         }
+    }
+    // Keep scrolling and MoveWindow on the same independently rounded origin and size.
+    fn button_rect(&self, id: i32) -> Option<RECT> {
+        let (x, y, w, h) = match id {
+            1 => (18, self.main_y(), 203, 43),
+            2 => (231, self.main_y(), 203, 43),
+            3 if self.setup => (18, 83, 145, 31),
+            8 if self.setup => (163, 83, 126, 31),
+            6 if self.setup => (289, 83, 145, 31),
+            3 => (321, 142, 112, 34),
+            _ if self.setup || !self.showing_details() => return None,
+            4 => (18, 390, 203, DETAIL_H),
+            5 => (231, 390, 203, DETAIL_H),
+            8 => (12, MORE_Y, 128, DETAIL_H),
+            6 => (140, MORE_Y, 148, DETAIL_H),
+            7 => (288, MORE_Y, 146, DETAIL_H),
+            _ => return None,
+        };
+        let offset = if self.setup || id < 4 {
+            self.header_offset()
+        } else {
+            self.detail_offset()
+        };
+        let left = self.px(x);
+        let top = self.px(y - offset);
+        Some(RECT {
+            left,
+            top,
+            right: left + self.px(w),
+            bottom: top + self.px(h),
+        })
     }
     fn tooltip(&self) -> String {
         let key = self.summary_key();
@@ -1338,21 +1401,27 @@ unsafe fn resize(h: HWND, s: &View, work: Option<RECT>) {
     }
     let width = r.right - r.left;
     let height = r.bottom - r.top;
+    let x = work
+        .filter(|_| s.width_scale.is_some())
+        .map_or(bounds.left, |area| {
+            access::fit_left(bounds.left, width, area)
+        });
     // A notification can reopen an already expanded window at the taskbar.
     // Check its position even if the frame has exactly the requested size.
     let y = work
         .filter(|_| (s.details && !s.setup) || s.whole_page())
         .map_or(bounds.top, |area| access::fit_top(bounds.top, height, area));
-    if bounds.top == y
-        && bounds.right - bounds.left == width
-        && bounds.bottom - bounds.top == height
+    if bounds.left == x
+        && bounds.top == y
+        && bounds.right.saturating_sub(bounds.left) == width
+        && bounds.bottom.saturating_sub(bounds.top) == height
     {
         return;
     }
     SetWindowPos(
         h,
         null_mut(),
-        bounds.left,
+        x,
         y,
         width,
         height,
@@ -1391,14 +1460,17 @@ unsafe fn layout_controls(h: HWND, mode: Layout) {
         view()
     } else {
         let work = access::work_area(h);
-        let (scale, previous) = UI.with_borrow(|s| (s.scale, s.room));
-        let room = work.map_or(0, |area| access::room_in(area, scale));
+        let (scale, previous, old_width) = UI.with_borrow(|s| (s.scale, s.room, s.width_scale));
+        let (room, width_scale) = access::available(work, scale);
         edit(|v| {
             v.room = room;
+            v.width_scale = width_scale;
             v.clamp_scroll();
         });
         let s = view();
-        let fit = !matches!(mode, Layout::Refresh) || (previous != room && s.whole_page());
+        let fit = !matches!(mode, Layout::Refresh)
+            || old_width != width_scale
+            || (previous != room && s.whole_page());
         resize(h, &s, work.filter(|_| fit));
         s
     };
@@ -1408,7 +1480,6 @@ unsafe fn layout_controls(h: HWND, mode: Layout) {
         _ => 1,
     };
     let header = s.header_offset();
-    let y = s.main_y() - header;
     let status = GetDlgItem(h, STATUS);
     if matches!(mode, Layout::Toggle) && !s.whole_page() {
         access::set_text(status, &s.spoken());
@@ -1426,62 +1497,33 @@ unsafe fn layout_controls(h: HWND, mode: Layout) {
             ShowWindow(status, SW_SHOWNA);
         }
     }
-    let mut buttons = vec![
-        (
-            1,
-            18,
-            y,
-            203,
-            43,
-            if s.setup {
-                s.t("cancel")
-            } else {
-                s.check_label()
-            },
-        ),
-        (2, 231, y, 203, 43, s.primary()),
-    ];
-    if s.setup {
-        buttons.extend([
-            (3, 18, 83 - header, 145, 31, s.t("help")),
-            (8, 163, 83 - header, 126, 31, s.t("guide")),
-            (6, 289, 83 - header, 145, 31, s.t("lang")),
-        ]);
-    } else {
-        buttons.push((
-            3,
-            321,
-            142 - header,
-            112,
-            34,
-            s.t(if s.details { "hide" } else { "details" }),
-        ));
-        if s.showing_details() {
-            let offset = s.detail_offset();
-            let (tools, more) = (390 - offset, MORE_Y - offset);
-            buttons.extend([
-                (4, 18, tools, 203, DETAIL_H, s.t("doctor")),
-                (5, 231, tools, 203, DETAIL_H, s.t("logs")),
-                (8, 12, more, 128, DETAIL_H, s.t("guide")),
-                (6, 140, more, 148, DETAIL_H, s.t("lang")),
-                (7, 288, more, 146, DETAIL_H, s.t("remove")),
-            ]);
-        }
-    }
     for i in first..=LAST_BUTTON {
         let ctl = GetDlgItem(h, i);
         if ctl.is_null() {
             continue;
         }
         let focused = GetFocus() == ctl;
-        if let Some(&(_, x, y, w, ht, t)) = buttons.iter().find(|v| v.0 == i) {
-            MoveWindow(ctl, s.px(x), s.px(y), s.px(w), s.px(ht), 0);
+        if let Some(r) = s.button_rect(i) {
+            MoveWindow(ctl, r.left, r.top, r.right - r.left, r.bottom - r.top, 0);
             if i >= 4 && !s.setup {
-                access::clip(ctl, &s, y, w, ht);
+                access::clip(ctl, &s, r);
             }
             if scrolling {
                 continue;
             }
+            let t = match i {
+                1 if s.setup => s.t("cancel"),
+                1 => s.check_label(),
+                2 => s.primary(),
+                3 if s.setup => s.t("help"),
+                3 => s.t(if s.details { "hide" } else { "details" }),
+                4 => s.t("doctor"),
+                5 => s.t("logs"),
+                6 => s.t("lang"),
+                7 => s.t("remove"),
+                8 => s.t("guide"),
+                _ => unreachable!(),
+            };
             access::set_text(ctl, t);
             let available = (!s.busy || matches!(i, 3 | 5 | 6 | 8))
                 && (i != 2 || s.setup || s.data["enabled"].is_boolean());
@@ -1676,28 +1718,56 @@ unsafe fn animate_progress(h: HWND, visible: bool) {
     }
     edit(|s| s.moving = running);
 }
-unsafe fn worker(h: HWND, op: &'static str) {
-    let s = view();
-    if s.busy || s.preview {
-        return;
+impl View {
+    fn refresh_op(&self) -> &'static str {
+        if self.cleanup_pending() {
+            "finishPause"
+        } else {
+            "check"
+        }
     }
-    watch::invalidate();
-    edit(|v| {
-        v.busy = true;
-        v.failure = None;
-        v.progress = matches!(op, "check" | "enable").then(Instant::now);
-        v.starting = op == "enable";
-        v.stage = if matches!(op, "pause" | "finishPause") {
+    fn begin_command(&mut self, op: &'static str) -> bool {
+        if self.busy || self.preview {
+            return false;
+        }
+        self.busy = true;
+        self.failure = None;
+        self.progress = matches!(op, "check" | "enable").then(Instant::now);
+        self.starting = op == "enable";
+        self.stage = if matches!(op, "pause" | "finishPause") {
             "pausing"
-        } else if v.starting {
+        } else if self.starting {
             "verifying"
-        } else if !v.on() {
+        } else if !self.on() {
             "busy"
         } else {
             "checking"
         };
-        v.msg = ""
-    });
+        self.msg = "";
+        true
+    }
+    fn end_command(&mut self, result: &R<Value>) {
+        self.busy = false;
+        self.progress = None;
+        self.starting = false;
+        if self.setup {
+            self.msg = result.as_ref().err().copied().unwrap_or("");
+        }
+    }
+}
+fn notify(h: HWND, message: u32) -> bool {
+    // A full posted-message queue need not block delivery. Both calls are
+    // asynchronous from the worker, and neither carries the payload.
+    unsafe { PostMessageW(h, message, 0, 0) != 0 || SendNotifyMessageW(h, message, 0, 0) != 0 }
+}
+unsafe fn worker(h: HWND, op: &'static str) {
+    let s = view();
+    if !UI.with_borrow_mut(|v| v.begin_command(op)) {
+        return;
+    }
+    if !s.setup {
+        UPDATES.begin_command();
+    }
     animate_progress(h, IsWindowVisible(h) != 0 && IsIconic(h) == 0);
     if matches!(op, "pause" | "finishPause") {
         tray(h, false, None);
@@ -1709,6 +1779,12 @@ unsafe fn worker(h: HWND, op: &'static str) {
         let r = match op {
             "install" => crate::install::apply_preview(s.data["runnerOnly"] == true),
             "finishPause" => controller::finish_pending().map(|()| Value::Null),
+            "check" | "doctor"
+                if s.data["enabled"] == false
+                    && matches!(s.data["blocked"].as_str(), Some("ACCOUNT" | "LOGIN")) =>
+            {
+                controller::diagnose_with(op == "check", tray::paused_block)
+            }
             "checkRecovery" => crate::install::check_recovery(),
             "recover" => text(&s.data, "token").and_then(|token| {
                 crate::install::recover(Some(token))?;
@@ -1722,17 +1798,7 @@ unsafe fn worker(h: HWND, op: &'static str) {
                 PostMessageW(hwnd as _, STAGE, stage as usize, 0);
             }),
         };
-        let data = if s.setup || op == "uninstall" && r.is_ok() {
-            Value::Null
-        } else {
-            read_view()
-        };
-        *RESULT.lock().unwrap() = Some(Completion {
-            op,
-            result: r,
-            data,
-        });
-        PostMessageW(hwnd as _, DONE, 0, 0);
+        UPDATES.complete(op, r, s.setup, read_view, || notify(hwnd as _, DONE));
     });
 }
 fn read_view() -> Value {
@@ -1836,16 +1902,16 @@ unsafe fn cutoff_timer(h: HWND) {
     }
 }
 fn refresh() {
-    if UI.with_borrow(|s| !s.preview && !s.setup && !s.busy) {
-        watch::request();
+    // A clock, resume or restore event after the command's read still matters.
+    if UI.with_borrow(|s| !s.preview && !s.setup) {
+        UPDATES.request();
     }
 }
 unsafe fn apply_update(h: HWND) {
-    let Some(d) = watch::take() else { return };
     let s = view();
-    if s.preview || s.setup || s.busy {
+    let Some(d) = UPDATES.take_update(&s) else {
         return;
-    }
+    };
     if UI.with_borrow_mut(|v| v.observe_at(d, now())) {
         let new = view();
         if s.cleanup_pending() != new.cleanup_pending()
@@ -1968,18 +2034,7 @@ unsafe fn action(h: HWND, i: usize) {
         1 if s.setup => {
             DestroyWindow(h);
         }
-        1 => {
-            if !s.busy {
-                worker(
-                    h,
-                    if s.cleanup_pending() {
-                        "finishPause"
-                    } else {
-                        "check"
-                    },
-                )
-            }
-        }
+        1 => worker(h, s.refresh_op()),
         2 if s.setup && !s.busy => {
             let op = s.setup_action();
             if matches!(op, "recover" | "recoverPaused") {
@@ -2204,23 +2259,14 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
         RESTORE => show(h),
         UPDATE => apply_update(h),
         DONE => {
-            let result = RESULT.lock().unwrap().take();
             if let Some(Completion {
                 op,
                 result: r,
                 data,
-            }) = result
+            }) = UPDATES.take_completion()
             {
-                watch::invalidate();
                 animate_progress(h, false);
-                edit(|v| {
-                    v.busy = false;
-                    v.progress = None;
-                    v.starting = false;
-                    if v.setup {
-                        v.msg = r.as_ref().err().copied().unwrap_or("");
-                    }
-                });
+                edit(|v| v.end_command(&r));
                 if op == "uninstall" && r.is_ok() {
                     DestroyWindow(h);
                     return 0;
@@ -2266,8 +2312,6 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
                     }
                     cutoff_timer(h);
                     update_tray(h, &old, &new, TrayEvent::Command);
-                    // Catch external changes that overlapped the command.
-                    refresh();
                 }
                 layout(h)
             }
@@ -2463,6 +2507,7 @@ pub fn run(preview: bool) -> R<()> {
             null(),
         );
         check(!status.is_null(), "WINDOW")?;
+        SetWindowSubclass(status, Some(access::status_access), 1, 0);
         let bar = CreateWindowExW(
             0,
             wide("SCROLLBAR").as_ptr(),
@@ -2497,6 +2542,14 @@ pub fn run(preview: bool) -> R<()> {
         }
         let mut msg = std::mem::zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            // A missing DONE must not strand a completed command. Recover on
+            // the next message (including F5), without a polling timer.
+            if UI.with_borrow(|v| UPDATES.needs_completion(v, msg.message)) {
+                SendMessageW(h, DONE, 0, 0);
+                if IsWindow(h) == 0 {
+                    break;
+                }
+            }
             if matches!(msg.message, WM_LBUTTONDOWN | WM_RBUTTONDOWN) {
                 focus_cue(h, false)
             }

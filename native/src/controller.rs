@@ -15,6 +15,8 @@ use std::{
 
 #[cfg(test)]
 pub(crate) mod pause_tests;
+#[cfg(test)]
+mod reservation_tests;
 
 mod repin;
 #[cfg(test)]
@@ -24,6 +26,9 @@ pub(crate) use repin::refresh_live;
 pub const REMOVED: &str = "REMOVED_BEFORE_DISPATCH";
 pub const TOO_LATE: &str = "INSUFFICIENT_LEAD_TIME";
 pub const WAITING_FOR_PREVIOUS: &str = "WAITING_FOR_PREVIOUS";
+pub const CONSUME_MISSING: &str = "CONSUME_MISSING";
+pub const CONSUME_DISABLED: &str = "CONSUME_DISABLED";
+pub const EARLIER_TOO_LATE: &str = "EARLIER_TOO_LATE";
 const NEVER_ENROLLED: &str = "SKIPPED_BEFORE_ENROLLMENT";
 // Only local state transitions and writing a request need to exclude pause.
 const PAUSE_WAIT: Duration = Duration::from_secs(10);
@@ -59,7 +64,13 @@ fn valid_skipped_target(entry: &Value) -> bool {
 // Only a full sync with a freshly verified inventory can make this transition.
 // Preserve the absent hash so that reappearing credits always stop a successor.
 fn release_unenrolled(p: &mut Value, rows: &[Credit], at: i64) -> R<()> {
-    if !p["currentJob"].is_null() || unresolved_previous(p, &p["lastResult"], at) {
+    if !p["currentJob"].is_null() {
+        return Ok(());
+    }
+    release_skipped(p, rows, at, None)
+}
+fn release_skipped(p: &mut Value, rows: &[Credit], at: i64, current: Option<&Job>) -> R<()> {
+    if unresolved_previous(p, &p["lastResult"], at) {
         return Ok(());
     }
     let pending = |e: &Value| {
@@ -79,7 +90,7 @@ fn release_unenrolled(p: &mut Value, rows: &[Credit], at: i64) -> R<()> {
         .filter(|e| pending(e))
         .filter_map(|e| e["creditIdSha256"].as_str().map(str::to_owned))
         .collect();
-    inspect_other_jobs(None, |data| {
+    inspect_other_jobs(current, |data| {
         let target = &data["target"];
         let Some(id) = target["creditIdSha256"].as_str().filter(|v| valid_hash(v)) else {
             candidates.clear();
@@ -193,6 +204,15 @@ fn checked_pause(p: &Value, waiting: bool) -> R<bool> {
     Ok(true)
 }
 pub fn diagnose(refresh_paused: bool) -> R<Value> {
+    diagnose_with(refresh_paused, |_, _| "BLOCKED")
+}
+
+// A saved block and a live wait both return BLOCKED to the CLI. Let the
+// manager distinguish them only after this same inspection has succeeded.
+pub(crate) fn diagnose_with(
+    refresh_paused: bool,
+    blocked: impl FnOnce(&Value, bool) -> &'static str,
+) -> R<Value> {
     let mut p = load()?;
     let job = Job::from(&p)?;
     check(p["enabled"] != false || job.is_none(), "PAUSE_PENDING")?;
@@ -216,8 +236,12 @@ pub fn diagnose(refresh_paused: bool) -> R<Value> {
     } else if p["enabled"] == true && !waiting && earliest(&rows)?.is_some() {
         return Err("NOT_SCHEDULED");
     }
-    if checked_pause(&p, waiting)? && refresh_paused {
-        let _controller = SyncLock::acquire()?;
+    let can_clear = match checked_pause(&p, waiting) {
+        Err("BLOCKED") => return Err(blocked(&p, waiting)),
+        result => result?,
+    };
+    if can_clear && refresh_paused {
+        let _controller = SyncLock::acquire(load)?;
         let _dispatch = lock(&state("dispatch.lock")?)?;
         check(load()? == p, "BUSY")?;
         p["blocked"] = Value::Null;
@@ -523,7 +547,7 @@ fn retire_sent(p: &mut Value, j: &Job) -> R<()> {
 trait JobTasks {
     fn list_for(&self, current: &str) -> R<Vec<Task>>;
     fn get(&self, name: &str) -> R<Task>;
-    fn disable(&self, name: &str) -> R<()>;
+    fn disable_checked(&self, name: &str, verify: impl FnOnce(&Task) -> R<()>) -> R<()>;
 }
 impl JobTasks for Tasks {
     fn list_for(&self, current: &str) -> R<Vec<Task>> {
@@ -532,34 +556,22 @@ impl JobTasks for Tasks {
     fn get(&self, name: &str) -> R<Task> {
         Tasks::get(self, name)
     }
-    fn disable(&self, name: &str) -> R<()> {
-        Tasks::disable(self, name)
+    fn disable_checked(&self, name: &str, verify: impl FnOnce(&Task) -> R<()>) -> R<()> {
+        Tasks::disable_checked(self, name, verify)
     }
 }
 /// Task::verify rejects every disabled task. Drop only the switch that
 /// disabling adds to the settings, so any other change is still rejected.
 fn verify_job_task(task: &Task, j: &Job) -> R<()> {
-    let mut xml = task.xml.clone();
-    if !task.enabled {
-        let range = roxmltree::Document::parse(&task.xml)
-            .map_err(|_| "TASK_XML")?
-            .descendants()
-            .find(|n| n.has_tag_name("Settings"))
-            .and_then(|n| {
-                n.children()
-                    .find(|v| v.has_tag_name("Enabled") && v.text() == Some("false"))
-            })
-            .map(|n| n.range())
-            .ok_or("TASK_SETTINGS")?;
-        xml.replace_range(range, "");
-    }
-    Task {
-        name: task.name.clone(),
-        xml,
-        enabled: true,
-        running: task.running,
-    }
-    .verify(&exe()?, Some((&j.path, j.t)), None)
+    check(task.name == j.name, "TASK_ACTION")?;
+    let on;
+    let definition = if task.enabled {
+        task
+    } else {
+        on = task.switched_on()?;
+        &on
+    };
+    definition.verify(&exe()?, Some((&j.path, j.t)), None)
 }
 /// Disables the verified task. A missing or altered task is left alone.
 /// Returns whether an instance is still running.
@@ -567,12 +579,22 @@ fn disable_job_task(tasks: &impl JobTasks, j: &Job) -> R<bool> {
     let mut task = tasks.get(&j.name)?;
     verify_job_task(&task, j)?;
     if task.enabled {
-        tasks.disable(&j.name)?;
+        tasks.disable_checked(&j.name, |live| {
+            verify_job_task(live, j)?;
+            check(!live.enabled || live.xml == task.xml, "TASK_ACTION")
+        })?;
         task = tasks.get(&j.name)?;
         check(!task.enabled, "TASK")?;
         verify_job_task(&task, j)?;
     }
     Ok(task.running)
+}
+fn confirm_absence(list: &[Task], j: &Job) -> R<()> {
+    check(
+        !list.iter().any(|t| t.name.eq_ignore_ascii_case(&j.name)),
+        "TASK",
+    )?;
+    inventory_of(list, Some(j))
 }
 fn request_cancel(j: &Job) -> R<()> {
     if j.cancelled() { Ok(()) } else { j.cancel() }
@@ -605,11 +627,7 @@ fn finish_pause(p: &mut Value, tasks: R<&impl JobTasks>, explicit: bool) -> R<bo
     if let Some(list) = missing {
         // Only a direct pause may resolve a missing task. A lookup failure
         // alone is not proof of absence. Never discard an uncertain result.
-        check(
-            !list.iter().any(|t| t.name.eq_ignore_ascii_case(&j.name)),
-            "TASK",
-        )?;
-        inventory_of(&list, Some(&j))?;
+        confirm_absence(&list, &j)?;
         let execution = &j.data["execution"];
         // Enrollment binds PREPARED before registering a task. A power loss
         // in between cannot have sent anything. Reject partially changed records.
@@ -670,6 +688,13 @@ pub(crate) fn begin_send(j: &Job, expected: &Value) -> R<File> {
     let disk = read(&policy()?)?;
     check(disk["enabled"] == true, "CANCELLED")?;
     check(disk == *expected && read(&j.path)? == j.data, "JOB")?;
+    check(
+        disk["blocked"].is_null()
+            || disk["blocked"]["code"]
+                .as_str()
+                .is_some_and(crate::guard::transient_sync_error),
+        "BLOCKED",
+    )?;
     Ok(controller)
 }
 
@@ -680,12 +705,18 @@ pub fn pause() -> R<()> {
 }
 // A stale menu or keyboard action must never pause an already resumed policy.
 pub fn finish_pending() -> R<()> {
+    finish_pending_with(load, || Tasks::open(false))
+}
+fn finish_pending_with<T: JobTasks>(
+    load_policy: impl FnOnce() -> R<Value>,
+    open: impl FnOnce() -> R<T>,
+) -> R<()> {
     let _controller = lock(&state("controller.lock")?)?;
     let _dispatch = lock(&state("dispatch.lock")?)?;
-    let mut p = load()?;
+    let mut p = load_policy()?;
     check(p["enabled"] == false, "BUSY")?;
     check(
-        finish_pause(&mut p, Tasks::open(false).as_ref().map_err(|&e| e), true)?,
+        finish_pause(&mut p, open().as_ref().map_err(|&e| e), true)?,
         "BUSY",
     )
 }
@@ -720,11 +751,36 @@ fn pause_with<T: JobTasks>(
     }
 }
 fn clear(p: &mut Value) {
+    if reservation_hold(p).is_some() || p["blocked"]["code"] == EARLIER_TOO_LATE {
+        p["blocked"] = Value::Null;
+    }
     p["currentJob"] = Value::Null;
     p["jobBinding"] = Value::Null;
 }
 fn removed_before_dispatch(j: &Job, present: bool, enabled: bool, at: i64) -> bool {
     recorded_removal(j) || (!present && j.armed() && enabled && at < j.t - 15)
+}
+// A missing or disabled reservation needs an explicit pause and cleanup.
+// Merely enabling the task in the scheduler cannot restore consent.
+fn reservation_hold(p: &Value) -> Option<&'static str> {
+    match p["blocked"]["code"].as_str() {
+        Some(CONSUME_MISSING) => Some(CONSUME_MISSING),
+        Some(CONSUME_DISABLED) => Some(CONSUME_DISABLED),
+        _ => None,
+    }
+}
+fn check_reservation(tasks: &impl JobTasks, j: &Job) -> R<()> {
+    match tasks.get(&j.name) {
+        Err("MISSING_TASK") => {
+            confirm_absence(&tasks.list_for(&j.name)?, j)?;
+            Err(CONSUME_MISSING)
+        }
+        Ok(task) => {
+            verify_job_task(&task, j)?;
+            check(task.enabled, CONSUME_DISABLED)
+        }
+        Err(code) => Err(code),
+    }
 }
 fn reconcile(
     p: &mut Value,
@@ -736,15 +792,28 @@ fn reconcile(
     let target = j.data["target"].clone();
     let list = tasks.list_for(&j.name)?;
     check_active(&list, Some(j))?;
-    let task = list.into_iter().find(|x| x.name == j.name);
-    if let Some(ref x) = task {
-        check(!x.running, "BUSY")?;
-        if x.enabled {
-            x.verify(&exe()?, Some((&j.path, j.t)), None)?
+    let mut matching = list.iter().filter(|x| x.name.eq_ignore_ascii_case(&j.name));
+    let task = matching.next();
+    check(matching.next().is_none(), "TASK")?;
+    if let Some(x) = task {
+        verify_job_task(x, j)?;
+        check(x.enabled || !j.pristine(), CONSUME_DISABLED)?;
+    } else {
+        match tasks.get(&j.name) {
+            Err("MISSING_TASK") => (),
+            Ok(_) => return Err("TASK"),
+            Err(code) => return Err(code),
         }
+        check(!j.pristine(), CONSUME_MISSING)?;
+        check(
+            j.data["state"] != "PREPARED" && j.data["execution"]["failureCode"] != "ENROLLMENT",
+            "MISSING_TASK",
+        )?;
     }
+    let running = task.is_some_and(|x| x.running);
     text(&j.data, "state")?;
     if possibly_sent(j) {
+        check(!running, "BUSY")?;
         retire_sent(p, j)?;
     } else {
         check(j.data["execution"]["phase"] == "preDispatch", "JOB")?;
@@ -752,30 +821,39 @@ fn reconcile(
             j.data["execution"]["failureCode"] != REMOVED || recorded_removal(j),
             "JOB",
         )?;
-        let same = earliest(rows)?.is_some_and(|x| x.target == target);
+        check(!j.cancelled(), "CANCELLED")?;
+        let first = earliest(rows)?;
         let present = rows
             .iter()
             .find(|x| x.target["creditIdSha256"] == target["creditIdSha256"]);
         check(present.is_none_or(|x| x.target == target), "TARGET")?;
-        if j.armed()
-            && present.is_some()
-            && t < j.t - 15
-            && task.as_ref().is_some_and(|x| x.enabled)
-        {
-            // A returning, earlier credit must not displace a valid successor.
-            check(!barrier(p, rows, t)?, "QUARANTINE")?;
-            if same {
+        if j.armed() && present.is_some() && t < j.t - 15 {
+            let first = first.ok_or("TARGET")?;
+            if first.target == target {
+                check(!running, "BUSY")?;
+                // Exclude only the verified successor from the history scan.
+                release_skipped(p, rows, t, Some(j))?;
+                check(!barrier(p, rows, t)?, "QUARANTINE")?;
                 return Ok(true);
             }
+            // Keep the original trigger only if neither credit can be scheduled
+            // afresh. Publish the hold even if the guard has just started
+            // and is waiting for our dispatch lock.
+            let local = now();
+            let late =
+                !available(j.t, t, local) && !available(first.expiry().ok_or("TARGET")?, t, local);
+            let waiting = barrier(p, rows, t)?;
+            if late && (!waiting || p["blocked"]["code"] == EARLIER_TOO_LATE) {
+                quarantine(p, &first.target, TOO_LATE)?;
+                return Err(EARLIER_TOO_LATE);
+            }
+            check(!waiting, "QUARANTINE")?;
         }
+        check(!running, "BUSY")?;
         // An absence is not a redemption. Persist the observation before
         // retiring A, so a restart cannot silently re-arm it.
-        let removed = removed_before_dispatch(
-            j,
-            present.is_some(),
-            task.as_ref().is_some_and(|x| x.enabled),
-            t,
-        );
+        let removed =
+            removed_before_dispatch(j, present.is_some(), task.is_some_and(|x| x.enabled), t);
         let reason = if removed {
             quarantine(p, &target, REMOVED)?;
             p["lastResult"] = json!({"state":"DISARMED","failureCode":REMOVED,"atUtc":utc(now()),"expiresAtUtc":utc(j.t)});
@@ -784,19 +862,13 @@ fn reconcile(
         } else if present.is_none() || t >= j.t - 15 {
             quarantine(p, &target, "MISSED")?;
             "MISSED"
-        } else if j.cancelled() {
-            "PAUSED"
         } else {
             "RECONCILED"
         };
         retire_unsent(p, j, reason)?;
     }
-    if let Some(task) = task {
-        if task.enabled {
-            tasks.disable(&j.name)?;
-        }
-        let retired = tasks.get(&j.name)?;
-        check(!retired.enabled && !retired.running, "TASK")?;
+    if task.is_some() {
+        check(!disable_job_task(tasks, j)?, "TASK")?;
     }
     clear(p);
     store(p)?;
@@ -805,55 +877,109 @@ fn reconcile(
 // dispatch.lock still excludes other syncs, installations and guards while
 // external reads are in progress. Pause only needs controller.lock to revoke
 // consent. Never publish even an error from a stale inspection after a pause.
-struct SyncLock(Option<File>);
+struct SyncLock {
+    controller: Option<File>,
+    load: fn() -> R<Value>,
+}
 
 impl SyncLock {
-    fn acquire() -> R<Self> {
-        Ok(Self(Some(lock(&state("controller.lock")?)?)))
+    fn acquire(load: fn() -> R<Value>) -> R<Self> {
+        Ok(Self {
+            controller: Some(lock(&state("controller.lock")?)?),
+            load,
+        })
     }
     fn query<T>(&mut self, job: Option<&Job>, read_remote: impl FnOnce() -> R<T>) -> R<T> {
-        self.query_with(job, load, read_remote)
-    }
-    fn query_with<T>(
-        &mut self,
-        job: Option<&Job>,
-        policy_on_disk: impl Fn() -> R<Value>,
-        read_remote: impl FnOnce() -> R<T>,
-    ) -> R<T> {
-        let before = policy_on_disk()?;
+        let before = (self.load)()?;
         let cancelled = job.map(Job::cancelled);
-        drop(self.0.take().ok_or("BUSY")?);
+        drop(self.controller.take().ok_or("BUSY")?);
         let result = read_remote();
         let controller = lock_within(&state("controller.lock")?, PAUSE_WAIT)?;
-        check(policy_on_disk()? == before, "BUSY")?;
+        check((self.load)()? == before, "BUSY")?;
         if let Some(j) = job {
             check(
                 Some(j.cancelled()) == cancelled && read(&j.path)? == j.data,
                 "BUSY",
             )?;
         }
-        self.0 = Some(controller);
+        self.controller = Some(controller);
         result
     }
 }
 
-fn enroll(
+// Keep scheduling, policy writes and lock ordering in the controller. Only
+// the scheduler, verified clock and CLI transport vary in offline tests.
+type Verified<S> = (Value, String, Vec<Credit>, &'static str, S);
+trait SyncBackend: JobTasks {
+    type Session;
+    fn recover(&self, p: &mut Value, current: Option<&Job>) -> R<()>;
+    fn create(&self, name: &str, xml: &str) -> R<()>;
+    fn inspect(&self, p: &Value) -> R<Verified<Self::Session>>;
+    fn current(session: &Self::Session) -> R<i64>;
+    fn confirm(session: &mut Self::Session, p: &Value, target: &Value) -> R<Vec<Credit>>;
+    fn check_pin(session: &Self::Session, pin: &Value) -> R<()>;
+    fn repin(
+        &self,
+        sync: &mut SyncLock,
+        session: &mut Self::Session,
+        p: &mut Value,
+        j: &mut Job,
+        pin: &Value,
+    ) -> R<()>;
+}
+impl SyncBackend for Tasks {
+    type Session = (server::Server, Clock);
+    fn recover(&self, p: &mut Value, current: Option<&Job>) -> R<()> {
+        recover_removals(p, current, Some(self))
+    }
+    fn create(&self, name: &str, xml: &str) -> R<()> {
+        Tasks::create(self, name, xml)
+    }
+    fn inspect(&self, p: &Value) -> R<Verified<Self::Session>> {
+        let (client, (pin, account, rows, clock)) = inspect_session(p)?;
+        Ok((pin, account, rows, clock.state, (client, clock)))
+    }
+    fn current((_, clock): &Self::Session) -> R<i64> {
+        clock.current()
+    }
+    fn confirm((client, _): &mut Self::Session, p: &Value, target: &Value) -> R<Vec<Credit>> {
+        client.confirm(text(p, "accountEmailSha256")?, target)
+    }
+    fn check_pin((client, _): &Self::Session, pin: &Value) -> R<()> {
+        check(client.checked_pin()? == pin, "CLI_CHANGED")
+    }
+    fn repin(
+        &self,
+        sync: &mut SyncLock,
+        (client, clock): &mut Self::Session,
+        p: &mut Value,
+        j: &mut Job,
+        pin: &Value,
+    ) -> R<()> {
+        repin::confirm(p, j, self, client, clock, pin, sync)
+    }
+}
+
+fn enroll<T: SyncBackend>(
     sync: &mut SyncLock,
     p: &mut Value,
-    tasks: &Tasks,
-    c: &Clock,
+    tasks: &T,
     candidate: &Credit,
-    session: &mut server::Server,
+    session: &mut T::Session,
     notify: &dyn Fn(Stage),
 ) -> R<()> {
     let mut j = Job::new(p, &candidate.target)?;
-    if !available(j.t, c.current()?, now()) {
+    if !available(j.t, T::current(session)?, now()) {
         return quarantine(p, &candidate.target, TOO_LATE);
     }
     notify(Stage::Registering);
     let _m = lock(&j.path.with_extension("json.lock"))?;
     check(
-        !j.path.exists() && !tasks.inventory_list(None)?.iter().any(|x| x.name == j.name),
+        !j.path.exists()
+            && !tasks
+                .list_for(&j.name)?
+                .iter()
+                .any(|x| x.name.eq_ignore_ascii_case(&j.name)),
         "COLLISION",
     )?;
     // Persist consent, pin and the prepared job BEFORE registering. A crash
@@ -863,83 +989,115 @@ fn enroll(
     store(p)?;
     let bin = exe()?;
     let result = (|| {
-        tasks.register(&j.name, &xml(&bin, Some((&j.path, j.t)))?)?;
-        j.verify(tasks, &bin)?;
+        tasks.create(&j.name, &xml(&bin, Some((&j.path, j.t)))?)?;
+        tasks
+            .get(&j.name)?
+            .verify(&bin, Some((&j.path, j.t)), None)?;
         notify(Stage::Confirming);
-        let confirmed = sync.query(Some(&j), || {
-            session.confirm(text(p, "accountEmailSha256")?, &candidate.target)
-        })?;
+        let confirmed = sync.query(Some(&j), || T::confirm(session, p, &candidate.target))?;
         check(
-            !barrier(&mut p.clone(), &confirmed, c.current()?)?,
+            !barrier(&mut p.clone(), &confirmed, T::current(session)?)?,
             "QUARANTINE",
         )?;
-        check(session.checked_pin()? == &p["approvedCli"], "CLI_CHANGED")?;
-        check(available(j.t, c.current()?, now()), "TARGET")?;
+        T::check_pin(session, &p["approvedCli"])?;
+        check(available(j.t, T::current(session)?, now()), "TARGET")?;
         check(
-            load()? == *p && !j.cancelled() && read(&j.path)? == j.data,
+            (sync.load)()? == *p && !j.cancelled() && read(&j.path)? == j.data,
             "POLICY",
         )?;
         j.data["state"] = json!("ARMED");
         j.data["armed"] = json!(true);
         j.save()
     })();
-    if result.is_err() && sync.0.is_some() {
-        let _ = tasks.disable(&j.name);
+    if result.is_err() && sync.controller.is_some() {
         j.finish("DISARMED", "ENROLLMENT", false)?;
-        clear(p)
+        // A terminal record denies execution. Keep its binding for cleanup
+        // unless this attempt proved the task inactive or never registered.
+        let inactive = match disable_job_task(tasks, &j) {
+            Ok(running) => !running,
+            Err("MISSING_TASK") => tasks
+                .list_for(&j.name)
+                .and_then(|list| confirm_absence(&list, &j))
+                .is_ok(),
+            Err(_) => false,
+        };
+        if inactive {
+            clear(p)
+        }
     }
     result
 }
-fn update(sync: &mut SyncLock, p: &mut Value, enable: bool, notify: &dyn Fn(Stage)) -> R<()> {
-    let tasks = Tasks::open(false)?;
-    tasks.get(SYNC)?.verify(&exe()?, None, None)?;
+fn update<T: SyncBackend>(
+    sync: &mut SyncLock,
+    p: &mut Value,
+    enable: bool,
+    notify: &dyn Fn(Stage),
+    tasks: T,
+) -> R<()> {
     let mut current = Job::from(p)?;
-    recover_removals(p, current.as_ref(), Some(&tasks))?;
+    if let Some(j) = current.as_ref().filter(|j| j.pristine()) {
+        check_reservation(&tasks, j)?;
+    }
+    tasks.get(SYNC)?.verify(&exe()?, None, None)?;
+    tasks.recover(p, current.as_ref())?;
     let _m = current
         .as_ref()
         .map(|j| lock(&j.path.with_extension("json.lock")))
         .transpose()?;
     notify(Stage::Verifying);
-    let (mut session, (pin, account, rows, c)) =
-        sync.query(current.as_ref(), || inspect_session(p))?;
+    let (pin, account, rows, time, mut session) =
+        sync.query(current.as_ref(), || tasks.inspect(p))?;
+    check(
+        p["accountEmailSha256"].is_null() || p["accountEmailSha256"] == account,
+        "ACCOUNT",
+    )?;
     tasks.get(SYNC)?.verify(&exe()?, None, None)?;
     if enable {
         p["enabled"] = json!(true)
     }
     p["accountEmailSha256"] = json!(account);
-    p["time"] = json!(c.state);
-    p["blocked"] = Value::Null;
+    p["time"] = json!(time);
     if let Some(ref mut j) = current
-        && reconcile(p, &tasks, j, &rows, c.current()?)?
+        && reconcile(p, &tasks, j, &rows, T::current(&session)?)?
     {
+        p["blocked"] = Value::Null;
         // A valid task can keep its original trigger, even inside the
         // minimum lead time for creating a brand new reservation.
         if j.data["runtime"] != pin
             && sync.query(Some(j), || Ok(trust::pinned(&j.data["runtime"]).is_err()))?
         {
             notify(Stage::Confirming);
-            repin::confirm(p, j, &tasks, &mut session, &c, &pin, sync)?;
+            tasks.repin(sync, &mut session, p, j, &pin)?;
         }
         return Ok(());
     }
+    p["blocked"] = Value::Null;
     p["approvedCli"] = pin;
-    release_unenrolled(p, &rows, c.current()?)?;
-    if !barrier(p, &rows, c.current()?)?
+    release_unenrolled(p, &rows, T::current(&session)?)?;
+    if !barrier(p, &rows, T::current(&session)?)?
         && let Some(next) = earliest(&rows)?
     {
-        enroll(sync, p, &tasks, &c, next, &mut session, notify)?
+        enroll(sync, p, &tasks, next, &mut session, notify)?
     }
     Ok(())
 }
 // A failed read cannot clear a prior hard stop, particularly after
 // recovering an interrupted change of CLI. A full sync can clear it.
 fn next_block(previous: Value, code: &str) -> Value {
-    if crate::guard::transient_sync_error(code)
+    // Keep the hold through a failed refresh. Loss of the task, ownership
+    // or target needs its own diagnosis, even while the credit is held.
+    let held = previous["code"] == EARLIER_TOO_LATE
+        && !matches!(
+            code,
+            CONSUME_MISSING | CONSUME_DISABLED | REMOVED | "EXTRA_TASK"
+        )
+        && !code.starts_with("TASK_");
+    let transient = crate::guard::transient_sync_error(code)
         && !previous.is_null()
         && !previous["code"]
             .as_str()
-            .is_some_and(crate::guard::transient_sync_error)
-    {
+            .is_some_and(crate::guard::transient_sync_error);
+    if held || transient {
         previous
     } else {
         json!({"code":code,"atUtc":utc(now())})
@@ -961,17 +1119,41 @@ fn transient_read_cannot_downgrade_a_hard_stop() {
     }
 }
 pub fn sync(enable: bool, notify: &dyn Fn(Stage)) -> R<()> {
-    let mut controller = SyncLock::acquire()?;
+    sync_with(enable, notify, load, || Tasks::open(false))
+}
+fn sync_with<T: SyncBackend>(
+    enable: bool,
+    notify: &dyn Fn(Stage),
+    load_policy: fn() -> R<Value>,
+    open: impl FnOnce() -> R<T>,
+) -> R<()> {
+    let mut sync = SyncLock::acquire(load_policy)?;
     let _dispatch = lock(&state("dispatch.lock")?)?;
-    let mut p = load()?;
+    let mut p = load_policy()?;
     if !enable && p["enabled"] == false {
-        return resume_pause(&mut p, || Tasks::open(false));
+        return resume_pause(&mut p, open);
     }
-    let previous = p["blocked"].clone();
-    let res = update(&mut controller, &mut p, enable, notify);
+    if !p["currentJob"].is_null() {
+        check(p["enabled"] == true, "PAUSE_PENDING")?;
+        if let Some(code) = reservation_hold(&p) {
+            return Err(code);
+        }
+    }
+    let mut previous = p["blocked"].clone();
+    let held = (previous["code"] == EARLIER_TOO_LATE).then(|| p["currentJob"]["jobId"].clone());
+    let res = match open() {
+        Ok(tasks) => update(&mut sync, &mut p, enable, notify, tasks),
+        Err("NOT_INSTALLED") if Job::from(&p)?.is_some_and(|j| j.pristine()) => {
+            Err(CONSUME_MISSING)
+        }
+        Err(code) => Err(code),
+    };
     if let Err(code) = res {
-        if code == "BUSY" || controller.0.is_none() {
+        if code == "BUSY" || sync.controller.is_none() {
             return res;
+        }
+        if held.is_some_and(|id| id != p["currentJob"]["jobId"]) {
+            previous = Value::Null;
         }
         p["blocked"] = next_block(previous, code);
         if code == "TIME" {

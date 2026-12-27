@@ -83,8 +83,27 @@ impl Listing<'_> {
 fn running(state: TASK_STATE) -> bool {
     matches!(state, TASK_STATE_RUNNING | TASK_STATE_QUEUED)
 }
+// An unknown state cannot establish that an instance has exited.
+fn named_running(state: TASK_STATE) -> R<bool> {
+    check(state != TASK_STATE_UNKNOWN, "TASK")?;
+    Ok(running(state))
+}
+#[test]
+fn unknown_is_not_confirmation_that_a_named_task_stopped() {
+    assert_eq!(named_running(TASK_STATE_UNKNOWN), Err("TASK"));
+    for state in [TASK_STATE_RUNNING, TASK_STATE_QUEUED] {
+        assert_eq!(named_running(state), Ok(true));
+    }
+    for state in [TASK_STATE_READY, TASK_STATE_DISABLED] {
+        assert_eq!(named_running(state), Ok(false));
+    }
+}
 thread_local! {static COM:bool=unsafe{CoInitializeEx(None,COINIT_APARTMENTTHREADED).is_ok()};}
 fn sid() -> R<String> {
+    #[cfg(test)]
+    if std::env::var_os("CODEX_RESET_TEST_MOCK_SID").is_some() {
+        return Ok("S-1-5-21-1-2-3-1001".into());
+    }
     unsafe {
         let mut h = null_mut();
         check(
@@ -222,29 +241,53 @@ impl Tasks {
             Ok(tasks)
         }
     }
-    pub fn get(&self, name: &str) -> R<Task> {
+    fn registered(&self, name: &str) -> R<IRegisteredTask> {
         unsafe {
-            let t = resolve_task(self.0.GetTask(&BSTR::from(name)), || {
+            resolve_task(self.0.GetTask(&BSTR::from(name)), || {
                 let path = com(self.0.Path())?.to_string();
                 Self::open_folder(path.trim_start_matches('\\'), false).map(|_| ())
-            })?;
+            })
+        }
+    }
+    fn snapshot(t: &IRegisteredTask, name: &str) -> R<Task> {
+        unsafe {
             check(com(t.Name())? == name, "TASK_ACTION")?;
-            let st = com(t.State())?;
+            let running = named_running(com(t.State())?)?;
             Ok(Task {
                 name: name.into(),
                 xml: com(t.Xml())?.to_string(),
                 enabled: com(t.Enabled())?.0 != 0,
-                running: running(st),
+                running,
             })
         }
     }
+    pub fn get(&self, name: &str) -> R<Task> {
+        Self::snapshot(&self.registered(name)?, name)
+    }
+    // Recheck the object we are about to change. A previous lookup by name
+    // may have described a different task. The caller also verifies the result.
+    pub fn disable_checked(&self, name: &str, verify: impl FnOnce(&Task) -> R<()>) -> R<()> {
+        let task = self.registered(name)?;
+        let current = Self::snapshot(&task, name)?;
+        verify(&current)?;
+        if current.enabled {
+            unsafe { com(task.SetEnabled(VARIANT_FALSE))? }
+        }
+        Ok(())
+    }
     pub fn register(&self, name: &str, xml: &str) -> R<()> {
+        self.register_with(name, xml, TASK_CREATE_OR_UPDATE)
+    }
+    pub fn create(&self, name: &str, xml: &str) -> R<()> {
+        self.register_with(name, xml, TASK_CREATE)
+    }
+    fn register_with(&self, name: &str, xml: &str, flags: TASK_CREATION) -> R<()> {
         let v = VARIANT::default();
         unsafe {
             com(self.0.RegisterTask(
                 &BSTR::from(name),
                 &BSTR::from(xml),
-                TASK_CREATE_OR_UPDATE.0,
+                flags.0,
                 &v,
                 &v,
                 TASK_LOGON_INTERACTIVE_TOKEN,

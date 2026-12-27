@@ -72,6 +72,7 @@ fn next(t: i64, current: i64) -> i64 {
     let base = t - 300;
     base + ((current - base).max(0) / 15 + 1) * 15
 }
+#[cfg(test)]
 fn window(t: i64, current: i64) -> bool {
     current >= t - 300 && current < t - 15
 }
@@ -379,19 +380,22 @@ fn attempt(io: &mut impl Io, j: &mut Job, live: bool, run: &mut Progress) -> Res
             }
         };
         brief(io.sample(), CLOCK)?;
-        // Reuse is restricted both to the adjacent slot and to 20s from
-        // opening. A slow read, save or controller lock can cross either.
+        // A clock correction can put even a prepared request back before
+        // its due time. Discard the client and wait under the same deadline.
+        // Reuse is limited to the adjacent slot and 20s from opening.
         let needs_new_client = |at, elapsed| -> R<bool> {
             check(elapsed < deadline, "TIME")?;
-            Ok(reuse_until
-                .is_some_and(|limit| elapsed >= limit || at >= due.wall + Duration::from_secs(15)))
+            Ok(!due.ready(at, elapsed)
+                || reuse_until.is_some_and(|limit| {
+                    elapsed >= limit || at >= due.wall + Duration::from_secs(15)
+                }))
         };
         if live {
             let at = brief(io.current(), CLOCK)?;
             if at >= cutoff {
                 return Ok(closed(run.sent)?);
             }
-            if !due.ready(at, io.elapsed()) || needs_new_client(at, io.elapsed())? {
+            if needs_new_client(at, io.elapsed())? {
                 continue;
             }
         }
@@ -433,7 +437,7 @@ fn attempt(io: &mut impl Io, j: &mut Job, live: bool, run: &mut Progress) -> Res
         if at >= cutoff {
             return Ok(closed(run.sent)?);
         }
-        if !due.ready(at, io.elapsed()) || needs_new_client(at, io.elapsed())? {
+        if needs_new_client(at, io.elapsed())? {
             continue;
         }
         // Durable before the request. A crash or power loss from here on reads as
@@ -446,7 +450,7 @@ fn attempt(io: &mut impl Io, j: &mut Job, live: bool, run: &mut Progress) -> Res
         check(latest == policy, "JOB")?;
         let retried = if run.sent == Sent::No { &[] } else { CLOCK };
         let at = brief(io.current(), retried)?;
-        if !window(j.t, at.as_secs() as i64) {
+        if at >= cutoff {
             return Ok(closed(run.sent)?);
         }
         if needs_new_client(at, io.elapsed())? {
@@ -464,10 +468,9 @@ fn attempt(io: &mut impl Io, j: &mut Job, live: bool, run: &mut Progress) -> Res
         check(!marker()?.exists(), "MIGRATION")?;
         let sent_at = brief(io.current(), retried)?;
         let started = io.elapsed();
-        if !window(j.t, sent_at.as_secs() as i64) {
+        if sent_at >= cutoff {
             return Ok(closed(run.sent)?);
         }
-        check(due.ready(sent_at, started), "TIME")?;
         if needs_new_client(sent_at, started)? {
             // Drop the permit and client. No request occurred, so the same
             // key and due time still apply after a fresh list and approval.

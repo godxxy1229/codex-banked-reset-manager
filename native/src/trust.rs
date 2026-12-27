@@ -144,6 +144,31 @@ fn nullable(t: &Value, ty: &str) -> bool {
         if (a == ty && b == "null") || (b == ty && a == "null"))
 }
 
+fn allows_credit_literal(field: &Value, defs: &Value, expected: &str) -> bool {
+    let field = match field.get("$ref") {
+        Some(reference) if field.get("enum").is_none() => {
+            let Some(key) = reference
+                .as_str()
+                .and_then(|s| s.strip_prefix("#/definitions/"))
+            else {
+                return false;
+            };
+            &defs[key]
+        }
+        Some(_) => return false,
+        None => field,
+    };
+    field.is_object()
+        && field.get("$ref").is_none()
+        && field
+            .get("type")
+            .is_none_or(|ty| ty == "string" || nullable(ty, "string"))
+        && field.get("enum").is_none_or(|e| {
+            e.as_array()
+                .is_some_and(|values| values.iter().any(|v| v == expected))
+        })
+}
+
 fn rpc_schema(p: &Value, r: &Value, l: &Value) -> R<()> {
     let props = &p["properties"];
     let id = &props["creditId"]["type"];
@@ -158,7 +183,18 @@ fn rpc_schema(p: &Value, r: &Value, l: &Value) -> R<()> {
     consume_schema(r)?;
     let d = &l["definitions"];
     let s = &d["RateLimitResetCreditsSummary"]["properties"];
-    let c = &d["RateLimitResetCredit"]["properties"];
+    let detail = &d["RateLimitResetCredit"];
+    let c = &detail["properties"];
+    // A new required field would fail server::parse only once a credit appears.
+    if let Some(required) = detail.get("required") {
+        for key in required.as_array().ok_or("SCHEMA")? {
+            match key.as_str().ok_or("SCHEMA")? {
+                "id" | "expiresAt" | "grantedAt" | "status" | "resetType" | "title"
+                | "description" => (),
+                _ => return Err("SCHEMA"),
+            }
+        }
+    }
     check(
         s.as_object().is_some_and(|fields| fields.len() == 2)
             && s["availableCount"]["type"] == "integer"
@@ -166,8 +202,8 @@ fn rpc_schema(p: &Value, r: &Value, l: &Value) -> R<()> {
             && c["id"]["type"] == "string"
             && c["grantedAt"]["type"] == "integer"
             && nullable(&c["expiresAt"]["type"], "integer")
-            && !c["status"].is_null()
-            && !c["resetType"].is_null(),
+            && allows_credit_literal(&c["status"], d, "available")
+            && allows_credit_literal(&c["resetType"], d, "codexRateLimits"),
         "SCHEMA",
     )
 }
@@ -393,16 +429,7 @@ mod consume_tests {
             let p = json!({"required":["idempotencyKey"], "properties":{
                 "creditId":{"type":case[1]}, "idempotencyKey":{"type":"string"}
             }});
-            let mut rates = json!({"definitions":{
-                "RateLimitResetCreditsSummary":{"properties":{
-                    "availableCount":{"type":"integer"},
-                    "credits":{"items":{"$ref":"#/definitions/RateLimitResetCredit"}}
-                }},
-                "RateLimitResetCredit":{"properties":{
-                    "id":{"type":"string"}, "grantedAt":{"type":"integer"},
-                    "expiresAt":{"type":case[2]}, "status":{}, "resetType":{}
-                }}
-            }});
+            let mut rates = rates(&case[2]);
             if case[3] == true {
                 rates["definitions"]["RateLimitResetCreditsSummary"]["properties"]["isComplete"] =
                     json!({"type":"boolean"});
@@ -413,6 +440,53 @@ mod consume_tests {
                 Err("SCHEMA")
             };
             assert_eq!(rpc_schema(&p, &response(), &rates), expected, "{case}");
+        }
+    }
+
+    fn rates(expiry_type: &Value) -> Value {
+        json!({"definitions":{
+            "RateLimitResetCreditsSummary":{"properties":{
+                "availableCount":{"type":"integer"},
+                "credits":{"items":{"$ref":"#/definitions/RateLimitResetCredit"}}
+            }},
+            "RateLimitResetCredit":{"properties":{
+                "id":{"type":"string"}, "grantedAt":{"type":"integer"},
+                "expiresAt":{"type":expiry_type}, "status":{}, "resetType":{}
+            }}
+        }})
+    }
+
+    #[test]
+    fn checks_credit_details_even_for_empty_lists() {
+        let params = json!({"required":["idempotencyKey"], "properties":{
+            "creditId":{"type":"string"}, "idempotencyKey":{"type":"string"}
+        }});
+        let mut rates = rates(&json!(["integer", "null"]));
+        let defs = &mut rates["definitions"];
+        defs["ResetType"] = json!({"type":["string","null"],"enum":["codexRateLimits","future"]});
+        let detail = &mut defs["RateLimitResetCredit"];
+        detail["required"] = json!(["status", "resetType"]);
+        detail["properties"]["source"] = json!({"type":"string"});
+        detail["properties"]["status"] = json!({"enum":["available","expired"]});
+        detail["properties"]["resetType"] = json!({"$ref":"#/definitions/ResetType"});
+        assert_eq!(rpc_schema(&params, &response(), &rates), Ok(()));
+        for (pointer, value) in [
+            ("/RateLimitResetCredit/required", json!(["source"])),
+            (
+                "/RateLimitResetCredit/properties/status/enum",
+                json!(["active"]),
+            ),
+            ("/ResetType/enum", json!(["usage"])),
+            ("/ResetType/enum", json!("codexRateLimits")),
+            ("/ResetType", Value::Null),
+        ] {
+            let mut changed = rates.clone();
+            *changed["definitions"].pointer_mut(pointer).unwrap() = value;
+            assert_eq!(
+                rpc_schema(&params, &response(), &changed),
+                Err("SCHEMA"),
+                "{pointer}"
+            );
         }
     }
 

@@ -90,6 +90,30 @@ class AppServerTransportTests(unittest.TestCase):
         process.stdin.write.assert_not_called()
         self.assertFalse(transport._pending)
 
+    def test_reader_failure_or_replacement_during_write_guard_refuses_stdin(self) -> None:
+        for frame, transient in (("not json\n", False), ('{"id":999,"result":{}}\n', False),
+                                 ("", True), (None, True)):
+            with self.subTest(frame=frame):
+                transport = self.transport()
+                process = transport.process = mock.Mock()
+
+                @contextlib.contextmanager
+                def final_check():
+                    if frame is None:
+                        transport.process = mock.Mock()
+                    else:
+                        process.stdout = io.StringIO(frame)
+                        transport._stdout_loop(process)
+                    yield
+
+                with self.assertRaises(TransportError) as raised:
+                    transport.request(CONSUME_METHOD, write_guard=final_check(), timeout=0.1)
+                self.assertIs(raised.exception.after_write, False)
+                self.assertIs(guard._is_transient_pre_dispatch_failure(raised.exception), transient)
+                process.stdin.write.assert_not_called()
+                transport.process.stdin.write.assert_not_called()
+                self.assertFalse(transport._pending)
+
     def test_short_write_and_flush_failure_are_ambiguous(self) -> None:
         for stage in ("write", "short", "flush"):
             with self.subTest(stage=stage):

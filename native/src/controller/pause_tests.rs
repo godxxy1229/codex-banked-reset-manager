@@ -54,8 +54,8 @@ impl JobTasks for &Fake {
             running: self.running.get(),
         })
     }
-    fn disable(&self, name: &str) -> R<()> {
-        self.get(name)?;
+    fn disable_checked(&self, name: &str, verify: impl FnOnce(&Task) -> R<()>) -> R<()> {
+        verify(&self.get(name)?)?;
         check(!self.broken.get(), "SCHEDULER")?;
         self.disabled.set(self.disabled.get() + 1);
         self.enabled.set(false);
@@ -586,9 +586,11 @@ fn windows_task_stays_verifiable_after_disabling() {
     Tasks::isolated(|tasks| {
         let action = xml(&exe().unwrap(), Some((&f.job.path, f.job.t))).unwrap();
         tasks.register(&f.job.name, &action).unwrap();
+        assert_eq!(check_reservation(tasks, &f.job), Ok(()));
         let mut p = stored().unwrap();
         p["enabled"] = json!(false);
         assert_eq!(disable_job_task(tasks, &f.job), Ok(false));
+        assert_eq!(check_reservation(tasks, &f.job), Err(CONSUME_DISABLED));
         assert_eq!(finish_pause(&mut p, Ok(tasks), true), Ok(true));
         assert!(!tasks.get(&f.job.name).unwrap().enabled);
         assert!(stored().unwrap()["currentJob"].is_null());
@@ -600,6 +602,7 @@ fn windows_task_stays_verifiable_after_disabling() {
 fn confirmed_missing_tasks_can_be_retired_by_direct_pause() {
     let f = Fixture::new();
     Tasks::isolated(|tasks| {
+        assert_eq!(check_reservation(tasks, &f.job), Err(CONSUME_MISSING));
         let mut p = stored().unwrap();
         p["enabled"] = json!(false);
         store(&mut p).unwrap();
@@ -620,16 +623,16 @@ fn stop_wins_over_an_in_flight_sync_even_on_network_error() {
             f.pause().unwrap();
             f.assert_clean();
         }
-        let mut sync = SyncLock::acquire().unwrap();
+        let mut sync = SyncLock::acquire(stored).unwrap();
         let dispatch = lock(&f.state("dispatch.lock")).unwrap();
-        let observed = sync.query_with(enabled.then_some(&f.job), stored, || {
+        let observed = sync.query(enabled.then_some(&f.job), || {
             // A user action runs while a probe is outstanding. No sleeps:
             // even a zero timeout must suffice to revoke consent.
             f.pause().unwrap();
             result
         });
         assert_eq!(observed, Err("BUSY"));
-        assert!(sync.0.is_none());
+        assert!(sync.controller.is_none());
         assert_eq!(stored().unwrap()["enabled"], false);
         drop(dispatch);
         if enabled {
@@ -644,20 +647,20 @@ fn stop_wins_over_an_in_flight_sync_even_on_network_error() {
 fn inspection_checks_both_snapshot_and_manifest_before_relocking() {
     let f = Fixture::new();
     let _dispatch = lock(&f.state("dispatch.lock")).unwrap();
-    let mut sync = SyncLock::acquire().unwrap();
+    let mut sync = SyncLock::acquire(stored).unwrap();
     assert_eq!(
-        sync.query_with(Some(&f.job), stored, || Err::<(), _>("TIME")),
+        sync.query(Some(&f.job), || Err::<(), _>("TIME")),
         Err("TIME")
     );
-    assert!(sync.0.is_some());
+    assert!(sync.controller.is_some());
     assert_eq!(
-        sync.query_with(Some(&f.job), stored, || {
+        sync.query(Some(&f.job), || {
             f.finish("FAILED", "ACCOUNT", false);
             Ok(())
         }),
         Err("BUSY")
     );
-    assert!(sync.0.is_none());
+    assert!(sync.controller.is_none());
     assert_eq!(f.manifest()["execution"]["failureCode"], "ACCOUNT");
 }
 

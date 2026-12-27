@@ -403,7 +403,7 @@ class LinuxSystemdServicesTests(unittest.TestCase):
         )
         shown = SimpleNamespace(
             returncode=0,
-            stdout=f"Id={self.TASK}\nUnitFileState=disabled\nActiveState=active\n",
+            stdout=f"Id={self.TASK}\nLoadState=loaded\nUnitFileState=disabled\nActiveState=active\n",
             stderr="",
         )
         with (
@@ -428,7 +428,7 @@ class LinuxSystemdServicesTests(unittest.TestCase):
                 requested = [arg for arg in args if arg.endswith(".timer")]
                 self.assertTrue(1 <= len(requested) <= 64)
                 body = "\n\n".join(
-                    f"Id={name}\nUnitFileState=disabled\nActiveState=inactive"
+                    f"Id={name}\nLoadState=loaded\nUnitFileState=disabled\nActiveState=inactive"
                     for name in reversed(requested)
                 )
             else:
@@ -446,7 +446,7 @@ class LinuxSystemdServicesTests(unittest.TestCase):
                 self.assertEqual(run.call_count, calls)
 
     def test_batch_timer_inventory_rejects_ambiguous_output(self) -> None:
-        good = f"Id={self.TASK}\nUnitFileState=disabled\nActiveState=inactive"
+        good = f"Id={self.TASK}\nLoadState=loaded\nUnitFileState=disabled\nActiveState=inactive"
         for body in ("", good + "\n\n" + good, good + "\nId=other", good + "\nunknown",
                      good.replace(self.TASK, "other.timer"), good + "\nExtra=value",
                      good.replace("inactive", "unknown"), good.replace("disabled", "masked")):
@@ -596,7 +596,7 @@ class LinuxSystemdServicesTests(unittest.TestCase):
         return [subprocess.CompletedProcess([], 0, text, "") for text in (
             f"{self.TASK} enabled enabled\n",
             f"{self.TASK} loaded active waiting test\n",
-            f"Id={self.TASK}\nUnitFileState=enabled\nActiveState=active\n",
+            f"Id={self.TASK}\nLoadState=loaded\nUnitFileState=enabled\nActiveState=active\n",
         )]
 
     def test_bus_retry_restarts_both_lists_and_all_batches(self) -> None:

@@ -10,6 +10,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from tests.ci_linux_cli import CLI_VERSIONS
+
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "tests/ci_signed_cli.ps1"
 VERSIONS = ("0.178.0", "0.144.1", "0.180.0")
@@ -27,6 +29,7 @@ def archive_pins() -> dict[tuple[str, str], bytes]:
 class SignedCliTests(unittest.TestCase):
     def test_six_distinct_sha512_pins_with_baseline_first(self):
         pins = archive_pins()
+        self.assertCountEqual(VERSIONS, CLI_VERSIONS)
         self.assertEqual(list(pins), [(v, a) for v in VERSIONS for a in ("x64", "arm64")])
         self.assertEqual(len(set(pins.values())), 6)
         self.assertEqual({len(pin) for pin in pins.values()}, {64})
@@ -38,6 +41,7 @@ class SignedCliTests(unittest.TestCase):
             section = workflow.split(f"\n  {job}:\n", 1)[1]
             body = re.split(r"(?m)^  [\w-]+:", section, maxsplit=1)[0]
             self.assertIn(f"tests/ci_signed_cli.ps1 -Architecture {arch} -Version All\n", body)
+            self.assertLess(body.index("actions/setup-python@"), body.index("tests/ci_signed_cli.ps1"))
             self.assertNotIn("continue-on-error", body)
 
 
@@ -88,3 +92,46 @@ class SignedCliOfflineTests(unittest.TestCase):
 
     def test_ci_cannot_skip_schema_execution(self):
         self.rejected("-Architecture arm64 -Version All", "CI requires schema execution", ci=True)
+
+    def test_zero_exit_does_not_hide_manager_or_initialization_failures(self):
+        (self.root / "manager.exe").write_bytes(b"stop before package access")
+        command = r"""
+            function Invoke-WebRequest { throw 'unexpected network' }
+            try { . $env:CHECK_SCRIPT -Executable ./manager.exe -Architecture x64 -InspectOnly -Offline }
+            catch { if ($_.Exception.Message -ne 'Manager checksum mismatch') { throw } }
+            function python { $global:LASTEXITCODE = $script:code; $script:report }
+            $rejected = 0
+            foreach ($version in $integrity.Keys) {
+                foreach ($arch in 'arm64','x64') {
+                    $pin = "$version-win32-$arch"
+                    $result = @{status='ok'; cli="codex-cli $version"; publisher='example'; contract='exact-credit-v1'}
+                    $ok = "CLI_OK $pin initialized empty single"
+                    $script:report = $ok
+                    $script:code = 0
+                    Confirm-CliContract $result 0 $version example $pin fake
+                    foreach ($case in 'status','error','failed','missing','wrong','exit') {
+                        $script:report = $ok
+                        switch ($case) {
+                            'status'  { $result.status = $true }
+                            'error'   { $result.status = 'ok'; $result.error = 'SCHEMA' }
+                            'failed'  { $result.Remove('error'); $script:report = @($ok, "CLI_FAILED $pin empty") }
+                            'missing' { $script:report = $null }
+                            'wrong'   { $script:report = $ok.Replace($pin, 'another-pin') }
+                            'exit'    { $script:code = 1 }
+                        }
+                        try { Confirm-CliContract $result 0 $version example $pin fake }
+                        catch { if ($_.Exception.Message.Contains($pin)) { $rejected++; continue }; throw }
+                        throw "Accepted $case for $pin"
+                    }
+                }
+            }
+            Write-Output "Rejected $rejected invalid reports"
+        """
+        done = subprocess.run(
+            ["pwsh", "-NoProfile", "-NonInteractive", "-Command", command], cwd=self.root,
+            env=dict(os.environ, GITHUB_ACTIONS="", CHECK_SCRIPT=str(SCRIPT)), capture_output=True,
+            text=True, encoding="utf-8", errors="replace", timeout=30,
+        )
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(done.stdout.count("CLI_OK "), 6)
+        self.assertIn("Rejected 36 invalid reports", done.stdout)

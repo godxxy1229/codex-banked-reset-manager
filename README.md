@@ -4,9 +4,9 @@ Automatically use your [Codex banked reset](https://help.openai.com/en/articles/
 
 If you have several under **Usage limit resets**, the manager schedules the one that expires first. It never buys a reset.
 
-[Windows x64 · v3.0.0-beta.13][release] · [Linux source][source] · [Korean](README.ko.md)
+[Windows x64 · v3.0.0-beta.14][release] · [Linux source][source] · [Korean](README.ko.md)
 
-**Beta 13** checks for a pause and the cutoff immediately before sending a request. If a previous reset reappears, automatic use goes on hold. Once a sync confirms it is gone, a valid next reservation keeps its original time.
+**v3.0.0-beta.14 prerelease** · Windows holds automatic use if a scheduled reset task is missing or disabled. On Linux, a pause survives an interruption and `doctor` now explains how to fix a failed background sync.
 
 ![Windows manager showing a sample reset scheduled for 09:55, five minutes before expiry](docs/images/manager-native.png)
 
@@ -53,13 +53,17 @@ When **No reservation** appears with **Automatic on**, the manager checks every 
 
 ![Automatic use is on with no reservation and a 30-minute check interval](docs/images/manager-native-empty.png)
 
-**Check reservation** means the Windows task for this reset is missing or disabled. Choose **Pause automatic use**, then check setup before restarting. Restoring the app file alone leaves the task unchanged.
+**Check reservation** means the Windows task for this reset is missing or disabled. Choose **Pause automatic use**, then check setup before restarting. Restoring the app file alone leaves the task unchanged. If a pause fails and automatic use stays on, try the highlighted pause button again. Press F5 to finish any pending cleanup.
 
 ![Missing reset task with Pause automatic use highlighted](docs/images/manager-native-check.png)
 
 **Reservation cleared** means the reset left the Codex list before the manager sent a request. Check your Codex history to see whether it was used. If another reset is scheduled, its time takes priority.
 
 ![A cleared reservation after the reset left the Codex list](docs/images/manager-native-removed.png)
+
+**Another reset expires sooner** means the manager has put the existing reservation on hold. Choose **Refresh schedule** (F5) to check the list again. A valid reservation can keep its time even when it is too late to make a new one. If the deadline passes first, the reset may go unused.
+
+![Reservation on hold with the original time and a prompt to refresh the list](docs/images/manager-native-earlier-hold.png)
 
 **Waiting for previous expiry** shows when the manager will reassess the previous reset. It checks the list every 30 minutes. If a reset was never scheduled and leaves the list, a different reset may become eligible sooner. An uncertain earlier request still blocks a retry.
 
@@ -166,7 +170,7 @@ If a time check fails, the manager shows whether it kept the reservation. Expand
 <details>
 <summary>Installation and updates with systemd</summary>
 
-Use a logged-in systemd session with a synchronized clock, CPython 3.11+ outside a virtual environment, and a signed-in global npm installation of Codex CLI 0.144.1+. WSL and user lingering aren't supported.
+Use a logged-in systemd session with a synchronized clock, CPython 3.11+ outside a virtual environment, and a signed-in global npm installation of Codex CLI 0.144.1+. WSL and user lingering aren't supported. For a custom npm prefix, setup saves the selected global install location for both the command-line wrapper and the background service.
 
 Use **npm 11.12.0 or later** with attestation support. Check with `npm --version`. If setup cannot install its temporary verification copy, check npm registry access and free space in the temporary directory.
 
@@ -194,9 +198,11 @@ sh setup-linux.sh
 
 Use `status` to check the reservation, local times and last result. Run `doctor` for diagnostics. Scripts can continue to use `status --json`. Scheduled syncs no longer print routine status reports to the journal. Errors still appear.
 
+In beta 14 the first check is due about one minute after the timer starts. Further checks run every 30 minutes. With automatic use on, `doctor` also checks the sync timer and service. If the timer is missing or stopped, run `sh setup-linux.sh` again for the same installation.
+
 If a sync holds the dispatch lock, the job waits within the remaining time and rechecks the reservation, account and runtime. When there is too little time to schedule a reset, `status --json` reports `INSUFFICIENT_LEAD_TIME` in `reservationReason`.
 
-**Log retention** — The manager and individual jobs keep up to 90 days of JSONL logs, with a combined limit of 2 MB (2,000,000 bytes). Writes and scheduled syncs remove the oldest records first. This excludes reservations and the systemd journal. Copy any older logs you need outside the log folder before updating.
+**Log retention** — The manager and individual jobs keep up to 90 days of JSONL logs, with a combined limit of 2 MB (2,000,000 bytes). Writes and scheduled syncs remove the oldest records first. This excludes reservations and the systemd journal. Copy any older logs you need outside the log folder before updating. Some new entries may be skipped if existing logs cannot be read or trimmed. If `doctor` reports missing entries, check disk space and log folder permissions.
 
 To update, run `sh setup-linux.sh` from the new source folder. If the update would replace code pinned to an active reservation, setup stops and preserves the reservation. Wait for it to finish and retry. To cancel the current reservation, run `~/.local/bin/codex-reset-manager pause`. Once it returns successfully, no new request or retry can be sent while paused. Check `status` for the outcome of any request already sent.
 
@@ -208,7 +214,7 @@ To update, run `sh setup-linux.sh` from the new source folder. If the update wou
 
 If a scheduled reset leaves the list before dispatch, the manager checks for another eligible reset at the next sync or when you choose **Refresh schedule**. Check your Codex history to see whether the previous reset was used.
 
-[release]: https://github.com/godxxy1229/codex-banked-reset-manager/releases/tag/v3.0.0-beta.13
-[source]: https://github.com/godxxy1229/codex-banked-reset-manager/archive/refs/tags/v3.0.0-beta.13.tar.gz
-[exe]: https://github.com/godxxy1229/codex-banked-reset-manager/releases/download/v3.0.0-beta.13/CodexResetManager-x64.exe
-[checksums]: https://github.com/godxxy1229/codex-banked-reset-manager/releases/download/v3.0.0-beta.13/SHA256SUMS.txt
+[release]: https://github.com/godxxy1229/codex-banked-reset-manager/releases/tag/v3.0.0-beta.14
+[source]: https://github.com/godxxy1229/codex-banked-reset-manager/archive/refs/tags/v3.0.0-beta.14.tar.gz
+[exe]: https://github.com/godxxy1229/codex-banked-reset-manager/releases/download/v3.0.0-beta.14/CodexResetManager-x64.exe
+[checksums]: https://github.com/godxxy1229/codex-banked-reset-manager/releases/download/v3.0.0-beta.14/SHA256SUMS.txt

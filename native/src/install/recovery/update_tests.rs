@@ -9,6 +9,8 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
 };
 
+mod legacy_migration;
+
 #[derive(Default)]
 pub(super) struct Fake {
     pub(super) tasks: RefCell<Vec<Task>>,
@@ -19,6 +21,8 @@ pub(super) struct Fake {
     fails: Cell<usize>,
     /// The process ends before or after the call with this number.
     ends: Cell<Option<(usize, bool)>>,
+    /// Stop at the reservation write regardless of when sync is registered.
+    end_job: Cell<Option<(&'static str, bool)>>,
     /// A task can disappear from just one of the two scheduler views.
     omit_sync: Cell<bool>,
     omit_lookup: Cell<bool>,
@@ -39,9 +43,13 @@ impl Fake {
         self.calls.borrow_mut().push(format!("{op} {name}"));
         let n = self.calls.borrow().len();
         check(self.fails.get() != n, "SCHEDULER")?;
-        assert_ne!(self.ends.get(), Some((n, false)), "ended before {op}");
+        let ends = |after| {
+            self.ends.get() == Some((n, after))
+                || (name.starts_with("Consume-") && self.end_job.get() == Some((op, after)))
+        };
+        assert!(!ends(false), "ended before {op}");
         act();
-        assert_ne!(self.ends.get(), Some((n, true)), "ended after {op}");
+        assert!(!ends(true), "ended after {op}");
         Ok(())
     }
 }
@@ -77,7 +85,11 @@ impl Scheduler for &Fake {
     }
     fn register(&self, name: &str, xml: &str) -> R<()> {
         let enabled = Task::stored(name, xml).enabled;
-        self.call("register", name, || self.set(name, xml, enabled, false))
+        self.call("register", name, || {
+            if self.broken.get() != "noop" {
+                self.set(name, xml, enabled, false);
+            }
+        })
     }
     fn disable(&self, name: &str) -> R<()> {
         self.call("disable", name, || {
@@ -220,7 +232,12 @@ impl Host {
             return Ok(sync);
         }
         let found = Found {
-            pin: p["approvedCli"].clone(),
+            // The Python policy records approval time instead of codexHome.
+            pin: if p["schemaVersion"] == 1 {
+                self.job.data["runtime"].clone()
+            } else {
+                p["approvedCli"].clone()
+            },
             account: text(&p, "accountEmailSha256")?.into(),
             time: "synchronized",
             at: &|| Ok(now()),

@@ -172,7 +172,7 @@ pub fn tr(l: usize, k: &str) -> &'static str {
         ],
         "historyFirst" => [
             "Check usage history in Codex first.",
-            "Codex에서 사용 내역을 먼저 확인하세요.",
+            "Codex 사용 내역을 먼저 확인하세요.",
             "まず Codex で使用履歴を確認。",
             "请先在 Codex 中查看使用记录。",
             "請先在 Codex 中查看使用紀錄。",
@@ -184,6 +184,14 @@ pub fn tr(l: usize, k: &str) -> &'static str {
             "使用结果尚未确认",
             "使用結果尚未確認",
         ],
+        "pendingHint" => [
+            "Check Details again shortly.",
+            "잠시 후 ‘상세 정보’에서 확인하세요.",
+            "しばらくしてから「詳細」を確認してください。",
+            "请稍后查看“详情”。",
+            "請稍後查看「詳細資料」。",
+        ],
+        "pendingTab" => ["Pending", "결과 대기", "結果待ち", "等待结果", "等待結果"],
         "title" => [
             "Usage resets",
             "사용 한도 초기화",
@@ -298,6 +306,13 @@ pub fn tr(l: usize, k: &str) -> &'static str {
             "暂停失败。自动使用仍处于开启状态。",
             "暫停失敗。自動使用仍處於開啟狀態。",
         ],
+        "pauseRetry" => [
+            "Try Pause automatic use again in a moment.",
+            "잠시 후 ‘자동 사용 일시정지’를 다시 누르세요.",
+            "少し待って「自動使用を一時停止」を押してください。",
+            "请稍后再次选择“暂停自动使用”。",
+            "請稍後再次選取「暫停自動使用」。",
+        ],
         "checkFailed" => [
             "Check failed",
             "확인 실패",
@@ -379,9 +394,37 @@ pub fn tr(l: usize, k: &str) -> &'static str {
         "reappearedHint" => [
             "A reset may have reappeared. Check your reset history.",
             "이전 항목이 다시 보일 수 있습니다. 사용 내역을 확인하세요.",
-            "再表示された可能性があります。使用履歴を確認してください。",
+            "再表示の可能性があります。使用履歴を確認してください。",
             "之前的重置可能已重新出现。请检查使用记录。",
             "先前的重設可能已重新出現。請檢查使用紀錄。",
+        ],
+        "EARLIER_TOO_LATE" => [
+            "Another reset expires sooner",
+            "먼저 만료되는 항목이 있습니다",
+            "先に期限が切れる項目があります",
+            "有其他重置次数将更早到期",
+            "有其他重設次數將更早到期",
+        ],
+        "earlierHint" => [
+            "Too late to schedule it. Choose Refresh schedule (F5).",
+            "예약 시간이 부족합니다. ‘예약 새로고침’(F5)을 누르세요.",
+            "予約には時間が足りません。「予約を更新」(F5) で再確認。",
+            "已来不及预约该项。请选择“刷新预约”(F5) 重新检查。",
+            "已來不及預約該項。請選取「重新整理預約」(F5) 重新檢查。",
+        ],
+        "heldHistory" => [
+            "A reset may have reappeared. Check your usage history in Codex first.",
+            "이전 항목이 다시 표시됐을 수 있습니다. Codex 사용 내역을 먼저 확인하세요.",
+            "以前の項目が再表示された可能性があります。まず Codex で使用履歴を確認してください。",
+            "之前的重置可能已重新出现。请先在 Codex 中查看使用记录。",
+            "先前的重設可能已重新出現。請先在 Codex 中查看使用紀錄。",
+        ],
+        "guideRefresh" => [
+            "Close this guide, then choose Refresh schedule (F5) in the manager.",
+            "안내를 닫고 관리창에서 ‘예약 새로고침’(F5)을 누르세요.",
+            "ガイドを閉じ、管理画面で「予約を更新」(F5) を選択してください。",
+            "关闭指南后，在管理窗口中选择“刷新预约”(F5)。",
+            "關閉指南後，在管理視窗中選取「重新整理預約」(F5)。",
         ],
         "cutoff" => [
             "Window ended",
@@ -686,11 +729,25 @@ pub fn tr(l: usize, k: &str) -> &'static str {
             "請先結束舊版常駐程式",
         ],
         "BUSY" => [
-            "Another check is running",
+            "Another task is running",
             "다른 작업 실행 중",
-            "処理中です",
-            "另一任务正在运行",
-            "另一工作正在執行",
+            "別の処理を実行中です",
+            "其他任务正在运行",
+            "其他工作正在執行",
+        ],
+        "checkBusy" => [
+            "Busy · Check again shortly",
+            "다른 작업 중 · 잠시 후 다시 확인",
+            "処理中・しばらくしてから再確認",
+            "其他任务正在运行 · 请稍后再检查",
+            "其他工作正在執行 · 請稍後再檢查",
+        ],
+        "checkLater" => [
+            "Check again shortly.",
+            "잠시 후 다시 확인하세요.",
+            "しばらくしてから再確認してください。",
+            "请稍后再检查。",
+            "請稍後再檢查。",
         ],
         "TIE" | "LIST" | "TARGET" => [
             "Check available resets",
@@ -807,7 +864,7 @@ pub fn tr(l: usize, k: &str) -> &'static str {
         "checkReservation" => [
             "Pause automatic use, then check setup.",
             "자동 사용을 일시정지한 뒤 설치 상태를 확인하세요.",
-            "自動使用を一時停止し、インストール状態を確認してください。",
+            "自動使用を一時停止し、セットアップを確認してください。",
             "请暂停自动使用，然后检查安装状态。",
             "請暫停自動使用，然後檢查安裝狀態。",
         ],
@@ -1128,6 +1185,9 @@ pub fn tr(l: usize, k: &str) -> &'static str {
 /// the generic "open Details" hint.
 pub fn next_step(l: usize, code: &str) -> Option<&'static str> {
     match code {
+        "pauseFailed" => Some(tr(l, "pauseRetry")),
+        "BUSY" => Some(tr(l, "checkLater")),
+        "EARLIER_TOO_LATE" => Some(tr(l, "earlierHint")),
         "ACCOUNT" | "LOGIN" => Some(tr(l, "accountRefresh")),
         "syncMissing" | "syncDisabled" => Some(tr(l, "syncRepair")),
         "syncUnknown" => Some(tr(l, "syncRetry")),

@@ -123,17 +123,29 @@ jobs:
           "TEMP=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
           "TMP=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
           "TMPDIR=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
-      - name: Python test suite
+      - name: Python test suite from the commit source archive
         shell: bash
         env:
           LABEL: ${{ matrix.label }}
           ARCH: ${{ matrix.arch }}
           REQUIRED: ${{ matrix.required }}
+          CI_SOURCE_ARCHIVE: ${{ runner.temp }}/source.tar.gz
         run: |
+          # Exercise Windows repackaging as well as the Linux release tree.
+          autocrlf=false
+          if [[ "$RUNNER_OS" == Windows ]]; then autocrlf=true; fi
+          git -c core.autocrlf="$autocrlf" archive --format=tar.gz --prefix=source/ "$GITHUB_SHA" > "$CI_SOURCE_ARCHIVE"
+          cd "$RUNNER_TEMP"
+          tar -xzf source.tar.gz
+          cd source
           args=()
           for module in $REQUIRED; do args+=(--require-module "$module"); done
           env -u RUN_SYSTEMD_SESSION_TESTS python -B tests/ci_python_suite.py --label "$LABEL" \
-            --require-python "${{ matrix.python }}" --require-arch "$ARCH" --min-executed 300 "${args[@]}"
+            --require-python "${{ matrix.python }}" --require-arch "$ARCH" --min-executed 300 \
+            --require-module test_ci_source_archive --require-module test_ci_cli_contract \
+            --require-module test_linux_reservation_recovery --require-module test_linux_sync_diagnostics \
+            --require-module test_linux_inventory_batch --require-module test_linux_npm_prefix \
+            --require-module test_linux_cleanup "${args[@]}"
 
       - name: Find a systemd user session (no lingering)
         id: session
@@ -194,7 +206,7 @@ jobs:
         with:
           node-version: "24"
           package-manager-cache: false
-      - name: Check signed npm packages and schema in an isolated prefix
+      - name: Check signed npm packages, schema and initialization in an isolated prefix
         run: python3 -I -B tests/ci_linux_cli.py --arch "${{ matrix.arch }}" --npm "${{ matrix.npm }}"
 
   package:
@@ -224,6 +236,8 @@ jobs:
       - name: Check the packaged preview, storage and CLI detection on x64
         shell: pwsh
         run: tests/ci_windows_arm.ps1 -Executable dist/CodexResetManager-x64.exe -HostArchitecture X64
+      - uses: actions/setup-python@v6
+        with: { python-version: "3.13", architecture: x64 }
       - name: Check signed x64 CLIs (baseline, minimum and newer)
         shell: pwsh
         run: pwsh -NoProfile -File tests/ci_signed_cli.ps1 -Architecture x64 -Version All
@@ -255,6 +269,8 @@ jobs:
       - name: Check preview and CLI detection under x64 emulation
         shell: pwsh
         run: tests/ci_windows_arm.ps1 -Executable dist/CodexResetManager-x64.exe -HostArchitecture Arm64
+      - uses: actions/setup-python@v6
+        with: { python-version: "3.13", architecture: x64 }
       - name: Check signed ARM64 and emulated x64 CLIs (baseline, minimum and newer)
         env:
           CODEX_RESET_TEST_X64_ON_ARM64: "1"

@@ -10,7 +10,65 @@ from unittest import mock
 
 import codex_reset_guard as guard
 import install_linux as installer
+from tests import test_guard_v2
 from tests.test_linux_guard import VERSION, audit_payload
+
+
+class CreditDetailCompatibilityTests(unittest.TestCase):
+    def setUp(self):
+        self.schema = test_guard_v2.ConsumeSchemaTests()
+        self.schema.setUp()
+        self.defs = self.schema.rates["definitions"]
+        self.detail = self.defs["RateLimitResetCredit"]
+        self.fields = self.detail["properties"]
+        self.fields["source"] = {"type": "string"}
+        self.fields["status"] = {"type": "string", "enum": ["available", "expired"]}
+        self.fields["resetType"] = {"$ref": "#/definitions/ResetType"}
+        self.defs["ResetType"] = {"type": ["string", "null"], "enum": ["codexRateLimits", "future"]}
+
+    def test_optional_extension_and_retained_literals_allow_zero_and_one(self):
+        self.detail["required"] = ["id", "status", "resetType"]
+        self.schema.check()
+        empty = {"rateLimitResetCredits": {"availableCount": 0, "credits": []}}
+        self.assertEqual(guard._safe_compatibility_rows(empty), [])
+        single = test_guard_v2.rate_response()
+        self.assertEqual(len(guard._safe_compatibility_rows(single)), 1)
+        single["rateLimitResetCredits"]["credits"][0]["source"] = "future"
+        with self.assertRaises(guard.GuardError):
+            guard._safe_compatibility_rows(single)
+
+    def test_incompatible_generated_detail_fails_before_initialization_even_on_exit_zero(self):
+        def generate(command, **kwargs):
+            output = Path(command[-1]) / "v2"
+            output.mkdir()
+            for name, schema in (
+                ("ConsumeAccountRateLimitResetCreditParams", self.schema.params),
+                ("ConsumeAccountRateLimitResetCreditResponse", self.schema.response),
+                ("GetAccountRateLimitsResponse", self.schema.rates),
+            ):
+                (output / f"{name}.json").write_text(json.dumps(schema), encoding="utf-8")
+            return subprocess.CompletedProcess(command, 0)
+
+        binary = test_guard_v2.CompatibilityTests().binary()
+        for obj, change in (
+            (self.detail, {"required": ["id", "source"]}),
+            (self.fields, {"status": {"enum": ["active"]}}),
+            (self.defs, {"ResetType": {"enum": ["usage"]}}),
+            (self.defs, {"ResetType": {"enum": "codexRateLimits"}}),
+            (self.fields, {"status": {"$ref": "#/definitions/Missing"}}),
+        ):
+            with (
+                self.subTest(change=change), mock.patch.dict(obj, change),
+                mock.patch.object(guard, "_find_native_codex", return_value=Path(binary.path)),
+                mock.patch.object(guard, "_npm_package_version_for_native", return_value="0.144.1"),
+                mock.patch.object(guard, "_binary_info", return_value=binary),
+                mock.patch.object(guard.subprocess, "run", side_effect=generate) as generated,
+                mock.patch.object(guard, "AppServerTransport") as server,
+                self.assertRaises(guard.GuardError),
+            ):
+                guard.validate_cli_compatibility(codex_home=Path("."))
+            generated.assert_called_once()
+            server.assert_not_called()
 
 
 class LinuxCliCompatibilityTests(unittest.TestCase):

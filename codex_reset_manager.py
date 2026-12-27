@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import copy
 import ctypes
 import hashlib
 import importlib.util
@@ -27,7 +28,7 @@ import threading
 import time
 import uuid
 import xml.etree.ElementTree as ET
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from types import ModuleType
@@ -35,7 +36,7 @@ from typing import Any, Callable, Iterator, Mapping, NoReturn, Protocol, Sequenc
 
 
 UTC = timezone.utc
-APP_VERSION = "3.0.0-beta.13"
+APP_VERSION = "3.0.0-beta.14"
 REMOVED_BEFORE_DISPATCH = "REMOVED_BEFORE_DISPATCH"
 POLICY_SCHEMA_VERSION = 1
 MANIFEST_MAX_BYTES = 256 * 1024
@@ -43,6 +44,14 @@ MINIMUM_SCHEDULE_MARGIN_SECONDS = 600
 TASK_START_LEAD_SECONDS = 345
 WINDOWS_START_LEAD = 525
 INSUFFICIENT_LEAD_TIME = "INSUFFICIENT_LEAD_TIME"
+EARLIER_TOO_LATE = "EARLIER_TOO_LATE"
+# A later clock, CLI or bus failure cannot prove that a lost reservation
+# inventory is consistent again. Keep the stop through enable and refresh.
+INVENTORY_HOLDS = {
+    EARLIER_TOO_LATE, "QUARANTINED_CREDIT_REAPPEARED",
+    "MANIFESTS_UNREADABLE", "MANIFEST_INVALID", "CURRENT_JOB_MISSING",
+}
+REPLACEMENT_PREFIX = "REPLACE_EARLY_"
 WAITING_FOR_PREVIOUS = "WAITING_FOR_PREVIOUS"
 SKIPPED_BEFORE_ENROLLMENT = "SKIPPED_BEFORE_ENROLLMENT"
 # These outcomes keep the ID quarantined but need no expiry wait once absent.
@@ -1129,6 +1138,8 @@ class LinuxServices(RealServices):
     supports_approved_cli_cache = True
     _TASK_PATTERN = r"codex-reset-consume-[0-9a-f]{12}-[0-9a-f]{8}\.timer"
     _BUS_RETRY_DELAYS = (0.25, 0.5)
+    _SYNC_TIMER = "codex-reset-manager-sync.timer"
+    _SYNC_SERVICE = "codex-reset-manager-sync.service"
 
     def maintain_logs(self, path: Path, now: int, rendered: str | None = None) -> bool:
         # Use the same pinned guard and lock as the one-shot jobs.
@@ -1240,6 +1251,96 @@ class LinuxServices(RealServices):
 
         self._read_systemd(validate, "TASK_CONTRACT_INVALID", guard)
 
+    def _sync_units(self) -> dict[str, dict[str, str]]:
+        """Read both sync units in one call, independent of the pinned guard."""
+        fields = ("Id", "LoadState", "UnitFileState", "ActiveState", "SubState",
+                  "NeedDaemonReload", "Result", "Unit")
+        try:
+            systemctl = shutil.which("systemctl")
+            if not systemctl:
+                return {}
+            result = subprocess.run(
+                [systemctl, "--user", "show", "--no-pager", *(f"--property={key}" for key in fields),
+                 self._SYNC_TIMER, self._SYNC_SERVICE],
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8",
+                errors="strict", timeout=10, check=False, creationflags=WINDOWLESS_SUBPROCESS_FLAGS,
+                env=dict(os.environ, LC_ALL="C", SYSTEMD_COLORS="0", SYSTEMD_PAGER="cat"),
+            )
+        except (OSError, UnicodeError, subprocess.SubprocessError):
+            return {}
+        if result.returncode not in (0, 4) or result.stderr:
+            return {}
+
+        # Validate both replies before attributing a problem to either unit.
+        units: dict[str, dict[str, str]] = {}
+        for block in result.stdout.removesuffix("\n").split("\n\n"):
+            row: dict[str, str] = {}
+            for line in block.splitlines():
+                key, sep, value = line.partition("=")
+                if not sep or key in row:
+                    return {}
+                row[key] = value
+            name = row.get("Id", "")
+            if name not in (self._SYNC_TIMER, self._SYNC_SERVICE) or name in units:
+                return {}
+            expected = set(fields) if name == self._SYNC_TIMER else set(fields) - {"Unit"}
+            if row.keys() != expected:
+                return {}
+            if row["LoadState"] == "not-found":
+                if (row["ActiveState"], row["SubState"]) != ("inactive", "dead"):
+                    return {}
+            elif row["LoadState"] != "loaded":
+                return {}
+            units[name] = row
+        # Accept exit status 4 only with an explicit, inactive missing unit.
+        if result.returncode and not any(unit["LoadState"] == "not-found" for unit in units.values()):
+            return {}
+        return units if len(units) == 2 else {}
+
+    def sync_timer_issue(self) -> str | None:
+        """Return one actionable doctor issue without changing the schedule."""
+        unverified = "SYNC_TIMER_UNVERIFIED"
+        units = self._sync_units()
+        if not units:
+            return unverified
+
+        timer, service = units[self._SYNC_TIMER], units[self._SYNC_SERVICE]
+        if timer["LoadState"] == "not-found":
+            return "SYNC_TIMER_MISSING"
+        if service["LoadState"] == "not-found":
+            return "SYNC_SERVICE_MISSING"
+        if any(unit["NeedDaemonReload"] == "yes" for unit in units.values()):
+            return "SYNC_RELOAD_NEEDED"
+        if any(unit["NeedDaemonReload"] != "no" or not all(unit.values()) for unit in units.values()):
+            return unverified
+        if timer["Unit"] != self._SYNC_SERVICE:
+            return "SYNC_TIMER_WRONG_SERVICE"
+        if timer["UnitFileState"] == "disabled":
+            return "SYNC_TIMER_DISABLED"
+        if timer["UnitFileState"] == "enabled-runtime":
+            return "SYNC_TIMER_RUNTIME_ONLY"
+        if timer["UnitFileState"] != "enabled":
+            return unverified
+        if timer["ActiveState"] == "failed" or timer["Result"] != "success":
+            return "SYNC_TIMER_FAILED"
+        if (timer["ActiveState"], timer["SubState"]) == ("inactive", "dead"):
+            return "SYNC_TIMER_STOPPED"
+        if (timer["ActiveState"], timer["SubState"]) == ("active", "elapsed"):
+            return "SYNC_TIMER_ELAPSED"
+        if timer["ActiveState"] != "active" or timer["SubState"] not in {"waiting", "running"}:
+            return unverified
+        # Only the timer requires enablement. Setup supplies a static service.
+        if service["UnitFileState"] not in {"static", "disabled", "enabled", "enabled-runtime"}:
+            return unverified
+        if service["ActiveState"] == "failed" or service["Result"] != "success":
+            return "SYNC_SERVICE_FAILED"
+        # The oneshot service is normally inactive between timer firings.
+        if (service["ActiveState"], service["SubState"]) not in {
+            ("inactive", "dead"), ("activating", "start"), ("active", "running"),
+        }:
+            return unverified
+        return None
+
     def consume_tasks(self) -> Sequence[ScheduledTask]:
         # The pinned runtimeGuard may predate this manager during an upgrade.
         # Keep inventory reads independent of its internal API.
@@ -1253,6 +1354,7 @@ class LinuxServices(RealServices):
         """
         units = Path.home() / ".config" / "systemd" / "user"
         disabled = {task.name for task in tasks if not task.enabled}
+        batch: list[tuple[str, str, Path]] = []
         mismatch = "TASK_INVENTORY_MISMATCH"
         try:
             try:
@@ -1282,30 +1384,77 @@ class LinuxServices(RealServices):
                         or not re.fullmatch(r"managed-[0-9a-f]{32}\.json", path.name)
                         or path.resolve() != path):
                     raise ManagerError(mismatch)
-                guard = self._guard_module()
-                state = self._read_systemd(
-                    lambda: guard._systemd_show(service.name, {"Id", "ActiveState", "MainPID"}),
-                    mismatch, guard,
-                )
-                if (state.get("Id") != service.name or state.get("MainPID") != "0"
-                        or state.get("ActiveState") not in {"inactive", "failed"}):
-                    raise ManagerError(mismatch)
-                try:
-                    info = path.lstat()
-                except FileNotFoundError:
-                    continue
-                else:
-                    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
-                            or (os.name == "posix" and info.st_uid != os.geteuid())):
-                        raise ManagerError(mismatch)
-                    previous = _read_job(path)
-                    if (previous.task_name != timer or previous.armed or not previous.terminal
-                            or not previous.matches_linux_timer()):
-                        raise ManagerError(mismatch)
+                disabled.remove(timer)
+                batch.append((service.name, timer, path))
+                if len(batch) == 64:
+                    self._check_other_services(batch)
+                    batch.clear()
+            if batch:
+                self._check_other_services(batch)
         except ManagerError:
             raise
         except (OSError, ValueError, RuntimeError) as error:
             raise ManagerError(mismatch) from error
+
+    @staticmethod
+    def _show_inventory_units(
+        query: Callable[[Sequence[str]], str], names: Sequence[str], field: str, failure: str,
+    ) -> dict[str, dict[str, str]]:
+        """Match by Id, rejecting aliases, duplicates and partial replies."""
+        pending = set(names)
+        if not 1 <= len(names) <= 64 or len(pending) != len(names):
+            raise ManagerError(failure)
+        fields = {"Id", "LoadState", "ActiveState", field}
+        output = query(["show", "--no-pager", *(f"--property={key}" for key in sorted(fields)), *names])
+        states = {}
+        for block in output.removesuffix("\n").split("\n\n"):
+            row: dict[str, str] = {}
+            for line in block.splitlines():
+                key, sep, value = line.partition("=")
+                if not sep or key in row or not value:
+                    raise ManagerError(failure)
+                row[key] = value
+            if set(row) != fields or row["Id"] not in pending or row["LoadState"] != "loaded":
+                raise ManagerError(failure)
+            pending.remove(row["Id"])
+            states[row["Id"]] = row
+        if pending:
+            raise ManagerError(failure)
+        return states
+
+    def _check_other_services(self, batch: Sequence[tuple[str, str, Path]]) -> None:
+        guard = self._guard_module()
+        mismatch = "TASK_INVENTORY_MISMATCH"
+        fields = {"Id", "LoadState", "ActiveState", "MainPID"}
+        states = None
+        # A pinned older guard may only support single-unit reads. Never
+        # downgrade to those reads after a failed or partial batch.
+        query = getattr(guard, "_systemd_query", None)
+        if len(batch) > 1 and callable(query):
+            names = [name for name, _, _ in batch]
+            states = self._read_systemd(
+                lambda: self._show_inventory_units(query, names, "MainPID", mismatch), mismatch, guard,
+            )
+
+        for name, timer, path in batch:
+            state = states[name] if states is not None else self._read_systemd(
+                lambda: guard._systemd_show(name, fields), mismatch, guard,
+            )
+            # A nonexistent service can also report inactive with PID 0.
+            if (set(state) != fields or state["Id"] != name or state["LoadState"] != "loaded"
+                    or state["MainPID"] != "0" or state["ActiveState"] not in {"inactive", "failed"}):
+                raise ManagerError(mismatch)
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                continue
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                    or (os.name == "posix" and info.st_uid != os.geteuid())):
+                raise ManagerError(mismatch)
+            previous = _read_job(path)
+            if (previous.task_name != timer or previous.armed or not previous.terminal
+                    or not previous.matches_linux_timer()):
+                raise ManagerError(mismatch)
 
     def _consume_tasks_once(self) -> list[ScheduledTask]:
         systemctl = shutil.which("systemctl")
@@ -1313,7 +1462,7 @@ class LinuxServices(RealServices):
             raise ManagerError("SYSTEMD_UNAVAILABLE")
         environment = dict(os.environ, LC_ALL="C", SYSTEMD_COLORS="0", SYSTEMD_PAGER="cat")
 
-        def query(*arguments: str) -> str:
+        def query(arguments: Sequence[str]) -> str:
             try:
                 completed = subprocess.run(
                     [systemctl, "--user", *arguments], capture_output=True, text=True,
@@ -1342,7 +1491,7 @@ class LinuxServices(RealServices):
         for command in (["list-unit-files"], ["list-units", "--all"]):
             files = command[0] == "list-unit-files"
             observed = unit_files if files else loaded
-            for line in query(*command, *options).splitlines():
+            for line in query([*command, *options]).splitlines():
                 fields = line.split()
                 if not fields:
                     continue
@@ -1358,32 +1507,16 @@ class LinuxServices(RealServices):
                     raise ManagerError("TASK_ENUMERATION_FAILED")
                 observed[name] = fields[1] if files else fields[2]
 
-        # Match by Id rather than response order and reject aliased or partial replies.
         tasks: list[ScheduledTask] = []
         ordered = sorted(unit_files.keys() | loaded.keys())
         for start in range(0, len(ordered), 64):
             batch = ordered[start:start + 64]
-            output = query("show", "--no-pager", "--property=Id", "--property=UnitFileState",
-                           "--property=ActiveState", *batch)
-            states: dict[str, bool] = {}
-            for block in output.removesuffix("\n").split("\n\n"):
-                properties: dict[str, str] = {}
-                for line in block.splitlines():
-                    key, sep, value = line.partition("=")
-                    if not sep or key in properties:
-                        raise ManagerError("TASK_ENUMERATION_FAILED")
-                    properties[key] = value
-                if set(properties) != {"Id", "UnitFileState", "ActiveState"}:
+            states = self._show_inventory_units(query, batch, "UnitFileState", "TASK_ENUMERATION_FAILED")
+            for name in batch:
+                unit, active = states[name]["UnitFileState"], states[name]["ActiveState"]
+                if unit != unit_files.get(name) or active != loaded.get(name, "inactive"):
                     raise ManagerError("TASK_ENUMERATION_FAILED")
-                name = properties["Id"]
-                unit, active = properties["UnitFileState"], properties["ActiveState"]
-                if (name in states or unit != unit_files.get(name)
-                        or active != loaded.get(name, "inactive")):
-                    raise ManagerError("TASK_ENUMERATION_FAILED")
-                states[name] = unit == "enabled" or active == "active"
-            if set(states) != set(batch):
-                raise ManagerError("TASK_ENUMERATION_FAILED")
-            tasks.extend(ScheduledTask(name, states[name]) for name in batch)
+                tasks.append(ScheduledTask(name, unit == "enabled" or active == "active"))
         return tasks
 
     def disable_task(self, task_name: str) -> None:
@@ -2030,12 +2163,18 @@ class Controller:
         _atomic_json(self.policy_path, policy)
 
     def _jobs(self) -> list[Job]:
-        if not self.manifest_dir.exists():
-            return []
-        jobs: list[Job] = []
-        for path in sorted(self.manifest_dir.glob("*.json")):
-            jobs.append(_read_job(path))
-        return jobs
+        # Path.glob can turn a failed enumeration into an empty inventory.
+        # Keep a missing first-run directory separate from a lost snapshot.
+        try:
+            try:
+                self.manifest_dir.lstat()
+            except FileNotFoundError:
+                return []
+            names = os.listdir(self.manifest_dir)
+        except OSError as error:
+            raise ManagerError("MANIFESTS_UNREADABLE") from error
+        names.sort(key=os.path.normcase)
+        return [_read_job(self.manifest_dir / name) for name in names if os.path.normcase(name).endswith(".json")]
 
     @staticmethod
     def _current_ref(job: Job) -> dict[str, str]:
@@ -2285,7 +2424,10 @@ class Controller:
         now = int(self.now())
         payload = {"atUtc": _utc_text(now), "event": event, **allowed}
         rendered = json.dumps(payload, ensure_ascii=False, sort_keys=True)
-        if isinstance(self.services, LinuxServices) and self.services.maintain_logs(self.log_path, now, rendered):
+        if isinstance(self.services, LinuxServices):
+            # A plain append would bypass both writers' shared cap if the
+            # pinned guard is unavailable. Logging must never block a pause.
+            self.services.maintain_logs(self.log_path, now, rendered)
             return
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
         with self.log_path.open("a", encoding="utf-8", newline="\n") as stream:
@@ -2747,7 +2889,7 @@ class Controller:
                         policy,
                         current,
                         time_state="unknown",
-                        reservation="scheduled",
+                        reservation=None if policy.get("blocked") else "scheduled",
                     )
                 if error.code != "PRE_DISPATCH_TRIGGER_ELAPSED":
                     raise
@@ -2775,6 +2917,17 @@ class Controller:
                 raise inventory_error
             raise PreserveActiveJobError(inventory_error.code) from inventory_error
         if not policy["enabled"]:
+            # Inventory just answered. Do not erase a real mismatch, a live
+            # reference, a setup hold, or a more specific terminal failure.
+            if (isinstance(self.services, LinuxServices)
+                    and (policy["blocked"] or {}).get("code") in UNANSWERED_TASK_QUERIES):
+                if current is None:
+                    self._clear_block(policy)
+                elif (current.state == "DISARMED" and not current.armed and current.pre_dispatch
+                      and current.matches_linux_timer() and current.account_sha256 == policy["accountEmailSha256"]
+                      and self._removal_marker(current) is not None):
+                    self.services.verify_retired(current)
+                    self._clear_block(policy)
             self._save_policy(policy)
             return self._status_from(policy, current, time_state="unknown")
         try:
@@ -2788,6 +2941,10 @@ class Controller:
             } and self.services.binary_pin_available(current)):
                 raise PreserveActiveJobError(error.code) from error
             raise
+        if (isinstance(self.services, LinuxServices)
+                and (policy["blocked"] or {}).get("code", "").startswith(REPLACEMENT_PREFIX)):
+            # Re-check the actual selection snapshot, not only the recovery probe.
+            self._prove_replacement(policy, current, credits)
         policy["lastSyncAtUtc"] = _utc_text(self.now())
         self._clear_block(policy)
         linux = isinstance(self.services, LinuxServices)
@@ -2897,7 +3054,19 @@ class Controller:
                     )
                 current = None
             elif earliest is not None and earliest.credit_sha256 != current.credit_sha256:
-                self.services.disarm(current)
+                # Disarming here would lose B as well as A if A disappears
+                # before the next check. Keep the exact job, but block writes
+                # until a complete sync proves B is again uniquely earliest.
+                if (linux and current.armed and current.state == "ARMED"
+                        and self._managed_before_use(current, policy)
+                        and not self._has_margin(earliest) and not self._has_margin(current)
+                        and self._pin_available(current, policy["approvedCli"])):
+                    raise PreserveActiveJobError(EARLIER_TOO_LATE)
+                if self._mark_replacement(policy, current, earliest):
+                    self._finish_cancel(policy, jobs, current)
+                    self._clear_block(policy)
+                else:
+                    self.services.disarm(current)
                 policy["lastResult"] = {
                     "state": "SUPERSEDED_EARLIER",
                     "atUtc": _utc_text(self.now()),
@@ -2961,7 +3130,168 @@ class Controller:
             return "INSTALL_TASK_UNVERIFIED"
         return None
 
-    def _mutating_operation(self, operation: Callable[[dict[str, Any], list[Job]], dict[str, Any]]) -> dict[str, Any]:
+    def _managed_before_use(self, job: Job, policy: Mapping[str, Any]) -> bool:
+        return (isinstance(self.services, LinuxServices) and job.schema_version == 2
+                and job.pre_dispatch and job.matches_linux_timer()
+                and job.path == self.manifest_dir / f"managed-{uuid.UUID(job.job_id).hex}.json"
+                and policy["currentJob"] == self._current_ref(job)
+                and policy["accountEmailSha256"] == job.account_sha256)
+
+    def _retired_with_cancel(self, policy: Mapping[str, Any], job: Job | None) -> bool:
+        return (job is not None and job.state == "DISARMED" and policy["enabled"]
+                and self._managed_before_use(job, policy) and job.failure_code in {None, "USER_CANCELLED"}
+                and os.path.lexists(job.path.with_suffix(".json.cancel")))
+
+    @staticmethod
+    def _replacement_stage(job: Job, earlier: Credit, marker: Mapping[str, Any]) -> dict[str, str]:
+        # Keep policy v1 and the existing guard's three-field cancel format.
+        # The digest ties an interrupted change to the same job, pin, marker
+        # and earlier credit. It is private to recovery and never displayed.
+        evidence = [job.job_id, str(job.path), job.task_name, job.account_sha256,
+                    job.credit_sha256, job.granted_at, job.expires_at, job.reset_type,
+                    job.codex_exe, job.codex_sha256, job.codex_version, job.signer_subject,
+                    earlier.credit_sha256, earlier.granted_at, earlier.expires_at,
+                    earlier.reset_type, marker]
+        value = json.dumps(evidence, sort_keys=True, separators=(",", ":")).encode()
+        tag = hashlib.sha256(value).hexdigest()[:48].upper()
+        return {"code": REPLACEMENT_PREFIX + tag, "atUtc": marker["requestedAtUtc"]}
+
+    def _mark_replacement(self, policy: dict[str, Any], job: Job, earlier: Credit) -> bool:
+        # Only a newly authored marker can receive a matching stage. A record
+        # is written AFTER the marker, while both writers are serialized.
+        if not self._managed_before_use(job, policy) or not job.armed or job.state != "ARMED":
+            return False
+        with FileLock(self.state_dir / "consume.lock", busy_code="DISARM_FAILED", blocking=True):
+            disk = self._load_policy()
+            path = job.path.with_suffix(".json.cancel")
+            if (os.path.lexists(path) or _read_job(job.path) != job
+                    or not self._managed_before_use(job, disk) or not disk["enabled"]):
+                raise PreserveActiveJobError("CANCELLATION_PENDING")
+            if (disk["blocked"] or policy["blocked"] or self.enrollment.exists()
+                    or not self._has_margin(earlier) or earlier.expires_at >= job.expires_at
+                    or not self._same_pin(job, policy) or not self._same_pin(job, disk)):
+                return False
+            marker = {"schemaVersion": 1, "jobId": job.job_id, "requestedAtUtc": _utc_text(self.now())}
+            _atomic_json(path, marker)
+            if self._removal_marker(job) != marker:
+                raise PreserveActiveJobError("CANCELLATION_PENDING")
+            policy["blocked"] = self._replacement_stage(job, earlier, marker)
+            self._save_policy(policy)
+            return True
+
+    @staticmethod
+    def _same_pin(job: Job, policy: Mapping[str, Any]) -> bool:
+        pin = policy.get("approvedCli") or {}
+        return (pin.get("codexExe") == job.codex_exe and pin.get("codexVersion") == job.codex_version
+                and pin.get("codexSha256") == job.codex_sha256 and pin.get("signerSubject") == job.signer_subject)
+
+    def _prove_replacement(self, policy: dict[str, Any], job: Job | None, credits: Sequence[Credit]) -> None:
+        if (not policy["enabled"] or job is None or not self._managed_before_use(job, policy)
+                or not self._same_pin(job, policy) or self.enrollment.exists()
+                or not ((job.state == "ARMED" and job.armed) or
+                        (job.state == "DISARMED" and not job.armed and job.failure_code is None))
+                or not credits or credits[0].expires_at >= job.expires_at
+                or not any(self._credit_matches_job(c, job) for c in credits)
+                or not self._has_margin(credits[0]) or self._unconfirmed_request(policy, self._verified_now())
+                or self._quarantine_barrier(policy, credits)):
+            raise ManagerError("CANCELLATION_PENDING")
+        marker = self._removal_marker(job)
+        if not marker or self._replacement_stage(job, credits[0], marker) != policy["blocked"]:
+            raise ManagerError("CANCELLATION_PENDING")
+
+    def _recover_cancellation(
+        self, policy: dict[str, Any], jobs: list[Job], *, explicit: bool,
+    ) -> tuple[list[Job], dict[str, Any] | None]:
+        """Resolve a cancelled timer before changing consent under both locks."""
+        ref = self._ref_job(policy, jobs)
+        code = (policy.get("blocked") or {}).get("code", "")
+
+        def hold(reason: str) -> tuple[list[Job], dict[str, Any]]:
+            # Do not overwrite a recoverable stage on transient read failure.
+            view = dict(policy, blocked={"code": reason})
+            return jobs, self._status_from(view, None, time_state="unknown", reservation="attention")
+
+        if code == "PAUSE_SAVING":
+            if (policy["enabled"] or not ref or not self._managed_before_use(ref, policy)
+                    or not ref.armed or ref.state != "ARMED" or self._adopt(policy, jobs) != ref):
+                return hold("CANCELLATION_PENDING")
+            # Already own dispatch.lock. Re-publish only if missing, leaving
+            # any previously published marker byte-for-byte intact.
+            self._publish_pause(policy, resuming=True)
+        if not explicit and code.startswith(REPLACEMENT_PREFIX):
+            try:
+                if (not ref or not policy["enabled"] or not self._same_pin(ref, policy)
+                        or self._adopt(policy, jobs) != ref or not self._managed_before_use(ref, policy)):
+                    return hold("CANCELLATION_PENDING")
+                self.services.time_status()
+                probe = copy.deepcopy(policy)
+                _, credits = self._validate_runtime(probe, current=ref)
+                self._prove_replacement(probe, ref, credits)
+                if ref.state == "ARMED":
+                    jobs = self._finish_cancel(policy, jobs, ref)
+                else:
+                    self.services.verify_retired(ref)
+                return jobs, None
+            except ManagerError as error:
+                return hold(error.code)
+        if ref and self._cancel_pending(ref):
+            if policy["enabled"] and not explicit:
+                return hold(code if code and code not in RESERVATION_KEEPING_BLOCKS else "CANCELLATION_PENDING")
+            jobs = self._finish_cancel(policy, jobs, ref)
+        elif not explicit and self._retired_with_cancel(policy, ref):
+            # A completed disarm without an attributable replacement cannot
+            # establish why the previous process stopped.
+            return hold(code or "CANCELLATION_PENDING")
+        return jobs, None
+
+    def _cancel_pending(self, job: Job | None) -> bool:
+        return (isinstance(self.services, LinuxServices) and job is not None
+                and job.schema_version == 2 and job.state == "ARMED" and job.armed
+                and job.pre_dispatch and job.path.name.startswith("managed-")
+                and os.path.lexists(job.path.with_suffix(".json.cancel")))
+
+    def _finish_cancel(self, policy: dict[str, Any], jobs: Sequence[Job], job: Job) -> list[Job]:
+        # Timer state can already be disabled after an interrupted disarm.
+        # Require exact ownership, the old marker and a stopped service.
+        try:
+            if not self._managed_before_use(job, policy) or self._adopt(policy, jobs) != job:
+                raise ManagerError("TASK_CONTRACT_INVALID")
+            marker = self._removal_marker(job)
+            if marker is None:
+                raise ManagerError("DISARM_FAILED")
+            tasks = list(self.services.consume_tasks())
+            self.services.check_other_reservations(self.root, tasks)
+            if (sum(t.name == job.task_name for t in tasks) != 1
+                    or any(t.enabled and t.name != job.task_name for t in tasks)):
+                raise ManagerError("TASK_INVENTORY_MISMATCH")
+            if any(t.enabled for t in tasks):
+                try:
+                    self.services.validate_task(job)
+                except ManagerError as error:
+                    if error.code != "PRE_DISPATCH_TRIGGER_ELAPSED":
+                        raise
+            if _read_job(job.path) != job or self._removal_marker(job) != marker:
+                raise ManagerError("DISARM_FAILED")
+            self.services.disarm(job)
+            retired = _read_job(job.path)
+            if (retired != replace(job, state="DISARMED", armed=False, result="DISARMED",
+                                   terminal_at=retired.terminal_at)
+                    or self._removal_marker(job) != marker):
+                raise ManagerError("DISARM_FAILED")
+            # Disabling the timer can precede writing the terminal manifest.
+            # Verify retirement only after both steps, never on an ARMED job.
+            self.services.verify_retired(retired)
+            refreshed = self._jobs()
+            if self._ref_job(policy, refreshed) != retired or self._removal_marker(job) != marker:
+                raise ManagerError("DISARM_FAILED")
+            return refreshed
+        except ManagerError as error:
+            # Do not run generic disarm on a stale pre-recovery snapshot.
+            raise PreserveActiveJobError(error.code) from error
+
+    def _mutating_operation(
+        self, operation: Callable[[dict[str, Any], list[Job]], dict[str, Any]], *, explicit: bool = False
+    ) -> dict[str, Any]:
         with self._controller_lock(), self._dispatch_lock():
             policy = self._load_policy()
             if self._installation_hold(policy):
@@ -2970,10 +3300,22 @@ class Controller:
             try:
                 self._recover_enrollment(policy)
                 jobs = self._jobs()
+                if isinstance(self.services, LinuxServices):
+                    jobs, held = self._recover_cancellation(policy, jobs, explicit=explicit)
+                    if held is not None:
+                        return held
                 return operation(policy, jobs)
             except ManagerError as error:
                 if error.code in {"CONTROLLER_BUSY", "LIVE_DISPATCH_ACTIVE"}:
                     raise
+                # A failed stop or second inventory check cannot invalidate
+                # a durable interruption record. Keep the original binding
+                # for another complete check, without disarming stale jobs.
+                stage = (policy["blocked"] or {}).get("code", "")
+                if isinstance(self.services, LinuxServices) and (
+                        stage.startswith(REPLACEMENT_PREFIX) or stage == "PAUSE_SAVING"):
+                    view = dict(policy, blocked={"code": error.code})
+                    return self._status_from(view, None, time_state="unknown", reservation="attention")
                 # Any fail-closed controller decision must also prevent an
                 # already-enrolled later job from running while attention is
                 # required.  The one-shot audit record itself is retained.
@@ -2987,7 +3329,11 @@ class Controller:
                             self.services.disarm(active_job)
                 previous = policy["blocked"]["code"] if policy["blocked"] else None
                 # No answer is weaker evidence than a mismatch that was found before.
-                if (error.code not in UNANSWERED_TASK_QUERIES or previous is None
+                if previous in INVENTORY_HOLDS and error.code in RESERVATION_KEEPING_BLOCKS:
+                    # The guard may recheck a clock/CLI/bus failure by itself.
+                    # An inventory hold requires a complete manager sync first.
+                    self._log("blocked", code=error.code)
+                elif (error.code not in UNANSWERED_TASK_QUERIES or previous is None
                         or (previous in RESERVATION_KEEPING_BLOCKS
                             and previous != TASK_QUERY_BUS_UNAVAILABLE)):
                     self._block(policy, error.code)
@@ -3028,7 +3374,15 @@ class Controller:
     def bootstrap_status(self) -> dict[str, Any]:
         """Read a snapshot without saving, reconciling or cancelling anything."""
         policy = self._load_policy()
-        current = self._adopt(policy, self._jobs())
+        try:
+            current = self._adopt(policy, self._jobs())
+        except ManagerError as error:
+            if (error.code != "UNCOMMITTED_JOB" or not isinstance(self.services, LinuxServices)
+                    or not self.enrollment.exists() or policy["currentJob"] is not None):
+                raise
+            # Snapshot only. Preserve durable consent and never adopt the child.
+            policy["blocked"] = policy["blocked"] or {"code": "UNCOMMITTED_JOB"}
+            return self._status_from(policy, None, time_state="unknown")
         try:
             state = "corrected" if self.services.time_status() == "corrected" else "synchronized"
         except ManagerError as error:
@@ -3040,21 +3394,33 @@ class Controller:
     def enable(self) -> dict[str, Any]:
         def action(policy: dict[str, Any], jobs: list[Job]) -> dict[str, Any]:
             policy["enabled"] = True
-            self._clear_block(policy)
+            if (policy["blocked"] or {}).get("code") not in INVENTORY_HOLDS:
+                self._clear_block(policy)
             # ManagerChildOnly validates the on-disk policy before enrolling.
             # Persist consent while controller+dispatch locks still serialize
             # the transition; a later failure is written back as blocked.
             self._save_policy(policy)
             return self._sync_locked(policy, jobs, explicit_enable=True)
 
-        return self._mutating_operation(action)
+        return self._mutating_operation(action, explicit=True)
 
-    def _publish_pause(self, policy: dict[str, Any]) -> None:
+    def _publish_pause(self, policy: dict[str, Any], *, resuming: bool = False) -> None:
         """Revoke consent without waiting for dispatch.lock or a server reply."""
         if not isinstance(self.services, LinuxServices):
             self._save_policy(policy)
             return
-        with FileLock(self.state_dir / "consume.lock", busy_code="DISARM_FAILED", blocking=True):
+        with contextlib.ExitStack() as locks:
+            # While idle, keep a newly arriving guard out until both files
+            # agree. If a guard is already running, do not wait for its reply.
+            idle = False
+            if not resuming and policy["currentJob"]:
+                try:
+                    locks.enter_context(self._dispatch_lock())
+                    idle = True
+                except ManagerError as error:
+                    if error.code != "LIVE_DISPATCH_ACTIVE":
+                        raise
+            locks.enter_context(FileLock(self.state_dir / "consume.lock", busy_code="DISARM_FAILED", blocking=True))
             # A guard returning from a read must see the matching marker by
             # the time it observes disabled consent. Never mark a final failure.
             try:
@@ -3071,10 +3437,16 @@ class Controller:
                 if (not job.terminal or job.state == "INDETERMINATE") and not (
                     marker.exists() or marker.is_symlink()
                 ):
+                    if idle and job.state == "ARMED" and job.armed and self._managed_before_use(job, policy):
+                        policy["blocked"] = {"code": "PAUSE_SAVING", "atUtc": _utc_text(self.now())}
+                        self._save_policy(policy)
                     _atomic_json(marker, {
                         "schemaVersion": 1, "jobId": job.job_id,
                         "requestedAtUtc": _utc_text(self.now()),
                     })
+                # Leave PAUSE_SAVING durable if publishing the marker failed.
+                if (policy["blocked"] or {}).get("code") == "PAUSE_SAVING":
+                    self._clear_block(policy)
             finally:
                 self._save_policy(policy)
 
@@ -3185,8 +3557,23 @@ class Controller:
                 issues.append("TIME_NOT_SYNCHRONIZED")
             if self.enrollment.exists():
                 issues.append("ENROLLMENT_PENDING")
+            if isinstance(self.services, LinuxServices):
+                if os.path.lexists(self.state_dir / "logs.lock"):
+                    # Older pinned runtimes do not publish a maintenance result.
+                    with contextlib.suppress(ManagerError):
+                        inspect = getattr(self.services._guard_module(), "linux_log_issue", None)
+                        if callable(inspect) and inspect(self.log_path):
+                            issues.append("LOG_RECORDS_MAY_BE_MISSING")
+                if policy["enabled"]:
+                    issue = self.services.sync_timer_issue()
+                    if issue:
+                        issues.append(issue)
+                if "ENROLLMENT_PENDING" in issues and status["blockedCode"] == "UNCOMMITTED_JOB":
+                    return {"healthy": False, "issues": sorted(set(issues)), "status": status}
             jobs = self._jobs()
             current = self._adopt(policy, jobs)
+            if not policy["enabled"] and self._cancel_pending(current) and not status["blockedCode"]:
+                issues.append("CANCELLATION_CLEANUP_PENDING")
             try:
                 self._validate_task_inventory(jobs, repair=False)
                 if current and not current.terminal:
@@ -3291,6 +3678,17 @@ class Controller:
         blocked = policy.get("blocked")
         setup = self._installation_hold(policy)
         blocked_code = blocked.get("code") if isinstance(blocked, Mapping) else setup
+        if isinstance(self.services, LinuxServices) and blocked_code:
+            if blocked_code.startswith(REPLACEMENT_PREFIX):
+                blocked_code = "REPLACEMENT_VERIFYING"
+            if blocked_code in {"PAUSE_SAVING", "REPLACEMENT_VERIFYING"}:
+                reservation = "attention"
+        cancelling = (self._cancel_pending(current) or self._retired_with_cancel(policy, current)
+                      or blocked_code in {"PAUSE_SAVING", "REPLACEMENT_VERIFYING"})
+        if cancelling and policy["enabled"]:
+            if not blocked_code or blocked_code in RESERVATION_KEEPING_BLOCKS:
+                blocked_code = "CANCELLATION_PENDING"
+            reservation = "attention"
         if blocked_code:
             automation = "attention"
         elif policy["enabled"]:
@@ -3323,7 +3721,7 @@ class Controller:
             extra["reservationReasonExpiresAtUtc"] = _utc_text(until)
             reservation = "waiting"
         last_result = policy.get("lastResult")
-        show_times = current is not None and not current.terminal
+        show_times = current is not None and not current.terminal and not cancelling
         if isinstance(self.services, LinuxServices) and current is not None:
             pending = self._result_pending(current)
             if current.terminal:
@@ -3366,6 +3764,21 @@ ERROR_MESSAGES = {
     "CHILD_INSTALL_FAILED": "Could not register the one-shot job.",
     "CHILD_TARGET_MISMATCH": "The selected reset changed during registration.",
     "ENROLLMENT_PENDING": "An interrupted registration needs a check.",
+    "UNCOMMITTED_JOB": (
+        "The reservation was not committed. Run 'codex-reset-manager pause' to stop "
+        "automatic use or 'codex-reset-manager sync' to reconcile the saved setting."
+    ),
+    "CANCELLATION_CLEANUP_PENDING": "Automatic use is off. Cancellation is not complete yet.",
+    "PAUSE_SAVING": "Automatic use is off. Pause cleanup is pending.",
+    "REPLACEMENT_VERIFYING": "The earlier reservation must be verified again.",
+    EARLIER_TOO_LATE: (
+        "An earlier reset is too close to expiry. The existing reservation is on hold. "
+        "Run 'codex-reset-manager sync' to check the list again."
+    ),
+    "CANCELLATION_PENDING": (
+        "This job has a cancellation request. Run 'codex-reset-manager pause' to finish "
+        "pausing or 'codex-reset-manager enable' to check and schedule again."
+    ),
     "INSTALL_TASK_UNVERIFIED": (
         "Automatic use is paused. Restore the systemd user session and run setup again "
         "to verify the existing reservation before enabling it."
@@ -3379,6 +3792,24 @@ ERROR_MESSAGES = {
     ),
     "RESERVATION_MISSING": "An expiring reset has no reservation.",
     "RESERVATION_INACTIVE": "The reservation is no longer active.",
+    "MANIFESTS_UNREADABLE": (
+        "Cannot read reservation history. Check access to the manifests folder, then run 'doctor' and 'sync'."
+    ),
+    "LOG_RECORDS_MAY_BE_MISSING": (
+        "Some recent log entries may be missing. Check disk space and log folder permissions, "
+        "then run 'doctor' again after the next scheduled sync."
+    ),
+    "SYNC_TIMER_MISSING": "The sync timer is missing. Run 'sh setup-linux.sh' again.",
+    "SYNC_SERVICE_MISSING": "The sync service is missing. Run 'sh setup-linux.sh' again.",
+    "SYNC_TIMER_DISABLED": "The sync timer is disabled. Run 'sh setup-linux.sh' to enable it.",
+    "SYNC_TIMER_STOPPED": "The sync timer is stopped. Run 'sh setup-linux.sh' to restart it.",
+    "SYNC_TIMER_ELAPSED": "No future sync is scheduled. Run 'sh setup-linux.sh' to repair the timer.",
+    "SYNC_TIMER_RUNTIME_ONLY": "Sync is enabled for this session only. Run 'sh setup-linux.sh' again.",
+    "SYNC_TIMER_WRONG_SERVICE": "The sync timer targets another service. Check its unit file and rerun setup.",
+    "SYNC_RELOAD_NEEDED": "Sync units changed on disk. Review them before running 'systemctl --user daemon-reload'.",
+    "SYNC_TIMER_FAILED": "The sync timer failed. Check 'systemctl --user status codex-reset-manager-sync.timer'.",
+    "SYNC_SERVICE_FAILED": "Scheduled sync failed. Check 'systemctl --user status codex-reset-manager-sync.service'.",
+    "SYNC_TIMER_UNVERIFIED": "Could not verify scheduled sync. Check the systemd user session and rerun 'doctor'.",
     "CLI_VALIDATION_FAILED": "Codex CLI compatibility could not be verified.",
     "TIME_NOT_SYNCHRONIZED": (
         "System time is not synchronized."
@@ -3435,8 +3866,10 @@ def _human_status(status: Mapping[str, Any]) -> str:
     automation = {"on": "On", "paused": "Paused", "attention": "Needs attention"}.get(
         status.get("automation"), "Needs attention"
     )
-    lines = [f"Automatic use: {automation}"]
     linux = sys.platform.startswith("linux")
+    if linux and status.get("automation") == "attention":
+        automation += " (still enabled)" if status.get("enabled") else " (off)"
+    lines = [f"Automatic use: {automation}"]
     if linux:
         reservation = {
             "scheduled": "Scheduled",
@@ -3491,12 +3924,22 @@ def _human_status(status: Mapping[str, Any]) -> str:
     }.get(status.get("timeStatus"), "Needs attention")
     lines.append(f"Codex CLI: {cli_text}")
     lines.append(f"{_system_time_label()}: {time_text}")
-    if status.get("blockedCode"):
-        lines.append(ERROR_MESSAGES.get(str(status["blockedCode"]), "A safety check needs attention."))
+    code = status.get("blockedCode")
+    if linux and code == "TIME_NOT_SYNCHRONIZED" and status.get("timeStatus") == "synchronized":
+        lines.append("The clock check now passes. The previous sync could not verify the time.")
+    elif linux and code in {"CLI_VALIDATION_FAILED", "CLI_PACKAGE_MISMATCH"}:
+        lines.append("Check the global npm installation of Codex CLI and sign in with ChatGPT.")
+    elif code:
+        lines.append(ERROR_MESSAGES.get(str(code), "A safety check needs attention."))
     if linux and status.get("setupRecovery") in ERROR_MESSAGES:
         if status["setupRecovery"] != status.get("blockedCode"):
             lines.append(ERROR_MESSAGES[status["setupRecovery"]])
     elif linux and status.get("automation") == "attention":
+        if status.get("enabled") and code in {"CLI_VALIDATION_FAILED", "CLI_PACKAGE_MISMATCH",
+                                              "TIME_NOT_SYNCHRONIZED"}:
+            last = status.get("lastResult") or {}
+            if not status.get("lastResultProvisional") and last.get("state") not in {"INDETERMINATE", "FAILED"}:
+                lines.append("A later sync can schedule a reset if checks pass. Run 'codex-reset-manager pause' to stop.")
         lines.append("Run 'codex-reset-manager doctor' for details.")
     return "\n".join(lines)
 

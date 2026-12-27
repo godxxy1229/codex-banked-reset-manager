@@ -36,7 +36,7 @@ public sealed class PreviewCheck
 {
     public int HostMachine, ProcessMachine, Controls;
     public uint ExitCode;
-    public string Title, RunningAction, PausedAction;
+    public string Title, RunningAction, PausedAction, RunningStatus, PausedStatus;
     public bool Measure;
     public string Handles;
     [DllImport("user32.dll")] static extern uint GetGuiResources(IntPtr process, int kind);
@@ -150,8 +150,10 @@ public sealed class PreviewCheck
             if (Measure) CheckDetails(window, child.hProcess);
             // Pause switches the in-memory sample state and relabels the button.
             RunningAction = Text(GetDlgItem(window, 2));
+            RunningStatus = AccessibleStatus(window);
             Send(window, 0x111, 2);
             PausedAction = Text(GetDlgItem(window, 2));
+            PausedStatus = AccessibleStatus(window);
 
             Require(PostMessageW(window, 0x10, IntPtr.Zero, IntPtr.Zero), "PostMessage");
             if (WaitForSingleObject(child.hProcess, 15000) != 0)
@@ -180,6 +182,34 @@ public sealed class PreviewCheck
         IntPtr reply;
         Require(SendMessageTimeoutW(window, message, (IntPtr)id, IntPtr.Zero, 2, 10000, out reply) != IntPtr.Zero,
             "SendMessageTimeout");
+    }
+
+    [DllImport("oleacc.dll")]
+    static extern int AccessibleObjectFromWindow(IntPtr control, uint id, ref Guid iid,
+        [MarshalAs(UnmanagedType.Interface)] out object accessible);
+
+    // Read the role across processes. GetWindowText alone succeeds even if
+    // the owner-drawn status is exposed to screen readers as a graphic.
+    static string AccessibleStatus(IntPtr window)
+    {
+        const uint OBJID_CLIENT = 0xfffffffc;
+        const int ROLE_SYSTEM_STATICTEXT = 0x29;
+        Guid iid = new Guid("618736E0-3C3D-11CF-810C-00AA00389B71"); // IAccessible
+        object client;
+        int hr = AccessibleObjectFromWindow(GetDlgItem(window, 10), OBJID_CLIENT, ref iid, out client);
+        Marshal.ThrowExceptionForHR(hr);
+        if (client == null) throw new InvalidOperationException("Missing accessible status");
+        try
+        {
+            const System.Reflection.BindingFlags get = System.Reflection.BindingFlags.GetProperty;
+            object[] self = { 0 };
+            Type type = client.GetType();
+            int role = Convert.ToInt32(type.InvokeMember("accRole", get, null, client, self));
+            if (role != ROLE_SYSTEM_STATICTEXT)
+                throw new InvalidOperationException("Unexpected status role: " + role);
+            return (string)type.InvokeMember("accName", get, null, client, self);
+        }
+        finally { Marshal.ReleaseComObject(client); }
     }
 
     static string Text(IntPtr window)
@@ -314,6 +344,8 @@ function Test-Package {
     Assert-Equal 'Preview controls' $preview.Controls 10
     Assert-Equal 'Preview pause button changes' (
         $preview.RunningAction -and $preview.PausedAction -and $preview.RunningAction -cne $preview.PausedAction) $true
+    Assert-Equal 'Accessible status text changes on pause' (
+        $preview.RunningStatus -and $preview.PausedStatus -and $preview.RunningStatus -cne $preview.PausedStatus) $true
     Assert-Equal 'Preview exit code' $preview.ExitCode 0
 
     Assert-CommandError 'Unsupported argument' '--unsupported' 'COMMAND'

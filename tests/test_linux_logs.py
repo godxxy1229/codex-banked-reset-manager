@@ -21,6 +21,10 @@ def row(age: int, text: str = "기록") -> bytes:
     return (json.dumps(payload, ensure_ascii=False) + "\n").encode()
 
 
+def sized_row(age: int, size: int) -> bytes:
+    return row(age, "x" * (size - len(row(age, ""))))
+
+
 class LinuxLogTests(unittest.TestCase):
     def setUp(self) -> None:
         temp = tempfile.TemporaryDirectory()
@@ -41,6 +45,17 @@ class LinuxLogTests(unittest.TestCase):
         self.assertEqual(guard._log_timestamp(b" " + text.encode(), NOW), NOW - 11)
         for bad in (b'x', b'{"atUtc":"bad"}', b'{"event":"\xff"}'):
             self.assertEqual(guard._log_timestamp(bad, NOW), NOW)
+
+    def test_unavailable_maintenance_cannot_fall_back_to_an_uncapped_append(self) -> None:
+        full = b"x" * guard.LOG_MAX_BYTES
+        self.manager.write_bytes(full)
+        with mock.patch.object(self.controller.services, "_guard_module",
+                               side_effect=manager.ManagerError("GUARD_RUNTIME_NOT_FOUND")):
+            self.controller._log("scheduled")
+        self.assertEqual(self.manager.read_bytes(), full)
+        with mock.patch.object(self.controller.services, "_guard_module", return_value=object()):
+            self.controller._log("scheduled")
+        self.assertEqual(self.manager.read_bytes(), full)
 
     def test_age_boundary_and_owned_files_only(self) -> None:
         first = row(90 * 86400)
@@ -257,13 +272,154 @@ class LinuxLogTests(unittest.TestCase):
         guard.maintain_linux_logs(self.manager, NOW)
         self.assertFalse(self.manager.exists())
 
+    def test_busy_writer_gives_up_without_an_unlocked_append(self) -> None:
+        self.manager.write_bytes(row(1))
+        with guard.ManifestLock(self.root / "state" / "logs"), mock.patch.object(guard.time, "sleep") as sleep:
+            self.controller._log("scheduled")
+            self.assertLessEqual(sum(call.args[0] for call in sleep.call_args_list), 0.201)
+        self.assertEqual(self.manager.read_bytes(), row(1))
+
+    def test_cached_inventory_failure_does_not_create_a_job_log_or_replay(self) -> None:
+        self.assertIsNone(guard.linux_log_issue(self.manager))
+        self.assertFalse((self.root / "state").exists())
+        self.controller._log("scheduled")
+        with mock.patch.object(guard, "_linux_logs", side_effect=PermissionError):
+            guard.maintain_linux_logs(self.job, NOW, row(0, "missed").decode().strip())
+        self.assertFalse(self.job.exists())
+        self.assertEqual(guard.linux_log_issue(self.job), "LOG_RECORDS_MAY_BE_MISSING")
+        self.assertEqual(self.manager.read_bytes(), row(0, "scheduled"))
+        guard.maintain_linux_logs(self.job, NOW, row(0, "resumed").decode().strip())
+        self.assertEqual(self.job.read_bytes(), row(0, "resumed"))
+        self.assertIsNone(guard.linux_log_issue(self.manager))
+
     def test_failed_replacement_preserves_original(self) -> None:
         original = row(91 * 86400) + row(2)
         self.job.write_bytes(original)
         with mock.patch.object(guard.os, "replace", side_effect=PermissionError):
             self.controller._log("scheduled")
         self.assertEqual(self.job.read_bytes(), original)
+        self.assertEqual(self.manager.read_bytes(), row(0, "scheduled"))
         self.assertEqual(set(self.logs.iterdir()), {self.job, self.manager})
+
+    def test_unreadable_log_never_grows_the_total_and_quiet_sync_recovers(self) -> None:
+        keep = row(5)
+        past = sized_row(guard.LOG_MAX_AGE + 1, guard.LOG_MAX_BYTES - 30 - len(keep))
+        self.job.write_bytes(past)
+        self.manager.write_bytes(keep)
+        read = guard._linux_log_rows
+
+        def deny_job(path, meta, limit):
+            if path == self.job:
+                raise PermissionError("read denied")
+            return read(path, meta, limit)
+
+        with mock.patch.object(guard, "_linux_log_rows", new=deny_job):
+            for _ in range(10):
+                self.controller._log("blocked", code="CLI_VALIDATION_FAILED")
+                guard.maintain_linux_logs(self.manager, NOW)
+            self.assertEqual(self.manager.read_bytes(), keep)
+            self.assertEqual(self.job.read_bytes(), past)
+        self.assertEqual(guard.linux_log_issue(self.manager), "LOG_RECORDS_MAY_BE_MISSING")
+        guard.maintain_linux_logs(self.manager, NOW + 1)
+        self.assertFalse(self.job.exists())
+        self.assertIsNone(guard.linux_log_issue(self.manager))
+        self.controller._log("scheduled")
+        self.assertEqual(self.manager.read_bytes(), keep + row(0, "scheduled"))
+
+    def test_short_read_on_either_scan_keeps_cached_writer_and_retries_quietly(self) -> None:
+        past = row(guard.LOG_MAX_AGE + 1)
+        saved = row(2)
+        for fail_at in (1, 2):
+            self.job.write_bytes(past)
+            self.manager.write_bytes(saved)
+            marker = self.root / "state" / "logs.lock"
+            marker.parent.mkdir(exist_ok=True)
+            marker.write_bytes(b"0" + str(NOW + 60).encode())
+            normal_open = Path.open
+            reads = 0
+
+            def short(path, mode="r", *args, **kwargs):
+                nonlocal reads
+                if path == self.job and mode == "rb":
+                    reads += 1
+                    if reads == fail_at:
+                        return io.BytesIO(past[:-1])
+                return normal_open(path, mode, *args, **kwargs)
+
+            with (
+                self.subTest(fail_at=fail_at),
+                mock.patch.object(Path, "open", new=short),
+                mock.patch.object(guard, "LOG_MAX_BYTES", len(past + saved)),
+            ):
+                self.controller._log("scheduled")
+                self.assertEqual(reads, fail_at)
+                self.assertEqual(self.manager.read_bytes(), saved)
+                self.assertEqual(self.job.read_bytes(), past)
+                guard.maintain_linux_logs(self.manager, NOW + 1)
+                self.assertFalse(self.job.exists())
+
+    def test_refused_replacement_spends_only_real_space_including_line_break(self) -> None:
+        event = row(0, "scheduled")
+        self.assertEqual(len(event), 56)
+        for prefix, budget, count in ((b"", 112, 2), (row(2).rstrip(), 112, 1), (b"", -1, 0)):
+            with self.subTest(prefix=prefix, budget=budget):
+                self.manager.unlink(missing_ok=True)
+                if prefix:
+                    self.manager.write_bytes(prefix)
+                keep = row(1)
+                stale = sized_row(guard.LOG_MAX_AGE + 1, 2_000_000 - budget - len(prefix + keep))
+                original = stale + keep
+                self.job.write_bytes(original)
+                with mock.patch.object(guard.os, "replace", side_effect=PermissionError):
+                    for _ in range(10):
+                        self.controller._log("scheduled")
+                self.assertEqual(self.job.read_bytes(), original)
+                expected = prefix + (b"\n" if prefix else b"") + event * count
+                self.assertEqual(self.manager.exists(), bool(expected))
+                if expected:
+                    self.assertEqual(self.manager.read_bytes(), expected)
+                guard.maintain_linux_logs(self.manager, NOW + 1)
+                self.assertEqual(self.job.read_bytes(), keep)
+
+    def test_target_replacement_failure_preserves_truncated_original(self) -> None:
+        original = row(guard.LOG_MAX_AGE + 1) + row(1).rstrip()
+        self.manager.write_bytes(original)
+        with mock.patch.object(guard.os, "replace", side_effect=PermissionError):
+            self.controller._log("scheduled")
+        self.assertEqual(self.manager.read_bytes(), original)
+        self.assertEqual(set(self.logs.iterdir()), {self.manager})
+        self.controller._log("scheduled")
+        self.assertEqual(self.manager.read_bytes(), row(1) + row(0, "scheduled"))
+
+    def test_publish_after_first_successful_reduction_before_next_failure(self) -> None:
+        other = self.logs / ("a" + self.job.name[1:])
+        stale, keep = row(guard.LOG_MAX_AGE + 1, "old record"), row(1)
+        limit = 2 * len(stale + keep)
+        replace = os.replace
+        for fail_at in (self.job, other):
+            self.manager.unlink(missing_ok=True)
+            for path in (self.job, other):
+                path.write_bytes(stale + keep)
+            files = [(path, path.lstat()) for path in (self.job, other)]
+
+            def fail_one(source, destination):
+                self.assertLessEqual(sum(p.stat().st_size for p in self.logs.glob("*.jsonl")), limit)
+                if destination == fail_at:
+                    raise PermissionError("replace denied")
+                replace(source, destination)
+
+            with (
+                self.subTest(fail_at=fail_at),
+                mock.patch.object(guard, "LOG_MAX_BYTES", limit),
+                mock.patch.object(guard, "_linux_logs", return_value=iter(files)),
+                mock.patch.object(guard.os, "replace", new=fail_one),
+            ):
+                self.controller._log("scheduled")
+                self.assertEqual(other.read_bytes(), stale + keep)
+                self.assertEqual(self.job.read_bytes(), stale + keep if fail_at == self.job else keep)
+                self.assertEqual(self.manager.exists(), fail_at == other)
+                if self.manager.exists():
+                    self.assertEqual(self.manager.read_bytes(), row(0, "scheduled"))
 
 
 @mock.patch.object(manager.sys, "platform", "linux")

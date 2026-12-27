@@ -19,14 +19,17 @@ fn free(height: i32, scale: i32) -> i32 {
     height - 48 * scale / 96 - (frame.bottom - frame.top)
 }
 
-#[test]
-fn only_an_unreachable_caption_moves_to_the_nearest_work_area() {
-    let area = |left, top, right, bottom| RECT {
+fn area(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
+    RECT {
         left,
         top,
         right,
         bottom,
-    };
+    }
+}
+
+#[test]
+fn only_an_unreachable_caption_moves_to_the_nearest_work_area() {
     let main = area(0, 40, 1920, 1080);
     let left = area(-1280, -300, 0, 680);
     for scale in SCALES {
@@ -86,7 +89,7 @@ fn opening_details_fits_the_outer_frame_above_the_current_taskbar() {
                 right: 0,
                 bottom,
             };
-            let s = open(scale, unsafe { room_in(work, scale) });
+            let s = open(scale, unsafe { available(Some(work), scale).0 });
             let frame = |height| {
                 let mut r = s.rect(0, 0, W, height);
                 assert_ne!(
@@ -181,6 +184,172 @@ fn button(s: &View, id: i32) -> RECT {
         top,
         right: s.px(x) + s.px(w),
         bottom: top + s.px(h),
+    }
+}
+
+// Existing single-monitor checks expect a destination only if focus must move.
+fn reveal_target(s: &View, id: i32, r: RECT, client: RECT) -> Option<i32> {
+    focus_target(s, id, r, client, &[client]).filter(|&y| y != s.scroll)
+}
+
+fn split(client: RECT, seam: i32) -> [RECT; 2] {
+    [
+        area(0, 0, seam, client.bottom),
+        area(seam, 0, client.right, client.bottom),
+    ]
+}
+
+#[test]
+fn adjacent_displays_share_buttons_but_never_bridge_a_gap() {
+    let s = open(96, EXPANDED);
+    let client = s.rect(0, 0, W, s.target());
+    let [left, right] = split(client, 260);
+    let pause = button(&s, 2);
+    let details = button(&s, 3);
+    for r in [pause, details] {
+        assert!(!covered(r, &[left]));
+        assert!(covered(r, &[left, right]));
+    }
+    let gap = RECT { left: 261, ..right };
+    assert!(!covered(pause, &[left, gap]));
+    assert!(covered(details, &[left, gap]));
+    let top = area(260, 0, W, 210);
+    let bottom = RECT { top: 210, ..right };
+    assert!(covered(pause, &[bottom, left, top]));
+    assert!(!covered(
+        pause,
+        &[top, left, left, RECT { top: 211, ..bottom }]
+    ));
+    assert_eq!(focus_target(&s, 2, pause, client, &[left, gap]), None);
+    assert_eq!(focus_target(&s, 3, details, client, &[left, gap]), Some(0));
+}
+
+#[test]
+fn distant_and_empty_work_areas_cannot_reveal_a_button() {
+    let s = open(192, 276);
+    let client = s.rect(0, 0, W, s.target());
+    let r = button(&s, 4);
+    for top in [i32::MIN, -30_000_000, 30_000_000, i32::MAX - 600] {
+        let far = area(0, top, client.right, top + 600);
+        assert!(!covered(r, &[far]));
+        assert_eq!(focus_target(&s, 4, r, client, &[far]), None);
+        assert_eq!(relative_target(&s, 150, client, &[far]), 150);
+    }
+    let huge = area(i32::MIN, i32::MIN, i32::MAX, i32::MAX);
+    let parts = [RECT { right: 0, ..huge }, RECT { left: 0, ..huge }];
+    assert!(covered(huge, &parts));
+    assert!(!covered(area(-1, 0, 1, 0), &parts));
+    assert!(!covered(r, &[]));
+    assert_eq!(logical_room(i32::MAX, 96), i32::MAX);
+    let shifted = to_client(
+        huge,
+        POINT {
+            x: i32::MAX,
+            y: i32::MIN,
+        },
+    );
+    assert_eq!(
+        (shifted.left, shifted.right, shifted.top, shifted.bottom),
+        (i32::MIN, 0, 0, i32::MAX)
+    );
+}
+
+#[test]
+fn wheel_and_page_reach_each_button_row_in_both_directions() {
+    for scale in [120, 144, 168, 192, 209] {
+        for pixels in [470, 549, 550, 553] {
+            let mut s = open(scale, logical_room(pixels, scale));
+            let client = s.rect(0, 0, W, s.target());
+            let areas = split(client, s.px(260));
+            if (scale, pixels) == (192, 553) {
+                assert_eq!(
+                    focus_target(&s, 5, button(&s, 5), client, &areas),
+                    Some(138)
+                );
+                assert_eq!(relative_target(&s, 75, client, &areas), 75);
+                assert_eq!(relative_target(&s, 1, client, &areas), 1);
+            }
+            for step in [ROW, wheel_step(120), wheel_step(240), page_target(&s, true)] {
+                for direction in [1, -1] {
+                    let end = if direction > 0 { s.overflow() } else { 0 };
+                    let mut seen = [false; 8];
+                    loop {
+                        for (i, id) in BUTTON_ORDER.into_iter().enumerate() {
+                            let r = button(&s, id);
+                            seen[i] |= in_view(&s, id, r, client) && covered(r, &areas);
+                        }
+                        if s.scroll == end {
+                            break;
+                        }
+                        let next = relative_target(&s, s.scroll + direction * step, client, &areas);
+                        assert!(
+                            (next - s.scroll) * direction > 0 && next <= s.overflow() && next >= 0
+                        );
+                        s.scroll = next;
+                    }
+                    assert_eq!(seen, [true; 8], "{scale} {pixels} {direction} {step}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn taskbar_on_one_display_shortens_only_the_affected_button_range() {
+    let mut s = open(168, logical_room(553, 168));
+    let client = s.rect(0, 0, W, s.target());
+    let [left, mut right] = split(client, s.px(260));
+    right.bottom -= s.px(20);
+    for (from, down, stop) in [(120, true, 133), (172, false, 139)] {
+        s.scroll = from;
+        let to = page_target(&s, down);
+        assert_eq!(relative_target(&s, to, client, &[client]), to);
+        s.scroll = relative_target(&s, to, client, &[left, right]);
+        assert_eq!(s.scroll, stop);
+        let r = button(&s, 5);
+        assert!(in_view(&s, 5, r, client) && covered(r, &[left, right]));
+        assert_eq!(focus_target(&s, 5, r, client, &[left, right]), Some(stop));
+    }
+}
+
+#[test]
+fn focus_uses_the_nearer_visible_band_and_preserves_an_existing_stop() {
+    let mut s = open(96, 400);
+    let client = s.rect(0, 0, W, s.target());
+    // Leave one missing pixel inside the right button at (260, 350).
+    let areas = [
+        area(0, 0, 260, 400),
+        area(261, 0, W, 400),
+        area(260, 0, 261, 350),
+        area(260, 351, 261, 400),
+    ];
+    for (start, stop) in [(50, 35), (70, 83), (29, 29), (88, 88)] {
+        s.scroll = start;
+        let r = button(&s, 5);
+        assert_eq!(covered(r, &areas), start == stop);
+        assert_eq!(focus_target(&s, 5, r, client, &areas), Some(stop));
+    }
+}
+
+#[test]
+fn narrow_work_area_limits_only_the_client_and_keeps_tab_positions_exact() {
+    for scale in SCALES {
+        let mut s = open(scale, 0);
+        let normal = s.px(W);
+        for width in [W - 1, W, 618, 769, normal - 1, normal, normal + 1] {
+            (s.room, s.width_scale) = client_size(width, 553, scale);
+            s.scroll = 0;
+            assert_eq!(s.scale, scale);
+            assert_eq!(s.width_scale.is_none(), width >= normal || scale == 96);
+            assert!((96..=scale).contains(&s.client_scale()));
+            let client = s.rect(0, 0, W, s.target());
+            assert!(client.right <= width.max(W) && client.bottom <= 553);
+            for id in BUTTON_ORDER {
+                s.scroll = focus_target(&s, id, button(&s, id), client, &[client]).unwrap();
+                assert!(in_view(&s, id, s.button_rect(id).unwrap(), client));
+            }
+        }
+        assert_eq!(s.px(W), normal);
     }
 }
 

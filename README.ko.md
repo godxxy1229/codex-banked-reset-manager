@@ -4,9 +4,9 @@ Codex에 저장된 [사용 한도 초기화 항목(banked reset)](https://help.o
 
 **Usage limit resets**에서 가장 먼저 만료되는 항목을 예약합니다. 새로 구매하지 않습니다.
 
-[Windows x64 다운로드 · v3.0.0-beta.13][release] · [Linux 소스][source] · [English](README.md)
+[Windows x64 다운로드 · v3.0.0-beta.14][release] · [Linux 소스][source] · [English](README.md)
 
-**베타 13**에서는 사용 요청을 보내기 직전까지 일시정지 여부와 마감 시각을 확인합니다. 이전에 처리한 항목이 다시 나타나면 자동 사용을 보류합니다. 동기화에서 해당 항목이 사라진 것을 확인하면 유효한 다음 예약은 원래 시각을 유지합니다.
+**v3.0.0-beta.14 프리릴리스** · Windows에서 예약 작업이 사라지거나 꺼지면 자동 사용을 보류합니다. Linux에서는 일시정지 중 앱이 종료돼도 취소 요청을 유지하고, 정기 동기화에 문제가 있으면 `doctor`가 복구 방법을 안내합니다.
 
 ![10시 만료 항목을 9시 55분에 사용하도록 예약한 Windows 관리창 예시](docs/images/manager-native-ko.png)
 
@@ -53,13 +53,17 @@ Windows 11 ARM64에서는 같은 x64 앱을 에뮬레이션으로 실행합니�
 
 ![자동 사용이 켜져 있고 예약이 없을 때의 확인 주기](docs/images/manager-native-empty-ko.png)
 
-**예약 확인 필요**는 Windows에 등록된 사용 작업이 사라졌거나 꺼졌다는 뜻입니다. **자동 사용 일시정지**를 누른 뒤 설치 상태를 확인하세요. 실행 파일을 복원해도 누락된 작업이 자동으로 생성되거나 켜지지 않습니다.
+**예약 확인 필요**는 Windows에 등록된 사용 작업이 사라졌거나 꺼졌다는 뜻입니다. **자동 사용 일시정지**를 누른 뒤 설치 상태를 확인하세요. 실행 파일을 복원해도 누락된 작업이 자동으로 생성되거나 켜지지 않습니다. 일시정지에 실패해 자동 사용이 켜져 있다면 강조된 일시정지 버튼을 다시 누르세요. 정리가 남았으면 F5로 마무리하세요.
 
 ![사용 작업 누락 시 자동 사용 일시정지 버튼을 강조한 화면](docs/images/manager-native-check-ko.png)
 
 **예약 해제**는 사용 요청을 보내기 전에 해당 항목이 Codex 목록에서 사라졌다는 뜻입니다. 사용 여부는 Codex 내역에서 확인하세요. 새 예약이 생기면 새 사용 예정 시각이 먼저 표시됩니다.
 
 ![Codex 목록에서 항목이 사라져 예약이 해제된 화면](docs/images/manager-native-removed-ko.png)
+
+**먼저 만료되는 항목이 있습니다**가 보이면 **예약 새로고침**(F5)으로 목록을 확인하세요. 새로 예약할 시간이 부족해도 기존 예약 시각은 유지할 수 있습니다. 보류가 풀리기 전에 마감 시각이 지나면 사용하지 못할 수 있습니다.
+
+![기존 예약 시각을 유지하면서 더 먼저 만료되는 항목의 확인을 요청하는 화면](docs/images/manager-native-earlier-hold-ko.png)
 
 **이전 항목 만료 대기 중**에는 이전 항목의 만료 시각이 표시됩니다. 목록은 30분마다 확인합니다. 한 번도 예약되지 않은 항목이 목록에서 사라지면 다음 항목을 더 일찍 예약할 수 있습니다. 전송 여부가 불분명한 항목은 다시 사용하지 않습니다.
 
@@ -166,7 +170,7 @@ Windows 기본 제목 표시줄과 무채색 초기화 시계 아이콘을 사�
 <details>
 <summary>systemd 환경에서 설치 및 업데이트</summary>
 
-시스템 시간 동기화와 systemd 사용자 세션이 필요합니다. 가상 환경이 아닌 CPython 3.11 이상을 사용하고, npm으로 전역 설치한 Codex CLI 0.144.1 이상에 로그인하세요. WSL과 사용자 lingering은 지원하지 않습니다.
+시스템 시간 동기화와 systemd 사용자 세션이 필요합니다. 가상 환경이 아닌 CPython 3.11 이상을 사용하고, npm으로 전역 설치한 Codex CLI 0.144.1 이상에 로그인하세요. WSL과 사용자 lingering은 지원하지 않습니다. 사용자 지정 npm 경로를 쓰면 설치할 때 선택된 전역 설치 경로를 실행 스크립트와 백그라운드 서비스에 함께 저장합니다.
 
 배포 증빙을 확인할 수 있는 **npm 11.12.0 이상**을 사용하세요. `npm --version`으로 버전을 확인할 수 있습니다. 설치기의 임시 검증 복사본 생성에 실패하면 npm 레지스트리 연결과 임시 저장 공간을 확인하세요.
 
@@ -194,9 +198,11 @@ sh setup-linux.sh
 
 `status`에서 예약 상태와 시각, 최근 처리 결과를 확인하세요. 점검이 필요하면 `doctor`를 실행하세요. 스크립트에서는 `status --json`을 그대로 사용할 수 있습니다. 정기 동기화가 정상적으로 끝나면 상태 문구를 저널에 반복 출력하지 않습니다. 오류는 계속 표시됩니다.
 
+베타 14에서는 동기화 타이머를 켜고 약 1분 후에 처음 확인한 뒤 30분마다 확인합니다. 자동 사용을 켠 상태에서 `doctor`를 실행하면 정기 타이머와 서비스도 함께 점검합니다. 타이머가 누락됐거나 멈췄으면 같은 설치 경로에서 `sh setup-linux.sh`를 다시 실행하세요.
+
 동기화가 예약 실행을 잠시 가로막으면 마감 전에 잠금이 풀릴 때까지 기다립니다. 이후 예약과 계정, 실행 환경을 다시 검사합니다. 예약을 만들기에 시간이 부족한 경우 `status --json`의 `reservationReason`에 `INSUFFICIENT_LEAD_TIME`이 표시됩니다.
 
-**로그 보관 기준** — 관리 앱과 개별 예약의 JSONL 로그를 합쳐 최근 90일, 최대 2MB(2,000,000바이트)까지 보관합니다. 기록을 추가할 때와 정기 동기화 때 오래된 항목부터 정리합니다. 예약 파일과 systemd 저널은 이 한도에 포함되지 않습니다. 더 오래 보관할 기록은 업데이트 전에 로그 폴더 밖으로 복사하세요.
+**로그 보관 기준** — 관리 앱과 개별 예약의 JSONL 로그를 합쳐 최근 90일, 최대 2MB(2,000,000바이트)까지 보관합니다. 기록을 추가할 때와 정기 동기화 때 오래된 항목부터 정리합니다. 예약 파일과 systemd 저널은 이 한도에 포함되지 않습니다. 더 오래 보관할 기록은 업데이트 전에 로그 폴더 밖으로 복사하세요. 기존 로그를 읽거나 정리할 수 없으면 새 기록이 일부 누락될 수 있습니다. `doctor`에 경고가 표시되면 디스크 여유 공간과 로그 폴더 권한을 확인하세요.
 
 업데이트하려면 새 소스 폴더에서 `sh setup-linux.sh`를 실행하세요. 기존 예약에 고정된 실행 코드가 바뀌는 경우에는 예약을 유지한 채 업데이트를 중단합니다. 예약이 끝난 뒤 다시 시도하세요. 현재 예약을 취소하려면 `~/.local/bin/codex-reset-manager pause`를 실행하세요. 일시정지가 완료되면 다시 켤 때까지 새 요청이나 재전송을 하지 않습니다. 이미 보낸 요청의 결과는 `status`로 확인하세요.
 
@@ -208,7 +214,7 @@ sh setup-linux.sh
 
 사용 요청을 보내기 전에 예약한 항목이 목록에서 사라지면 다음 동기화 때 또는 **예약 새로고침**을 누를 때 다음 예약 가능 항목을 확인합니다. 이전 항목의 실제 사용 여부는 Codex 사용 내역에서 확인하세요.
 
-[release]: https://github.com/godxxy1229/codex-banked-reset-manager/releases/tag/v3.0.0-beta.13
-[source]: https://github.com/godxxy1229/codex-banked-reset-manager/archive/refs/tags/v3.0.0-beta.13.tar.gz
-[exe]: https://github.com/godxxy1229/codex-banked-reset-manager/releases/download/v3.0.0-beta.13/CodexResetManager-x64.exe
-[checksums]: https://github.com/godxxy1229/codex-banked-reset-manager/releases/download/v3.0.0-beta.13/SHA256SUMS.txt
+[release]: https://github.com/godxxy1229/codex-banked-reset-manager/releases/tag/v3.0.0-beta.14
+[source]: https://github.com/godxxy1229/codex-banked-reset-manager/archive/refs/tags/v3.0.0-beta.14.tar.gz
+[exe]: https://github.com/godxxy1229/codex-banked-reset-manager/releases/download/v3.0.0-beta.14/CodexResetManager-x64.exe
+[checksums]: https://github.com/godxxy1229/codex-banked-reset-manager/releases/download/v3.0.0-beta.14/SHA256SUMS.txt

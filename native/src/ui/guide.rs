@@ -96,6 +96,10 @@ pub(super) fn pages(s: &View) -> Guide {
     {
         // Even switching tabs must not suggest redeeming an uncertain reset.
         guide.text[2] = base.text[2].lines().next().unwrap_or_default().into();
+        if !s.setup {
+            // Omit the first-use invitation while a check or recovery is needed.
+            guide.text[0] = base.text[0].lines().last().unwrap_or_default().into();
+        }
     }
     if let Some(note) = runner_note {
         guide.tabs[0] = s.t("recover");
@@ -133,6 +137,32 @@ pub(super) fn pages(s: &View) -> Guide {
             )
         }
         _ if s.setup => return guide,
+        "pauseFailed" => {
+            let mut body = format!("{}\r\n\r\n{}", s.t("pauseFailedNotice"), s.t("pauseRetry"));
+            if s.terminal_problem() == Some("INDETERMINATE") {
+                body.push_str(&format!("\r\n{}", s.t("historyFirst")));
+            }
+            (1, s.t("attention"), body)
+        }
+        "pending" => (
+            3,
+            s.t("pendingTab"),
+            format!("{}\r\n\r\n{}", s.t("pending"), s.t("pendingHint")),
+        ),
+        "QUARANTINE" | "EARLIER_TOO_LATE" if s.on() && !s.elapsed() && !s.provisional() => {
+            let reason = if key == "EARLIER_TOO_LATE" {
+                format!("{}\r\n{}", s.t(key), s.t(controller::TOO_LATE))
+            } else if s.removed() {
+                s.t("heldHistory").into()
+            } else {
+                s.t("historyFirst").into()
+            };
+            (
+                1,
+                s.t("onHold"),
+                format!("{reason}\r\n\r\n{}", s.t("guideRefresh")),
+            )
+        }
         controller::WAITING_FOR_PREVIOUS => (
             2,
             s.t("waitTab"),
@@ -150,7 +180,7 @@ pub(super) fn pages(s: &View) -> Guide {
             guide.initial = 3;
             return guide;
         }
-        _ if (s.warning() && !s.scheduled()) || s.cleanup_pending() => {
+        _ if (s.warning() && (!s.scheduled() || key == "BUSY")) || s.cleanup_pending() => {
             let (title, hint) = s.message();
             (1, s.t("attention"), format!("{title}\r\n\r\n{hint}"))
         }

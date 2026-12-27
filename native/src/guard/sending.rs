@@ -6,6 +6,7 @@ use super::{
 };
 use serde_json::json;
 
+mod corrections;
 mod retries;
 mod timing;
 mod writing;
@@ -25,6 +26,7 @@ struct Fake {
     faults: Vec<(&'static str, &'static str)>,
     hooks: Vec<(&'static str, Hook)>,
     outcomes: Vec<R<Outcome>>,
+    prepared_key: Option<Uuid>,
     keys: Vec<Uuid>,
     /// Corrected time and session number of every request.
     times: Vec<i64>,
@@ -48,6 +50,7 @@ impl Fake {
             faults: vec![],
             hooks: vec![],
             outcomes,
+            prepared_key: None,
             keys: vec![],
             times: vec![],
             sessions: vec![],
@@ -165,6 +168,8 @@ impl Io for Fake {
         key: Uuid,
     ) -> R<Self::Request<'s>> {
         assert_eq!(c.target, *target);
+        // Even an abandoned preparation belongs to the same request.
+        assert_eq!(*self.prepared_key.get_or_insert(key), key);
         // The uncertain record must be on disk before any request.
         let saved = read(&Job::from(&stored().unwrap()).unwrap().unwrap().path).unwrap();
         assert_eq!(saved["execution"]["phase"], "postDispatch");

@@ -681,6 +681,95 @@ class TaskQueryTimeoutTests(LinuxRunCase):
 
 
 class ClockCorrectionTests(LinuxRunCase):
+    def run_with_write_step(self, server, clock, step, *, attempt=1):
+        wall = mock.Mock(side_effect=clock.now)
+        simulated = types.SimpleNamespace(time=wall, sleep=clock.sleep, monotonic=clock.monotonic)
+        request = server.request
+        self.attempts = []
+
+        def correct(method, *args, **kwargs):
+            if method != guard.CONSUME_METHOD:
+                return request(method, *args, **kwargs)
+            self.assertEqual(self.outcome()[:2], ("INDETERMINATE", "postDispatch"))
+            self.attempts.append(args[0])
+            if len(self.attempts) == attempt:
+                clock.value += step
+            before = wall.call_count
+            result = request(method, *args, **kwargs)
+            # A second wall sample could fall before the already checked start.
+            self.assertEqual(wall.call_count - before, 1)
+            return result
+
+        with mock.patch.object(guard, "time", simulated), mock.patch.object(server, "request", correct):
+            return self.run_live(server, clock, now_func=simulated.time, sleeper=simulated.sleep)
+
+    def test_correction_at_first_write_rechecks_the_job_and_keeps_the_key(self) -> None:
+        for step in (-5, -0.5, 5):
+            with self.subTest(step=step):
+                self.path = write_job(self.root)
+                self.checks.clear()
+                clock, server = Clock(PROCESS), Server()
+                self.assertEqual(self.run_with_write_step(server, clock, step).state, "SUCCEEDED")
+                self.assertEqual(self.checks, ["task", "time", "cli", "time"] * 2)
+                self.assertEqual((server.connections, server.closed), (2, 2))
+                self.assertEqual(len(server.consumed), 1)
+                self.assertEqual(self.attempts, server.consumed * 2)
+                self.assertGreaterEqual(clock.now(), PROCESS)
+                self.assertLess(clock.now(), CUTOFF)
+
+    def test_pause_during_clock_recovery_stops_the_first_write(self) -> None:
+        def cancel(_count):
+            guard._request_cancellation(self.path, self.manifest())
+
+        clock, server = Clock(PROCESS, cancel), Server()
+        self.assertEqual(self.run_with_write_step(server, clock, -5).state, "DISARMED")
+        self.assertFalse(server.consumed)
+
+    def test_changed_inventory_stops_clock_recovery(self) -> None:
+        server = Server(rates=[rates(), rates(), rates(), rates(present=False)])
+        with self.assertRaises(guard.SafetyCheckError):
+            self.run_with_write_step(server, Clock(PROCESS), 5)
+        self.assertEqual(self.outcome(), ("FAILED", "preDispatch", "REMOVED_BEFORE_DISPATCH"))
+        self.assertFalse(server.consumed)
+
+    def test_clock_recovery_cannot_extend_the_original_deadline(self) -> None:
+        clock, server = Clock(CUTOFF - 3), Server(start=[{}, network_down()])
+        with self.assertRaises(guard.TransportError):
+            self.run_with_write_step(server, clock, -5)
+        self.assertEqual(clock.monotonic(), 3)
+        self.assertFalse(server.consumed)
+
+    def test_last_moment_clock_step_never_rearms_a_lost_write(self) -> None:
+        server = Server([network_down(), RESET])
+        result = self.run_with_write_step(server, Clock(PROCESS), 5, attempt=2)
+        self.assertEqual(result.state, "INDETERMINATE")
+        self.assertEqual(self.outcome(), ("INDETERMINATE", "postDispatch",
+                                          guard.FAILURE_POST_DISPATCH_TRANSPORT))
+        self.assertEqual(len(server.consumed), 1)
+        self.assertEqual(self.attempts, server.consumed * 2)
+        self.assertNotIn("pre-dispatch-retry", self.event_names())
+
+    def test_slow_validation_does_not_delay_an_eligible_first_write(self) -> None:
+        for remaining in (0.001, 0):
+            with self.subTest(remaining=remaining):
+                self.path = write_job(self.root)
+                clock, server = Clock(PROCESS), Server()
+                simulated = types.SimpleNamespace(time=clock.now, sleep=clock.sleep,
+                                                  monotonic=clock.monotonic)
+                delay = CUTOFF - PROCESS - remaining
+
+                def slow_check():
+                    if server.connections:
+                        clock.sleep(delay)
+                    return self.verify_time()
+
+                with mock.patch.object(guard, "time", simulated):
+                    result = self.run_live(server, clock, time_verifier=slow_check,
+                                           now_func=simulated.time, sleeper=simulated.sleep)
+                self.assertEqual(result.state, "SUCCEEDED" if remaining else "NO_ACTION")
+                self.assertEqual(clock.sleeps, [delay])
+                self.assertEqual(len(server.consumed), int(bool(remaining)))
+
     def test_nothing_retry_keeps_original_slot_across_a_slow_durable_update(self) -> None:
         clock, server = Clock(EXPIRY - 32), Server([{"outcome": "nothingToReset"}, RESET])
         update = guard._update_manifest_state

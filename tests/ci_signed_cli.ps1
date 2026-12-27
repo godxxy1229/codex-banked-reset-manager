@@ -1,5 +1,5 @@
-# Run native discovery, WinVerifyTrust, --version and schema generation on a
-# pinned npm build, with no account, installed app, task or live RPC involved.
+# Run native discovery, WinVerifyTrust, --version, schema and initialization on
+# a pinned npm build. The only live messages are initialize and initialized.
 # -Version All checks each pin in a fresh profile. -Offline only reads the
 # Windows npm content cache and fails if the requested archive is missing.
 # Windows 11 ARM64 CI sets CODEX_RESET_TEST_X64_ON_ARM64=1 to repeat the
@@ -55,6 +55,19 @@ function Remove-TestCliImage([string]$Path) {
             Start-Sleep -Milliseconds $delays[$i]
         }
     }
+}
+
+function Confirm-CliContract($Result, [int]$ExitCode, [string]$CliVersion, [string]$Publisher, [string]$PlatformVersion, [string]$CliPath) {
+    $expected = @{status='ok'; cli="codex-cli $CliVersion"; publisher=$Publisher; contract='exact-credit-v1'}
+    if ($ExitCode -or $Result -isnot [Collections.IDictionary] -or $Result.Count -ne $expected.Count -or
+        $expected.Keys.Where({ ![object]::Equals($Result[$_], $expected[$_]) })) {
+        throw "Signed CLI check failed for $PlatformVersion ($($Result.error))"
+    }
+    $report = @(& python -I -B "$PSScriptRoot/ci_cli_contract.py" $CliPath $PlatformVersion 2>&1)
+    if ($LASTEXITCODE -or $report.Count -ne 1 -or $report[0] -cne "CLI_OK $PlatformVersion initialized empty single") {
+        throw "CLI contract failed for $PlatformVersion ($report)"
+    }
+    $report
 }
 
 $hostArch = [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
@@ -114,7 +127,7 @@ function Test-SignedCli([string]$CliVersion, [string]$Root, [string]$Architectur
     }
     "Verified $platformVersion npm integrity, PE machine and publisher"
     if ($InspectOnly) { return }
-    Test-CliProfile $Root $CliVersion $publisher $platformVersion
+    Test-CliProfile $Root $CliVersion $publisher $platformVersion $cli
     if ($CliVersion -eq '0.178.0' -and $cli.Length -lt 260) {
         # Run the same already verified package past MAX_PATH. No signing
         # exceptions or changes to the system's long-path policy.
@@ -127,13 +140,13 @@ function Test-SignedCli([string]$CliVersion, [string]$Root, [string]$Architectur
         Copy-Item -LiteralPath (Join-Path $package 'package.json') -Destination $longPackage
         Copy-Item -LiteralPath (Join-Path $vendor 'package.json') -Destination $longVendor
         Copy-Item -LiteralPath $cli -Destination $longCli
-        Test-CliProfile $longRoot $CliVersion $publisher "$platformVersion (270 UTF-16 units)"
+        Test-CliProfile $longRoot $CliVersion $publisher "$platformVersion (270 UTF-16 units)" $longCli
         Remove-TestCliImage $longCli
     }
     Remove-TestCliImage $cli
 }
 
-function Test-CliProfile([string]$Root, [string]$CliVersion, [string]$Publisher, [string]$PlatformVersion) {
+function Test-CliProfile([string]$Root, [string]$CliVersion, [string]$Publisher, [string]$PlatformVersion, [string]$CliPath) {
     $start = [Diagnostics.ProcessStartInfo]::new($exe,'check-cli')
     $start.UseShellExecute = $false
     $start.CreateNoWindow = $true
@@ -151,12 +164,9 @@ function Test-CliProfile([string]$Root, [string]$CliVersion, [string]$Publisher,
     }
     $process = [Diagnostics.Process]::Start($start)
     try {
-        if (!$process.WaitForExit(120000)) { $process.Kill($true); throw 'CLI check timed out' }
+        if (!$process.WaitForExit(120000)) { $process.Kill($true); $process.WaitForExit(); throw 'CLI check timed out' }
         $result = $process.StandardOutput.ReadToEnd() | ConvertFrom-Json -AsHashtable -NoEnumerate
-        if ($process.ExitCode -or $result -isnot [Collections.IDictionary] -or $result.status -cne 'ok' -or
-            $result.cli -cne "codex-cli $CliVersion" -or $result.publisher -cne $publisher -or $result.contract -cne 'exact-credit-v1') {
-            throw "Signed CLI check failed for $platformVersion ($($result.error))"
-        }
+        Confirm-CliContract $result $process.ExitCode $CliVersion $Publisher $PlatformVersion $CliPath
     } finally { $process.Dispose() }
     if (Test-Path -LiteralPath "$Root\local\CodexResetCredit") { throw 'Unexpected installation' }
     "Verified manager CLI discovery, version and reset schema for $platformVersion on $hostArch"
